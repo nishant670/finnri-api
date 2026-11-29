@@ -190,23 +190,45 @@ func (s *Server) rejectIfAIFailureCooldown(c *gin.Context, subject billing.Credi
 	return true
 }
 
+// failedReadCapPerThreshold: twice the threshold in actual failed reads.
+const failedReadCapPerThreshold = 2
+
+// abandonedReadsPerStrike: a read the client cancelled after the provider
+// answered (aiErrorClientAbandoned) is free to the person but not to the owner.
+// Two count as one strike, since the app's Cancel ("let me say that again") is
+// ordinary use; each still counts in full toward failedReadCapPerThreshold.
+const abandonedReadsPerStrike = 2
+
+// unbilledReadsInWindow selects a subject's reads since windowStart that cost
+// the owner a provider call and the person nothing: failed reads, and reads
+// abandoned after the provider answered.
+func unbilledReadsInWindow(subject billing.CreditSubject, windowStart time.Time) *gorm.DB {
+	query := database.DB.Model(&models.AIUsageEvent{}).
+		Where("started_at >= ?", windowStart).
+		Where("status = ? OR (status = ? AND error_code = ?)",
+			billing.UsageStatusFailedAfterProvider, billing.UsageStatusCancelled, aiErrorClientAbandoned)
+	if subject.UserID != nil {
+		return query.Where("user_id = ?", *subject.UserID)
+	}
+	return query.Where("guest_device_id_hash = ?", strings.TrimSpace(subject.GuestDeviceIDHash))
+}
+
 func activeAIFailureCooldown(subject billing.CreditSubject, cfg *config.Config) (bool, time.Time, int64, error) {
 	if cfg.AIFailedParseCooldownThreshold <= 0 || cfg.AIFailedParseCooldownWindowMin <= 0 || cfg.AIFailedParseCooldownMinutes <= 0 {
 		return false, time.Time{}, 0, nil
 	}
 	now := time.Now().UTC()
 	windowStart := now.Add(-time.Duration(cfg.AIFailedParseCooldownWindowMin) * time.Minute)
-	query := database.DB.Model(&models.AIUsageEvent{}).
-		Where("started_at >= ? AND status = ?", windowStart, billing.UsageStatusFailedAfterProvider)
-	if subject.UserID != nil {
-		query = query.Where("user_id = ?", *subject.UserID)
-	} else {
-		query = query.Where("guest_device_id_hash = ?", strings.TrimSpace(subject.GuestDeviceIDHash))
-	}
+	query := unbilledReadsInWindow(subject, windowStart).
+		Where("status = ?", billing.UsageStatusFailedAfterProvider)
 	// A multi-bill scan's failed reads count at a third (P95): three blurry
 	// photos in one run are one bad attempt, not three. Reads made on their own
 	// still count one each. See receiptBatchFailureWeight and the batch cap in
 	// receipt_batch.go.
+	//
+	// The client chooses the batch ids, and every failed read costs money, so
+	// the actual number is capped as well: failedReadCapPerThreshold times the
+	// threshold pauses reads however they were grouped.
 	var single int64
 	if err := query.Session(&gorm.Session{}).Where("batch_id = ''").Count(&single).Error; err != nil {
 		return false, time.Time{}, 0, err
@@ -222,23 +244,26 @@ func activeAIFailureCooldown(subject billing.CreditSubject, cfg *config.Config) 
 		Scan(&perBatch).Error; err != nil {
 		return false, time.Time{}, 0, err
 	}
-	failures := single
+	var abandoned int64
+	if err := unbilledReadsInWindow(subject, windowStart).
+		Where("status = ?", billing.UsageStatusCancelled).
+		Count(&abandoned).Error; err != nil {
+		return false, time.Time{}, 0, err
+	}
+	failures, actual := single, single
 	for _, batch := range perBatch {
 		failures += receiptBatchFailureWeight(batch.Failures)
+		actual += batch.Failures
 	}
-	if failures < int64(cfg.AIFailedParseCooldownThreshold) {
+	failures += abandoned / abandonedReadsPerStrike
+	actual += abandoned
+	threshold := int64(cfg.AIFailedParseCooldownThreshold)
+	if failures < threshold && actual < failedReadCapPerThreshold*threshold {
 		return false, time.Time{}, failures, nil
 	}
 
 	var latest models.AIUsageEvent
-	latestQuery := database.DB.
-		Where("started_at >= ? AND status = ?", windowStart, billing.UsageStatusFailedAfterProvider)
-	if subject.UserID != nil {
-		latestQuery = latestQuery.Where("user_id = ?", *subject.UserID)
-	} else {
-		latestQuery = latestQuery.Where("guest_device_id_hash = ?", strings.TrimSpace(subject.GuestDeviceIDHash))
-	}
-	if err := latestQuery.Order("started_at DESC").First(&latest).Error; err != nil {
+	if err := unbilledReadsInWindow(subject, windowStart).Order("started_at DESC").First(&latest).Error; err != nil {
 		return false, time.Time{}, failures, err
 	}
 	retryAt := latest.StartedAt.UTC().Add(time.Duration(cfg.AIFailedParseCooldownMinutes) * time.Minute)

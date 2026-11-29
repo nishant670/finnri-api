@@ -24,7 +24,8 @@ The id only does three things:
 
  1. The failure cooldown counts a batch's failed reads at a third of their
     number (rounded up), so three blurry photos in one run are one strike and
-    do not lock the person out of AI for ten minutes.
+    do not lock the person out of AI for ten minutes. The actual number of
+    failed reads is capped too (ENG-14).
  2. A batch is capped: at most receiptBatchMaxBills charged reads, and at most
     twice that many reads in all (one retry per bill). The cap is re-checked
     after each read is reserved and tagged, so reads sent together cannot
@@ -148,9 +149,10 @@ func claimReceiptBatchSlot(c *gin.Context, credits *billing.CreditService, subje
 
 // receiptBatchFailureWeight is how much one batch's failed reads count toward
 // the failure cooldown: three unreadable photos in one scan are one strike,
-// not three, but a batch never counts as less than a third of its failures —
-// so starting a new batch for every attempt does not buy more free reads than
-// a third more.
+// not three, but a batch never counts as less than a third of its failures.
+// A new batch id for every three photos would still stretch the cooldown to
+// nearly three times as many failed reads, so activeAIFailureCooldown also
+// caps their actual number (failedReadCapPerThreshold).
 func receiptBatchFailureWeight(failures int64) int64 {
 	if failures <= 0 {
 		return 0

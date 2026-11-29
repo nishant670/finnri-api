@@ -491,6 +491,18 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/ExpenseOrIncomeEntry"
                   - $ref: "#/components/schemas/LedgerAnswerResponse"
+        "413":
+          description: >-
+            Audio too large or too long (`audio_too_long_for_ai`). The length is
+            the file's own label, or the audio it lists when that is longer.
+        "415":
+          description: >-
+            `unsupported_audio`: the length can't be checked against the audio.
+            Only when AI_VOICE_REQUIRE_VERIFIED is true. Nothing is charged.
+        "429":
+          description: >-
+            `ai_parse_cooldown_active` after too many failed paid reads, or a
+            rate limit
         "422":
           description: Could not parse
   /v1/parse/receipt:
@@ -2703,6 +2715,10 @@ paths:
             invalid_statement_pdf, statement_password_required,
             statement_password_incorrect, statement_unreadable, or
             no_transactions_found
+        "429":
+          description: >-
+            `rate_limited` (the per-address AI limit), or
+            `ai_parse_cooldown_active` after too many unbilled reads
   /v1/statements/{id}/screenshots:
     parameters:
       - in: path

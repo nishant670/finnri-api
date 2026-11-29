@@ -65,8 +65,12 @@ type Config struct {
 	// LaunchOfferStartsAt switches the launch offer on. Unset means no offer:
 	// the API is shared with builds already in testing, so the offer starts
 	// when someone sets this, never merely because the code was deployed.
-	LaunchOfferStartsAt             string
-	AIUnpaidMaxVoiceBytes           int64
+	LaunchOfferStartsAt   string
+	AIUnpaidMaxVoiceBytes int64
+	// AIVoiceRequireVerified refuses a voice upload whose length can't be
+	// checked against its audio. Off, such an upload is read as before and
+	// logged, so real phones can be seen to pass before anything is refused.
+	AIVoiceRequireVerified          bool
 	AIFailedParseCooldownThreshold  int
 	AIFailedParseCooldownWindowMin  int
 	AIFailedParseCooldownMinutes    int
@@ -253,6 +257,7 @@ func Load() *Config {
 		AIParseDisabled:                 atob("AI_PARSE_DISABLED", false),
 		LaunchOfferStartsAt:             getenv("LAUNCH_OFFER_STARTS_AT", ""),
 		AIUnpaidMaxVoiceBytes:           int64(atoi("AI_UNPAID_MAX_VOICE_BYTES", 512*1024)),
+		AIVoiceRequireVerified:          atob("AI_VOICE_REQUIRE_VERIFIED", false),
 		AIFailedParseCooldownThreshold:  atoi("AI_FAILED_PARSE_COOLDOWN_THRESHOLD", 5),
 		AIFailedParseCooldownWindowMin:  atoi("AI_FAILED_PARSE_COOLDOWN_WINDOW_MINUTES", 15),
 		AIFailedParseCooldownMinutes:    atoi("AI_FAILED_PARSE_COOLDOWN_MINUTES", 10),

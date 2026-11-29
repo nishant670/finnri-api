@@ -298,7 +298,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/statements/:id/payments/:paymentId", s.deleteCardStatementPayment)
 		authorized.POST("/statements/:id/diff", s.diffCardStatement)
 		authorized.POST("/statements/:id/import", s.importCardStatementLines)
-		authorized.POST("/statements/:id/upload", uploadRequestLimits(cfg), s.uploadCardStatementPDF)
+		// The same paid PDF read as statements/read, so the same AI limit.
+		authorized.POST("/statements/:id/upload", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), s.uploadCardStatementPDF)
 		authorized.POST("/statements/:id/screenshots", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), s.uploadCardStatementScreenshots)
 
 		// Card EMI plans
@@ -602,8 +603,17 @@ func (s *Server) handleParse(c *gin.Context) {
 		}
 		var tooLong bool
 		actionCode, tooLong = classifyVoiceParseAction(audioBytes)
+		problem := checkVoiceUpload(audioBytes)
 		if tooLong {
 			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "audio_too_long_for_ai"})
+			return
+		}
+		// Before anything is reserved or sent.
+		if problem != "" && s.cfg.AIVoiceRequireVerified {
+			c.JSON(http.StatusUnsupportedMediaType, gin.H{
+				"error":   "unsupported_audio",
+				"message": "Finnri couldn't read that recording. Please record it again in the app.",
+			})
 			return
 		}
 		creditService = billing.NewCreditService(database.DB)
@@ -1005,12 +1015,17 @@ func (s *Server) repairInvalidParsedDraft(entry map[string]any) ([]byte, []strin
 	return nil, nil, false
 }
 
+// aiErrorClientAbandoned marks a cancelled read the client walked away from
+// after the provider answered.
+const aiErrorClientAbandoned = "client_abandoned"
+
 // releaseReadIfClientCancelled gives a read's reserved credits back when the
 // app cancelled it before the answer arrived. The app's draft sheet has a
 // Cancel while it waits: "I said the wrong thing, let me say it again". A read
 // the person never sees is not one they should pay for, so the reservation is
 // cancelled (not finalised as failed, which would keep the charge) and nothing
-// is written back to a connection that is already gone.
+// is written back to a connection that is already gone. It is marked
+// aiErrorClientAbandoned so the failure cooldown still sees it (SEC-12).
 //
 // Only the request's own context counts. The handler's timeout context ends
 // with DeadlineExceeded, which is a slow provider, not the person — that path
@@ -1019,8 +1034,19 @@ func (s *Server) releaseReadIfClientCancelled(c *gin.Context, creditService *bil
 	if creditService == nil || !errors.Is(c.Request.Context().Err(), context.Canceled) {
 		return false
 	}
-	if _, err := creditService.CancelReservation(eventID); err != nil {
+	event, err := creditService.CancelReservation(eventID)
+	if err != nil {
 		log.Printf("parse cancelled by client: release reservation %d: %v", eventID, err)
+	} else if event.Status == billing.UsageStatusCancelled && event.ErrorCode == "" {
+		// The provider has already answered, and may have billed the owner.
+		// The person still pays nothing, but the failure cooldown counts it
+		// (activeAIFailureCooldown), so cancelling every read is not a way to
+		// run reads for free.
+		if err := database.DB.Model(&models.AIUsageEvent{}).
+			Where("id = ? AND status = ? AND error_code = ''", event.ID, billing.UsageStatusCancelled).
+			Update("error_code", aiErrorClientAbandoned).Error; err != nil {
+			log.Printf("parse cancelled by client: mark reservation %d: %v", eventID, err)
+		}
 	}
 	// 499 is nginx's "client closed request"; nobody reads it, but the access
 	// log then says what happened instead of a 200 with no body.
