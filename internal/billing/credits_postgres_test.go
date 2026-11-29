@@ -474,9 +474,8 @@ func TestPostgresMixedCreditTrafficStaysConsistent(t *testing.T) {
 	}
 }
 
-// Expiry and pass revocation change grants without the subject lock, so a
-// refund has to lock the grant it reads. Here such a write is still open when
-// the refund starts.
+// Expiry changes grants without the subject lock, so a refund has to lock the
+// grant it reads. Here such a write is still open when the refund starts.
 func TestPostgresRefundWaitsForAWriterWithoutTheSubjectLock(t *testing.T) {
 	db := setupPostgresCreditDB(t)
 	service := NewCreditService(db)

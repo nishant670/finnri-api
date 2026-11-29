@@ -29,6 +29,7 @@ func setupCreditTestDB(t *testing.T) *gorm.DB {
 		&models.User{},
 		&models.Plan{},
 		&models.UserSubscription{},
+		&models.Payment{},
 		&models.CreditGrant{},
 		&models.AIUsageEvent{},
 		&models.CreditLedger{},
