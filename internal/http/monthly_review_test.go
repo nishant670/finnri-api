@@ -387,21 +387,54 @@ func TestMonthlyReviewEndpointServesTheClosedMonth(t *testing.T) {
 	}
 }
 
+// pinMonthlyReviewClock makes the review endpoint believe it is `at`, so the
+// tests below do not depend on the day they run.
+func pinMonthlyReviewClock(t *testing.T, at time.Time) {
+	t.Helper()
+	previous := monthlyReviewNow
+	monthlyReviewNow = func() time.Time { return at }
+	t.Cleanup(func() { monthlyReviewNow = previous })
+}
+
 // A month still being lived in cannot be reviewed: every figure would move.
+// The last day is the case that used to slip through (seen 2026-11-30): the
+// month's end date is midnight starting that day, so the whole day counted as
+// "ended". Times are India's, the default zone.
 func TestMonthlyReviewEndpointRefusesAnUnfinishedMonth(t *testing.T) {
-	user := newReviewUser(t)
-	current := time.Now().In(india(t)).Format("2006-01")
+	cases := []struct {
+		name  string
+		now   time.Time
+		month string
+		want  int
+	}{
+		{"mid-month", time.Date(2026, 11, 15, 12, 0, 0, 0, india(t)), "2026-11", 422},
+		{"last day, just after midnight", time.Date(2026, 11, 30, 0, 0, 1, 0, india(t)), "2026-11", 422},
+		{"last minute of the month", time.Date(2026, 11, 30, 23, 59, 59, 0, india(t)), "2026-11", 422},
+		{"a future month", time.Date(2026, 11, 30, 12, 0, 0, 0, india(t)), "2026-12", 422},
+		{"first instant of the next month", time.Date(2026, 12, 1, 0, 0, 0, 0, india(t)), "2026-11", 200},
+		// 23:00 UTC on 30 Nov is already 04:30 on 1 Dec in India.
+		{"next month in India, still last day in UTC", time.Date(2026, 11, 30, 23, 0, 0, 0, time.UTC), "2026-11", 200},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user := newReviewUser(t)
+			pinMonthlyReviewClock(t, tc.now)
 
-	request := httptest.NewRequest("GET", "/v1/monthly-review?month="+current, nil)
-	response := httptest.NewRecorder()
-	context, _ := gin.CreateTestContext(response)
-	context.Request = request
-	context.Set("userID", user.ID)
+			request := httptest.NewRequest("GET", "/v1/monthly-review?month="+tc.month, nil)
+			response := httptest.NewRecorder()
+			context, _ := gin.CreateTestContext(response)
+			context.Request = request
+			context.Set("userID", user.ID)
 
-	reviewServer().getMonthlyReview(context)
+			reviewServer().getMonthlyReview(context)
 
-	if response.Code != 422 || !strings.Contains(response.Body.String(), "invalid_month") {
-		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+			if response.Code != tc.want {
+				t.Fatalf("status = %d, want %d, body = %s", response.Code, tc.want, response.Body.String())
+			}
+			if tc.want == 422 && !strings.Contains(response.Body.String(), "invalid_month") {
+				t.Fatalf("body = %s, want invalid_month", response.Body.String())
+			}
+		})
 	}
 }
 
