@@ -27,6 +27,16 @@ var productEventNames = []string{
 	"checkout_started",  // label: plan code
 	"invite_created",
 	"invite_accepted",
+	// The review-before-save trays. label: voice | text | receipt
+	"tray_opened",
+	"tray_row_removed",
+	"tray_saved_separate",
+	"tray_saved_one",
+	"tray_save_failed",
+	"tray_discarded",
+	"card_added",  // label: credit | debit | shortcut
+	"card_picked", // from the catalogue; never which card
+	"recurring_income_created",
 }
 
 var productEventNameSet = func() map[string]bool {
