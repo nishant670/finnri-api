@@ -22,7 +22,7 @@ import (
 // giftPassProvider marks a pass an admin handed out for free. It rides in the
 // provider column so every "is this paid revenue?" query can leave gifts out
 // with one condition, and the admin views can label them.
-const giftPassProvider = "gift"
+const giftPassProvider = billing.GiftPassProvider
 
 const (
 	maxGiftPassPeriods   = 12
