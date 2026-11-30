@@ -1,36 +1,42 @@
-# FINNRI AI Parsing
+# finnri-api: AI parsing
 
-## Behaviour Rules
-- AI proposes, user confirms.
-- Never save without explicit user action.
-- Do not hallucinate merchant, account, or category.
-- Make uncertainty visible.
-- Do not persist parse attempts in MVP. Return source text/transcript only in
-  the parse draft and persist it only if the user confirms and saves the entry.
-- Avoid permanent voice recording storage by default.
+Updated 2026-11-30.
 
-## Source Text And Transcript Retention
+## Behaviour rules
 
-The MVP retention policy is data minimization:
+- **AI proposes, the user confirms.** Parse routes return drafts; nothing is saved without an explicit save from the app or web.
+- Don't invent a merchant, account or category. Make uncertainty visible (`confidence`, `needs_confirmation`, `missing_fields`, `clarifications`).
+- **Ask Finnri never lets the model say a number.** The model picks the question's subject, period and filters; SQL computes the figure; `answer_digits.go` rejects an answer whose digits didn't come from the data.
+- **Every AI read is paid** and goes through the registry (`internal/ai/registry.go`), which holds each action's default and maximum credits. Credits are reserved before the provider call and finalised after it. Failed bill and statement reads are refunded. Validation failures before any provider call cost nothing.
+- Rule-based features (insights, budgets, reminders, and the planned leak finder, goals and afford check) never call a model.
 
-- Voice audio is transient. The API holds uploaded audio in memory only long
-  enough to send it to the speech-to-text provider, then discards it.
-- `/v1/parse` does not create a `ParseAttempt` record and must not write raw
-  text, transcripts, provider prompts, or provider responses to application
-  logs.
-- Parse failures may echo the transcript in the API response so the client can
-  let the user edit or retry, but that response is not stored by the backend.
-- Confirmed entries may store `source_text` as provenance for the saved
-  transaction. Users can remove or edit that text by editing the entry.
-- Deleting an entry deletes its stored `source_text` with the entry. Full
-  account/data deletion is exposed through `DELETE /v1/user`.
-- Future parse-attempt audit storage is deferred because raw financial text can
-  include sensitive personal details. It must be opt-in from a product/privacy
-  perspective or have a short explicit retention window, access controls, and a
-  deletion job before it is enabled.
+## Flows
 
-## Provider Abstraction
-Implement an internal parser interface so OpenAI, Claude, local models, or rule engines can be swapped without changing transaction persistence.
+| Flow | Route | Model (env var, default) | Notes |
+| --- | --- | --- | --- |
+| Text | `POST /v1/parse` with `hint_text` | `OPENAI_LLM_MODEL`, `gpt-4o-mini` | Prompt in `internal/ai/prompt.txt` |
+| Voice | `POST /v1/parse` with `audio` | `OPENAI_WHISPER_MODEL`, `gpt-4o-mini-transcribe`, then the text model | Priced by length; voice can be required to come from the app (`voice_verify.go`) |
+| Speak your day | `POST /v1/parse` with `multi=1` | text model, `prompt_batch.txt` | Up to 10 drafts in one tray |
+| Bill scan, many bills | receipt routes (`receipt_parse.go`, `receipt_batch.go`) | `OPENAI_VISION_MODEL`, `gpt-4.1-mini` | One read per image |
+| Card statements | `/v1/statements/*` | text or vision model | PDF (layout reader first, `card_statement_layout.go`), screenshots, SMS/email alerts |
+| Ask Finnri | `parse_query*.go`, `parse_intent.go` | text model | Usage labelled `intent=question` |
 
-## Output Contract
-amount, currency, type, merchant, category, account_hint, date, note, tags, recurring_candidate, split_candidate, confidence, missing_fields.
+**Context the model gets:** today's date with weekday and the ±7 named days (so "last Saturday" resolves correctly; pinned by `internal/ai/date_context_test.go`), and the user's saved names: events, groups, friends, accounts (`known_names.go`, `parse_saved_names.go`). Spoken event names map to `event_id`.
+
+## Output contract
+
+`amount`, `currency`, `type`, `merchant`, `category`, `account_hint`, `date`, `note`, `tags`, `recurring_candidate`, `split_candidate`, `confidence`, `missing_fields`, `clarifications`. Normalised in `parse_normalizer.go`, cleaned in `parse_sanitize.go`.
+
+## Source text and retention
+
+Data minimisation:
+
+- Voice audio is held in memory only long enough to transcribe it.
+- `/v1/parse` stores no parse attempt and never logs raw text, transcripts, prompts or provider responses. Each parse logs token counts only.
+- A failed parse may echo the transcript in the response so the user can edit and retry; the backend doesn't keep it.
+- A saved entry may keep `source_text` as provenance. Editing or deleting the entry edits or deletes it; `DELETE /v1/user` removes everything the user owns.
+- Any future parse-attempt store needs a short retention window, access controls and a deletion job before it is turned on.
+
+## Provider abstraction
+
+The parser sits behind an interface in `internal/ai`, so the provider or model can change without touching how entries are saved. Models are set by environment variables; see `internal/config/config.go`.

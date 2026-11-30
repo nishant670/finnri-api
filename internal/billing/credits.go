@@ -312,7 +312,7 @@ func (s *CreditService) FinalizeUsage(eventID uint, usage ProviderUsage) (models
 
 		if finalCredits < event.ReservedCredits {
 			refund := event.ReservedCredits - finalCredits
-			if err := refundEventCredits(tx, event, refund, ReasonReservationRefund); err != nil {
+			if err := refundEventCredits(tx, event, refund, ReasonReservationRefund, s.now()); err != nil {
 				return err
 			}
 			if err := adjustDailyUsage(tx, subject, event.StartedAt, -refund); err != nil {
@@ -388,7 +388,7 @@ func (s *CreditService) CancelReservationWithStatus(eventID uint, status string)
 		if event.Status != UsageStatusReserved {
 			return nil
 		}
-		if err := refundEventCredits(tx, event, event.ReservedCredits, ReasonReservationRefund); err != nil {
+		if err := refundEventCredits(tx, event, event.ReservedCredits, ReasonReservationRefund, s.now()); err != nil {
 			return err
 		}
 		if err := adjustDailyUsage(tx, subjectFromEvent(event), event.StartedAt, -event.ReservedCredits); err != nil {
@@ -599,8 +599,17 @@ func (s *CreditService) PromoteGuestDeviceToUser(tx *gorm.DB, userID uint, devic
 		return nil
 	}
 
+	// Everything below moves what the guest owns, and writes balances worked out
+	// from what it reads, so guest reads must wait. Only the guest's lock is
+	// taken: the caller already holds the user's row, which a request holding
+	// the account's lock may need.
+	if err := lockCreditSubject(tx, SubjectForGuestHash(deviceHash)); err != nil {
+		return err
+	}
+
+	// The row lock is for writers that skip the subject lock, such as expiry.
 	var guestGrant models.CreditGrant
-	if err := tx.Where("guest_device_id_hash = ? AND source = ?", deviceHash, GrantSourceFreeTrial).
+	if err := forUpdate(tx).Where("guest_device_id_hash = ? AND source = ?", deviceHash, GrantSourceFreeTrial).
 		First(&guestGrant).Error; err == nil {
 		usedCredits := guestGrant.CreditsGranted - guestGrant.CreditsRemaining
 		if usedCredits < 0 {
@@ -680,28 +689,32 @@ func (s *CreditService) PromoteGuestDeviceToUser(tx *gorm.DB, userID uint, devic
 
 func promoteGuestDailyUsageToUser(tx *gorm.DB, userID uint, deviceHash string) error {
 	var guestRows []models.DailyCreditUsage
-	if err := tx.Where("guest_device_id_hash = ?", deviceHash).Find(&guestRows).Error; err != nil {
+	if err := forUpdate(tx).Where("guest_device_id_hash = ?", deviceHash).Order("usage_date").Find(&guestRows).Error; err != nil {
 		return err
 	}
+	account := SubjectForUser(userID)
 	for _, guestRow := range guestRows {
-		var userRow models.DailyCreditUsage
-		if err := tx.Where("user_id = ? AND usage_date = ?", userID, guestRow.UsageDate).First(&userRow).Error; err == nil {
-			if err := tx.Model(&userRow).Update("credits_used", userRow.CreditsUsed+guestRow.CreditsUsed).Error; err != nil {
-				return err
-			}
-			if err := tx.Delete(&guestRow).Error; err != nil {
-				return err
-			}
-		} else if err == gorm.ErrRecordNotFound {
-			if err := tx.Model(&guestRow).
-				Updates(map[string]any{"user_id": userID, "guest_device_id_hash": ""}).Error; err != nil {
-				return err
-			}
-		} else {
+		// Added to the account's row by the same path a read uses, which also
+		// copes with a read on the account's other phone creating that row at
+		// this moment. Moving the guest's row instead would break the
+		// account's one-row-a-day rule in that case.
+		if err := addDailyUsageOn(tx, account, dailyUsageDate(guestRow.UsageDate), guestRow.CreditsUsed); err != nil {
+			return err
+		}
+		if err := tx.Delete(&guestRow).Error; err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// dailyUsageDate is a stored usage_date as YYYY-MM-DD, however the driver
+// returned it.
+func dailyUsageDate(stored string) string {
+	if len(stored) > 10 {
+		return stored[:10]
+	}
+	return stored
 }
 
 func (s *CreditService) GrantSubscriptionPeriod(subscription models.UserSubscription, credits int, validFrom, expiresAt time.Time) (models.CreditGrant, bool, error) {
@@ -764,25 +777,57 @@ func (s *CreditService) GrantSubscriptionPeriod(subscription models.UserSubscrip
 // left today · 3525 total credits left". Only the unspent remainder goes; what
 // was used stays used (see applyRefund). A queued renewal on the same
 // subscription is revoked with it. Safe to call twice.
+//
+// The caller must mark the payment refunded in the same transaction: that is
+// what tells a read returned later not to give its credits back (see
+// revokedGrantReason).
 func RevokeSubscriptionCreditsTx(tx *gorm.DB, subscriptionID uint) (int, error) {
+	grants := func() *gorm.DB {
+		return tx.Where("subscription_id = ? AND source = ?", subscriptionID, GrantSourceSubscriptionPeriod)
+	}
+	return revokeGrantsTx(tx, grants, ReasonSubscriptionRefunded, "refund:grant:%d")
+}
+
+// revokeGrantsTx empties every grant the query selects and returns how many
+// credits that took. Each balance is read under a row lock and written from
+// that read, so a charge or a return made at the same moment is waited for,
+// never skipped over.
+//
+// The owners' subject locks come first. A returned read locks its grants one at
+// a time, in the reverse of the order used here, so without them the two could
+// deadlock. This is the one place the subject lock is not the transaction's
+// first: both callers already hold the payment or subscription row, which
+// nothing holding a subject lock ever writes or locks.
+func revokeGrantsTx(tx *gorm.DB, grantQuery func() *gorm.DB, reasonCode, keyFormat string) (int, error) {
+	var userIDs []uint
+	if err := grantQuery().Model(&models.CreditGrant{}).Where("user_id IS NOT NULL").
+		Distinct("user_id").Order("user_id").Pluck("user_id", &userIDs).Error; err != nil {
+		return 0, err
+	}
+	for _, userID := range userIDs {
+		if err := lockCreditSubject(tx, SubjectForUser(userID)); err != nil {
+			return 0, err
+		}
+	}
+
+	// Empty grants are locked too: one may be about to get a read back from a
+	// writer that skips the subject lock.
 	var grants []models.CreditGrant
-	if err := tx.Where("subscription_id = ? AND source = ? AND credits_remaining > 0", subscriptionID, GrantSourceSubscriptionPeriod).
-		Find(&grants).Error; err != nil {
+	if err := spendingOrder(forUpdate(grantQuery())).Find(&grants).Error; err != nil {
 		return 0, err
 	}
 	revoked := 0
 	for _, grant := range grants {
 		remaining := grant.CreditsRemaining
-		result := tx.Model(&models.CreditGrant{}).Where("id = ? AND credits_remaining = ?", grant.ID, remaining).
-			Update("credits_remaining", 0)
-		if result.Error != nil {
-			return revoked, result.Error
-		}
-		if result.RowsAffected == 0 {
+		if remaining <= 0 {
 			continue
 		}
+		if err := tx.Model(&models.CreditGrant{}).Where("id = ?", grant.ID).
+			Update("credits_remaining", 0).Error; err != nil {
+			return revoked, err
+		}
 		grant.CreditsRemaining = 0
-		if err := createGrantLedger(tx, grant, LedgerDirectionExpiry, remaining, ReasonSubscriptionRefunded, fmt.Sprintf("refund:grant:%d", grant.ID)); err != nil {
+		if err := createGrantLedger(tx, grant, LedgerDirectionExpiry, remaining, reasonCode, fmt.Sprintf(keyFormat, grant.ID)); err != nil {
 			return revoked, err
 		}
 		revoked += remaining
@@ -790,36 +835,89 @@ func RevokeSubscriptionCreditsTx(tx *gorm.DB, subscriptionID uint) (int, error) 
 	return revoked, nil
 }
 
+// revokedGrantReason says why a grant's credits were taken back, or "" if they
+// never were. It reads what the two revocations leave behind, because a grant
+// that was already empty at the time gets no ledger row of its own: a refund
+// leaves the payment refunded, a gift revoke leaves the gifted pass cancelled.
+func revokedGrantReason(tx *gorm.DB, grant models.CreditGrant) (string, error) {
+	if grant.SubscriptionID == nil {
+		return "", nil
+	}
+	var gifts int64
+	if err := tx.Model(&models.UserSubscription{}).
+		Where("id = ? AND provider = ? AND status = ?", *grant.SubscriptionID, GiftPassProvider, "cancelled").
+		Count(&gifts).Error; err != nil {
+		return "", err
+	}
+	if gifts > 0 {
+		return ReasonGiftPassRevoked, nil
+	}
+	if grant.Source != GrantSourceSubscriptionPeriod {
+		return "", nil
+	}
+	var refunds int64
+	if err := tx.Model(&models.Payment{}).
+		Where("subscription_id = ? AND status = ?", *grant.SubscriptionID, models.PaymentStatusRefunded).
+		Count(&refunds).Error; err != nil {
+		return "", err
+	}
+	if refunds > 0 {
+		return ReasonSubscriptionRefunded, nil
+	}
+	return "", nil
+}
+
+// ExpireCredits empties every grant past its end. Each grant is emptied in a
+// transaction of its own, so the job never holds one grant while waiting for
+// another: holding many, as one long transaction did, could deadlock with a
+// refund or a pass revoke taking the same grants in another order. The grant
+// is locked and read again first, so a charge or a return still open on it is
+// waited for and whatever it leaves is taken.
 func (s *CreditService) ExpireCredits() (int, error) {
 	now := s.now()
+	var due []uint
+	if err := s.db.Model(&models.CreditGrant{}).
+		Where("expires_at IS NOT NULL AND expires_at <= ? AND credits_remaining > 0", now).
+		Order("id").Pluck("id", &due).Error; err != nil {
+		return 0, err
+	}
 	expiredCount := 0
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		var grants []models.CreditGrant
-		if err := tx.Where("expires_at IS NOT NULL AND expires_at <= ? AND credits_remaining > 0", now).Find(&grants).Error; err != nil {
-			return err
-		}
-		for _, grant := range grants {
+	var failed error
+	for _, id := range due {
+		expired := false
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			var grant models.CreditGrant
+			err := forUpdate(tx).
+				Where("id = ? AND expires_at IS NOT NULL AND expires_at <= ? AND credits_remaining > 0", id, now).
+				First(&grant).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
 			remaining := grant.CreditsRemaining
-			if remaining <= 0 {
-				continue
-			}
-			result := tx.Model(&models.CreditGrant{}).Where("id = ? AND credits_remaining = ?", grant.ID, remaining).
-				Update("credits_remaining", 0)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected == 0 {
-				continue
+			if err := tx.Model(&models.CreditGrant{}).Where("id = ?", grant.ID).
+				Update("credits_remaining", 0).Error; err != nil {
+				return err
 			}
 			grant.CreditsRemaining = 0
 			if err := createGrantLedger(tx, grant, LedgerDirectionExpiry, remaining, ReasonGrantExpiry, fmt.Sprintf("expiry:grant:%d", grant.ID)); err != nil {
 				return err
 			}
+			expired = true
+			return nil
+		})
+		// One grant that cannot be expired must not hold up the rest.
+		if err != nil {
+			failed = errors.Join(failed, fmt.Errorf("grant %d: %w", id, err))
+			continue
+		}
+		if expired {
 			expiredCount++
 		}
-		return nil
-	})
-	return expiredCount, err
+	}
+	return expiredCount, failed
 }
 
 func (s *CreditService) PurgeAnonymousGuestUsage(retention time.Duration) (AnonymousGuestRetentionResult, error) {
@@ -910,33 +1008,70 @@ func (s *CreditService) PurgeAnonymousGuestUsageBefore(cutoff time.Time) (Anonym
 // second request pass the daily limit on a count read before the first one
 // finished.
 //
-// It must be the first lock the transaction takes. Everything that holds it
-// then locks rows in an order no other holder for that subject can cross, so
-// two requests from one person cannot deadlock. SQLite, used only by tests,
-// runs one transaction at a time and needs none.
+// It must be the first lock the transaction takes, except as revokeGrantsTx
+// explains. A transaction that takes two takes a guest's before an account's.
+// Everything that holds it then locks rows in an order no other holder for that
+// subject can cross, so two requests from one person cannot deadlock. SQLite,
+// used only by tests, runs one transaction at a time and needs none.
 func lockCreditSubject(tx *gorm.DB, subject CreditSubject) error {
 	if tx.Dialector.Name() != "postgres" {
 		return nil
 	}
-	key := "guest:" + strings.TrimSpace(subject.GuestDeviceIDHash)
+	return tx.Exec("SELECT pg_advisory_xact_lock(?, hashtext(?))", creditLockNamespace, creditLockKey(subject)).Error
+}
+
+func creditLockKey(subject CreditSubject) string {
 	if subject.UserID != nil {
-		key = fmt.Sprintf("user:%d", *subject.UserID)
+		return fmt.Sprintf("user:%d", *subject.UserID)
 	}
-	return tx.Exec("SELECT pg_advisory_xact_lock(?, hashtext(?))", creditLockNamespace, key).Error
+	return "guest:" + strings.TrimSpace(subject.GuestDeviceIDHash)
+}
+
+// forUpdate locks the rows a query reads until the transaction ends. SQLite
+// has no such clause, and needs none.
+func forUpdate(tx *gorm.DB) *gorm.DB {
+	if tx.Dialector.Name() == "sqlite" {
+		return tx
+	}
+	return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+}
+
+// spendingOrder is the order grants are spent in, and so the order every
+// transaction that locks several of them takes them in.
+func spendingOrder(query *gorm.DB) *gorm.DB {
+	return query.
+		Order("CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END").
+		Order("expires_at ASC").
+		Order("valid_from ASC").
+		Order("id ASC")
 }
 
 // lockUsageEvent locks the event's subject, then loads the event. The first
 // read only finds whose it is: another settlement may finish while this one
-// waits, so the status must come from the second.
+// waits, so the status must come from the second. A guest signing in may also
+// have moved the event to their account in between; the account's lock is then
+// the one its other settlements take, so it is taken too. That happens once at
+// most, as an account's events never move again.
 func lockUsageEvent(tx *gorm.DB, eventID uint, event *models.AIUsageEvent) error {
 	var owner models.AIUsageEvent
 	if err := tx.Select("user_id", "guest_device_id_hash").First(&owner, eventID).Error; err != nil {
 		return err
 	}
-	if err := lockCreditSubject(tx, subjectFromEvent(owner)); err != nil {
-		return err
+	subject := subjectFromEvent(owner)
+	for {
+		if err := lockCreditSubject(tx, subject); err != nil {
+			return err
+		}
+		*event = models.AIUsageEvent{}
+		if err := tx.First(event, eventID).Error; err != nil {
+			return err
+		}
+		current := subjectFromEvent(*event)
+		if creditLockKey(current) == creditLockKey(subject) {
+			return nil
+		}
+		subject = current
 	}
-	return tx.First(event, eventID).Error
 }
 
 // checkAllowanceTx only reads. A caller that goes on to debit must already
@@ -1072,15 +1207,7 @@ func debitAvailableGrants(tx *gorm.DB, subject CreditSubject, credits int, reaso
 	var grants []models.CreditGrant
 	query := tx.Where("valid_from <= ? AND (expires_at IS NULL OR expires_at > ?) AND credits_remaining > 0", now, now)
 	query = scopeGrants(query, subject)
-	if tx.Dialector.Name() != "sqlite" {
-		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
-	}
-	if err := query.
-		Order("CASE WHEN expires_at IS NULL THEN 1 ELSE 0 END").
-		Order("expires_at ASC").
-		Order("valid_from ASC").
-		Order("id ASC").
-		Find(&grants).Error; err != nil {
+	if err := spendingOrder(forUpdate(query)).Find(&grants).Error; err != nil {
 		return err
 	}
 
@@ -1124,7 +1251,7 @@ func debitAvailableGrants(tx *gorm.DB, subject CreditSubject, credits int, reaso
 	return nil
 }
 
-func refundEventCredits(tx *gorm.DB, event models.AIUsageEvent, credits int, reasonCode string) error {
+func refundEventCredits(tx *gorm.DB, event models.AIUsageEvent, credits int, reasonCode string, now time.Time) error {
 	if credits <= 0 {
 		return nil
 	}
@@ -1158,11 +1285,7 @@ func refundEventCredits(tx *gorm.DB, event models.AIUsageEvent, credits int, rea
 		}
 		// Locked, so that nothing changes the balance between this read and
 		// the write below, including writers that skip the subject lock.
-		grantQuery := tx
-		if tx.Dialector.Name() != "sqlite" {
-			grantQuery = grantQuery.Clauses(clause.Locking{Strength: "UPDATE"})
-		}
-		if err := grantQuery.First(&grant, *debit.GrantID).Error; err != nil {
+		if err := forUpdate(tx).First(&grant, *debit.GrantID).Error; err != nil {
 			return err
 		}
 		newBalance := grant.CreditsRemaining + refund
@@ -1173,9 +1296,28 @@ func refundEventCredits(tx *gorm.DB, event models.AIUsageEvent, credits int, rea
 		if refund <= 0 {
 			continue
 		}
-		if err := tx.Model(&models.CreditGrant{}).Where("id = ?", grant.ID).
-			Update("credits_remaining", newBalance).Error; err != nil {
+		revokedReason, err := revokedGrantReason(tx, grant)
+		if err != nil {
 			return err
+		}
+		// An expired grant is closed the same way: the expiry job may already
+		// have emptied it, and its one expiry row per grant cannot be written
+		// a second time.
+		if revokedReason == "" && grant.ExpiresAt != nil && !grant.ExpiresAt.After(now) {
+			revokedReason = ReasonGrantExpiry
+		}
+		// A revoked or expired grant keeps its balance. The read is still
+		// returned in the ledger, so it counts as not charged, and a second
+		// row takes the credits straight back.
+		balanceAfter := newBalance
+		if revokedReason != "" {
+			balanceAfter = grant.CreditsRemaining
+		}
+		if revokedReason == "" {
+			if err := tx.Model(&models.CreditGrant{}).Where("id = ?", grant.ID).
+				Update("credits_remaining", newBalance).Error; err != nil {
+				return err
+			}
 		}
 		if err := createLedger(tx, models.CreditLedger{
 			UserID:            grant.UserID,
@@ -1183,12 +1325,27 @@ func refundEventCredits(tx *gorm.DB, event models.AIUsageEvent, credits int, rea
 			GrantID:           &grant.ID,
 			Direction:         LedgerDirectionRefund,
 			Credits:           refund,
-			BalanceAfter:      newBalance,
+			BalanceAfter:      balanceAfter,
 			ReasonCode:        reasonCode,
 			IdempotencyKey:    debit.IdempotencyKey + ":refund",
 			AIUsageEventID:    &event.ID,
 		}); err != nil {
 			return err
+		}
+		if revokedReason != "" {
+			if err := createLedger(tx, models.CreditLedger{
+				UserID:            grant.UserID,
+				GuestDeviceIDHash: grant.GuestDeviceIDHash,
+				GrantID:           &grant.ID,
+				Direction:         LedgerDirectionExpiry,
+				Credits:           refund,
+				BalanceAfter:      grant.CreditsRemaining,
+				ReasonCode:        revokedReason,
+				IdempotencyKey:    debit.IdempotencyKey + ":revoked",
+				AIUsageEventID:    &event.ID,
+			}); err != nil {
+				return err
+			}
 		}
 		remaining -= refund
 	}
@@ -1220,10 +1377,15 @@ func refundedCreditsForDebit(tx *gorm.DB, debit models.CreditLedger) (int, error
 // zero. The database does the arithmetic, so no change is lost to another
 // writer, and losing the race to create the day's row turns into an update.
 func adjustDailyUsage(tx *gorm.DB, subject CreditSubject, at time.Time, delta int) error {
+	return addDailyUsageOn(tx, subject, at.UTC().Format("2006-01-02"), delta)
+}
+
+// addDailyUsageOn adds delta to the subject's count for usageDate
+// (YYYY-MM-DD), creating the row if there is none.
+func addDailyUsageOn(tx *gorm.DB, subject CreditSubject, usageDate string, delta int) error {
 	if delta == 0 {
 		return nil
 	}
-	usageDate := at.UTC().Format("2006-01-02")
 	add := func() (int64, error) {
 		query := tx.Model(&models.DailyCreditUsage{}).Where("usage_date = ?", usageDate)
 		result := scopeDailyUsage(query, subject).Update(

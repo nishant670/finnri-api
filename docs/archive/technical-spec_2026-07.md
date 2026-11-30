@@ -1,5 +1,7 @@
 # FINNRI MVP Technical Specification
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. July 2026 MVP spec. Current shape: [ARCHITECTURE.md](../ARCHITECTURE.md), [API_SPEC.md](../API_SPEC.md) (`openapi.yaml` is the contract), [DATA_MODEL.md](../DATA_MODEL.md) and [AI_PARSING.md](../AI_PARSING.md).
+
 > Product authority: `/docs/PRD.md` and `/docs/MVP_SCOPE.md`. Supporting contracts live in `/docs/ARCHITECTURE.md`, `/docs/DATA_MODEL.md`, `/docs/API_SPEC.md`, `/docs/AI_PARSING.md`, and `/docs/UI_UX_GUIDELINES.md`. If this document conflicts with them, the updated product docs take priority.
 
 ## 1. Purpose and scope

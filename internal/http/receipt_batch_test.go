@@ -211,3 +211,70 @@ func TestFailureCooldownWeighsABatchOfManyFailures(t *testing.T) {
 		t.Fatalf("active=%v failures=%d", active, failures)
 	}
 }
+
+// ENG-14: a new batch id for every three photos must not buy nearly three times
+// the free failed reads. Twice the threshold in actual failures is the most.
+func TestFailureCooldownAlsoCapsActualFailures(t *testing.T) {
+	cfg := &config.Config{
+		AIFailedParseCooldownThreshold: 5,
+		AIFailedParseCooldownWindowMin: 15,
+		AIFailedParseCooldownMinutes:   10,
+	}
+	for _, tc := range []struct {
+		name    string
+		groups  []int // failed reads under each new batch id
+		singles int
+		paused  bool
+		strikes int64
+	}{
+		{"nine, in threes", []int{3, 3, 3}, 0, false, 3},
+		{"ten, in threes and one more", []int{3, 3, 3}, 1, true, 4},
+		{"twelve, in threes: four strikes only", []int{3, 3, 3, 3}, 0, true, 4},
+		{"ten in one batch", []int{10}, 0, true, 4},
+		{"five on their own, as before", nil, 5, true, 5},
+		{"four on their own, as before", nil, 4, false, 4},
+		{"one blurry scan of five bills", []int{5}, 0, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := newReceiptContext(t, receiptTestPNG)
+			user, _ := ctx.Get("user")
+			userID := user.(*models.User).ID
+			for index, count := range tc.groups {
+				seedBatchUsage(t, userID, fmt.Sprintf("batch-cap-%05d", index), billing.UsageStatusFailedAfterProvider, count)
+			}
+			seedBatchUsage(t, userID, "", billing.UsageStatusFailedAfterProvider, tc.singles)
+
+			active, retryAt, failures, err := activeAIFailureCooldown(billing.SubjectForUser(userID), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if active != tc.paused || failures != tc.strikes {
+				t.Fatalf("paused=%v strikes=%d, want %v and %d", active, failures, tc.paused, tc.strikes)
+			}
+			if active && !retryAt.After(time.Now()) {
+				t.Fatalf("retry at %v is not ahead", retryAt)
+			}
+		})
+	}
+}
+
+func TestFailedReadCapRefusesTheNextReadBeforeTheProvider(t *testing.T) {
+	server := newReceiptServer(t, receiptBatchTestReply)
+	server.cfg.AIFailedParseCooldownThreshold = 5
+	server.cfg.AIFailedParseCooldownWindowMin = 15
+	server.cfg.AIFailedParseCooldownMinutes = 10
+	ctx, response := newReceiptContext(t, receiptTestPNG)
+	user, _ := ctx.Get("user")
+	userID := user.(*models.User).ID
+	for index := range 3 {
+		seedBatchUsage(t, userID, fmt.Sprintf("batch-old-%05d", index), billing.UsageStatusFailedAfterProvider, 3)
+	}
+	seedBatchUsage(t, userID, "batch-old-00003", billing.UsageStatusFailedAfterProvider, 1)
+	ctx.Request.Header.Set(receiptBatchHeader, "batch-new-00001")
+
+	server.handleParseReceipt(ctx)
+
+	if response.Code != 429 || !strings.Contains(response.Body.String(), `"ai_parse_cooldown_active"`) {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+}
