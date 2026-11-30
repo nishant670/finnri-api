@@ -25,7 +25,7 @@ Railway doesn't read `.railway/` on deploy. Apply it by hand, one environment at
 
 ```bash
 cd .railway && npm ci && cd ..
-railway config plan  --environment staging     # expect "already up to date"
+railway config plan  --environment staging     # "already up to date" once applied
 railway config apply --environment staging
 railway config plan  --environment production
 railway config apply --environment production
