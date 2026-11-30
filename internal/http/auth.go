@@ -445,7 +445,7 @@ func (s *Server) resolveGuest(deviceID, secretHash string) (models.User, bool, e
 	// Claim it. Guarded on the hash still being empty, so of two installs
 	// racing for one legacy guest exactly one wins.
 	claimed := database.DB.Model(&models.User{}).
-		Where("id = ? AND is_guest = ? AND guest_secret_hash = ?", user.ID, true, "").
+		Where("id = ? AND is_guest = ? AND TRIM(guest_secret_hash) = ?", user.ID, true, "").
 		UpdateColumn("guest_secret_hash", secretHash)
 	if claimed.Error != nil {
 		return models.User{}, false, claimed.Error
