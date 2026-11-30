@@ -1,5 +1,7 @@
 # FINNRI UI/UX Guidelines
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. July 2026 principles. UI rules live in `finnri-app/CLAUDE.md` and the brand in `finnri/docs/brand/README.md`.
+
 ## Principles
 - Speed: common actions under 3 taps.
 - Clarity: numbers are the hero.

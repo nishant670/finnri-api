@@ -1,5 +1,7 @@
 # FINNRI MVP Scope
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. July 2026 MVP scope; the product has long outgrown it. Current scope: `PRODUCT_BRIEF.md` in the shared `finnri/docs/` folder.
+
 ## MVP Goal
 Prove that users will form a daily finance-tracking habit when capture is effortless, confirmation is trusted, and insights are useful.
 

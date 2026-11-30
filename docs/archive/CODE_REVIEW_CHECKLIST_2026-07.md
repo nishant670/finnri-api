@@ -1,5 +1,7 @@
 # FINNRI Code Review Checklist
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. July 2026 MVP review questions. The rules a change must follow are in [CLAUDE.md](../../CLAUDE.md).
+
 ## Product
 - Does this support the MVP habit loop?
 - Is the feature in MVP scope?
