@@ -83,7 +83,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 				c.Next()
 				return
 			}
-			if c.GetHeader("Authorization") != "Bearer "+cfg.AuthBearer {
+			if !staticBearerMatches(c.GetHeader("Authorization"), cfg.AuthBearer) {
 				log.Printf("[ERROR] Auth Fail: %s (authorization header present: %t)", c.Request.URL.Path, c.GetHeader("Authorization") != "")
 				c.AbortWithStatusJSON(401, gin.H{"error": "unauthorized"})
 				return
