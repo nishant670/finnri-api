@@ -1,7 +1,8 @@
 
 openapi: 3.1.0
 info:
-  title: FINNRI MVP API
+  title: Finnri API
+  description: The API behind the Finnri app and finnri.app. Finnri helps people in India track money in and out, find where it leaks, and save towards goals.
   version: 1.1.0
 servers:
   - url: http://localhost:8080
