@@ -592,7 +592,10 @@ paths:
         "400":
           description: Invalid payload
         "409":
-          description: The Idempotency-Key was cancelled (`entry_key_cancelled`)
+          description: >-
+            The Idempotency-Key was cancelled (`entry_key_cancelled`), or the
+            entry it saved has since been deleted (`entry_deleted`). Neither
+            writes anything.
         "422":
           description: Field validation or account ownership failed
           content:
@@ -712,10 +715,13 @@ paths:
       description: >-
         Returns the entry the key saved. If it saved none, the key is cancelled
         for good: a create carrying it, even one already on its way, is refused
-        with 409 `entry_key_cancelled`. Safe to repeat.
+        with 409 `entry_key_cancelled`. If the entry it saved has since been
+        deleted, the answer is `deleted` (neither saved nor cancelled), and a
+        create carrying the key is refused with 409 `entry_deleted`. Safe to
+        repeat.
       responses:
         "200":
-          description: Either the saved entry, or the key is now cancelled
+          description: The saved entry, the key now cancelled, or the entry deleted
           content:
             application/json:
               schema:
@@ -726,6 +732,9 @@ paths:
                     type: boolean
                   cancelled:
                     type: boolean
+                  deleted:
+                    type: boolean
+                    description: The key saved an entry that has since been deleted.
                   entry:
                     $ref: "#/components/schemas/SavedEntry"
         "401":
