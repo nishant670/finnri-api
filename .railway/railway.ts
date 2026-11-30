@@ -33,7 +33,9 @@ export default defineRailway((ctx) => {
     preDeploy: "/app/migrate",
     healthcheck: "/health",
     healthcheckTimeout: 300,
-    deploy: { restartPolicyType: "ON_FAILURE", restartPolicyMaxRetries: 10 },
+    // Restart policy is left at Railway's default, ON_FAILURE with 10 retries
+    // (what railway.json set). Railway stores the default as empty, so writing
+    // it here shows up as a change on every plan.
     // Exactly one replica: see RAILWAY_NOTES.md.
     replicas: { ams: 1 },
     // Custom domains are added in the dashboard; listing one here only keeps it.

@@ -19,13 +19,13 @@
 
 ## Service settings live in `.railway/railway.ts` (Infrastructure as Code)
 
-Railway stops reading `railway.json` (Config as Code) at its cutoff. Until then it still overrides the dashboard, which on its own has the default builder and no pre-deploy migrate, health check or restart policy. `.railway/railway.ts` carries the same settings for both environments (production deploys `main`, staging deploys `testing/receipts-and-statements`). It also pins the uploads volume, because leaving the volume out makes apply detach it. Variables stay unmanaged, so the file never touches secrets.
+Railway stops reading `railway.json` (Config as Code) at its cutoff. Until then it still overrides the dashboard, which on its own has the default builder and no pre-deploy migrate, health check or restart policy. `.railway/railway.ts` carries the same settings for both environments (production deploys `main`, staging deploys `testing/receipts-and-statements`). It also pins the uploads volume, because leaving the volume out makes apply detach it. The restart policy is left out on purpose: railway.json set Railway's default (ON_FAILURE, 10 retries), and Railway stores the default as empty, so writing it in the file showed as a change on every plan. Variables stay unmanaged, so the file never touches secrets.
 
 Railway doesn't read `.railway/` on deploy. Apply it by hand, one environment at a time:
 
 ```bash
 cd .railway && npm ci && cd ..
-railway config plan  --environment staging     # expect 2 changes, 0 destroy
+railway config plan  --environment staging     # expect "already up to date"
 railway config apply --environment staging
 railway config plan  --environment production
 railway config apply --environment production
