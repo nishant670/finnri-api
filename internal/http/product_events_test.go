@@ -198,3 +198,31 @@ func TestProductFunnelLeavesOutTestUsers(t *testing.T) {
 		t.Fatalf("include_test funnel: people=%d app_opened=%d, want 2 and 3", everyone.People, opened(everyone))
 	}
 }
+
+// GRW-7: the capture trays, cards and recurring income.
+func TestProductEventsAcceptTrayCardAndRecurringIncomeSteps(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	_, token := createBillingTestUserSession(t)
+
+	events := []productEventInput{
+		{Name: "tray_opened", Label: "voice"},
+		{Name: "tray_discarded", Label: "receipt"},
+		{Name: "tray_saved_separate", Label: "text"},
+		{Name: "tray_saved_one", Label: "voice"},
+		{Name: "tray_save_failed", Label: "receipt"},
+		{Name: "tray_row_removed", Label: "voice"},
+		{Name: "card_added", Label: "credit"},
+		{Name: "card_picked"},
+		{Name: "recurring_income_created"},
+	}
+	result := postProductEvents(t, router, token, events, http.StatusOK)
+	if result["accepted"] != float64(len(events)) || result["dropped"] != float64(0) {
+		t.Fatalf("accepted/dropped = %v/%v, want %d/0", result["accepted"], result["dropped"], len(events))
+	}
+	// A card's name is not a label.
+	result = postProductEvents(t, router, token, []productEventInput{{Name: "card_picked", Label: "HDFC Millennia"}}, http.StatusOK)
+	if result["accepted"] != float64(0) {
+		t.Fatalf("a card name was stored as a label: %v", result)
+	}
+}

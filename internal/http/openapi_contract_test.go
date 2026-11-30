@@ -55,6 +55,128 @@ func TestOpenAPIOperationsAreRegisteredRoutes(t *testing.T) {
 	}
 }
 
+// undocumentedV1Routes are the registered /v1 routes that openapi.yaml does
+// not describe yet (QA-8, listed 2026-11-30). The list exists so the reverse
+// check below can pass today and still fail for any NEW undocumented route.
+// It should only ever shrink: document a route in openapi.yaml and delete its
+// line here (the test fails on a line that is no longer needed). Do not add to
+// it to make a new route pass — document the new route instead.
+var undocumentedV1Routes = map[string]bool{
+	// Sign-in and account. Public auth flows plus the profile update.
+	"POST /v1/auth/google":     true,
+	"POST /v1/auth/guest":      true,
+	"POST /v1/auth/identify":   true,
+	"POST /v1/auth/login":      true,
+	"POST /v1/auth/otp/send":   true,
+	"POST /v1/auth/otp/verify": true,
+	"POST /v1/auth/pin/reset":  true,
+	"POST /v1/auth/register":   true,
+	"PUT /v1/user":             true,
+
+	// Billing: plans, Razorpay checkout and its webhook, payment history.
+	"GET /v1/billing/checkout/:order_id":      true,
+	"GET /v1/billing/payments":                true,
+	"GET /v1/billing/plans":                   true,
+	"GET /v1/billing/status":                  true,
+	"POST /v1/billing/checkout":               true,
+	"POST /v1/billing/lifetime-quote/request": true,
+	"POST /v1/billing/webhook":                true,
+
+	// AI credits and usage history.
+	"GET /v1/ai/credits": true,
+	"GET /v1/ai/usage":   true,
+
+	// Admin console (web dashboard only, behind the admin check).
+	"GET /v1/admin/audience":                          true,
+	"GET /v1/admin/card-products":                     true,
+	"GET /v1/admin/feedback/:id/attachments/:index":   true,
+	"GET /v1/admin/trials":                            true,
+	"PATCH /v1/admin/users/:id/test":                  true,
+	"POST /v1/admin/card-products":                    true,
+	"POST /v1/admin/gifts/bulk":                       true,
+	"POST /v1/admin/users/:id/passes":                 true,
+	"POST /v1/admin/users/:id/passes/:pass_id/revoke": true,
+	"PUT /v1/admin/card-products/:id":                 true,
+
+	// Splits: activity feed, bill lookup, group invites and leaving.
+	"DELETE /v1/split/groups/:id/invites/:invite_id": true,
+	"GET /v1/split/activity":                         true,
+	"GET /v1/split/bills/by-entry/:entry_id":         true,
+	"GET /v1/split/groups/:id/invites":               true,
+	"GET /v1/split/invites/:token":                   true,
+	"POST /v1/split/groups/:id/invite-link":          true,
+	"POST /v1/split/groups/:id/invites":              true,
+	"POST /v1/split/groups/:id/leave":                true,
+	"POST /v1/split/invites/:token/accept":           true,
+
+	// Subscriptions and autopay occurrences.
+	"GET /v1/subscription-occurrences":              true,
+	"POST /v1/subscription-occurrences/:id/confirm": true,
+	"POST /v1/subscription-occurrences/:id/revert":  true,
+	"POST /v1/subscriptions/sync":                   true,
+
+	// Quick prompts (saved one-tap entries).
+	"DELETE /v1/quick-prompts/:id": true,
+	"GET /v1/quick-prompts":        true,
+	"POST /v1/quick-prompts":       true,
+	"PUT /v1/quick-prompts/:id":    true,
+
+	// Everything else: account categories, statements, uploads, push devices,
+	// feedback.
+	"DELETE /v1/push-devices":         true,
+	"GET /v1/accounts/:id/categories": true,
+	"GET /v1/uploads/:name/url":       true,
+	"PATCH /v1/statements/:id":        true,
+	"POST /v1/feedback":               true,
+	"POST /v1/push-devices":           true,
+}
+
+// The reverse of TestOpenAPIOperationsAreRegisteredRoutes (QA-8): every route
+// the server registers under /v1 must be in openapi.yaml or on the exemption
+// list above, and every exemption must still be needed.
+func TestRegisteredV1RoutesAreDocumented(t *testing.T) {
+	doc := readOpenAPIDocument(t)
+	documented := map[string]bool{}
+	for path, operations := range doc.Paths {
+		for method := range operations {
+			if registeredMethod, ok := openAPIHTTPMethods[strings.ToLower(method)]; ok {
+				documented[registeredMethod+" "+openAPIPathToGin(path)] = true
+			}
+		}
+	}
+	registered := registeredRouteSet(t)
+
+	var undocumented []string
+	for route := range registered {
+		path := strings.SplitN(route, " ", 2)[1]
+		if path != "/v1" && !strings.HasPrefix(path, "/v1/") {
+			continue
+		}
+		if !documented[route] && !undocumentedV1Routes[route] {
+			undocumented = append(undocumented, route)
+		}
+	}
+
+	var stale []string
+	for route := range undocumentedV1Routes {
+		switch {
+		case documented[route]:
+			stale = append(stale, route+" (now in openapi.yaml)")
+		case !registered[route]:
+			stale = append(stale, route+" (no longer registered)")
+		}
+	}
+
+	if len(undocumented) > 0 {
+		sort.Strings(undocumented)
+		t.Errorf("registered /v1 routes missing from openapi.yaml — document them:\n%s", strings.Join(undocumented, "\n"))
+	}
+	if len(stale) > 0 {
+		sort.Strings(stale)
+		t.Errorf("remove these lines from undocumentedV1Routes:\n%s", strings.Join(stale, "\n"))
+	}
+}
+
 func TestOpenAPILocalSchemaRefsResolveToValidJSON(t *testing.T) {
 	root := projectRoot(t)
 	node := readOpenAPINode(t)

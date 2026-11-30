@@ -111,6 +111,16 @@ func monthlyReviewRange(month string, location *time.Location) (dashboardRange, 
 	}, nil
 }
 
+// monthlyReviewNow is the review endpoint's clock. It is a variable only so
+// tests can pin "today" instead of depending on the date they happen to run.
+var monthlyReviewNow = time.Now
+
+// monthHasEnded reports whether the whole month in dateRange is in the past at
+// now: the first instant of the following month has been reached.
+func monthHasEnded(dateRange dashboardRange, now time.Time) bool {
+	return !now.Before(dateRange.Start.AddDate(0, 1, 0))
+}
+
 // mostRecentClosedMonth is the only month a review may ever describe. A review
 // of a month still being lived in would be wrong by whatever happens next.
 func mostRecentClosedMonth(now time.Time) string {
@@ -466,9 +476,10 @@ func (s *Server) getMonthlyReview(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 	location := loadLocationOrIndia(c.Query("tz"), s.cfg.TZDefault)
 
+	now := monthlyReviewNow().In(location)
 	month := strings.TrimSpace(c.Query("month"))
 	if month == "" {
-		month = mostRecentClosedMonth(time.Now().In(location))
+		month = mostRecentClosedMonth(now)
 	}
 	dateRange, err := monthlyReviewRange(month, location)
 	if err != nil {
@@ -479,8 +490,11 @@ func (s *Server) getMonthlyReview(c *gin.Context) {
 		return
 	}
 	// A month still being lived in is not reviewable: every figure would change
-	// before the month it describes was over.
-	if !dateRange.End.Before(time.Now().In(location)) {
+	// before the month it describes was over. dateRange.End is midnight at the
+	// START of the last day, so the month has only ended once the next month has
+	// begun in the caller's time zone (India by default) — not merely once its
+	// last day has started.
+	if !monthHasEnded(dateRange, now) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"error":  "invalid_month",
 			"fields": gin.H{"month": "must be a month that has already ended"},
