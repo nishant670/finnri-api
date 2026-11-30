@@ -2,3 +2,6 @@
 .DS_Store
 main
 uploads/
+
+# Railway IaC SDK (installed with `cd .railway && npm ci`)
+.railway/node_modules/
