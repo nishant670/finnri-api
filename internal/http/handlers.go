@@ -2085,8 +2085,18 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			return fmt.Errorf("detach payments: %w", err)
 		}
 
-		// A file somebody else's record still names, or one never attached, keeps
-		// its row without the person.
+		// Everything the person uploaded goes with them, including files they
+		// never attached: deleteLocalUploadFiles removes each one no record names
+		// once this commits. A file somebody else's record still names (a shared
+		// split receipt) stays, and keeps its row without the person.
+		var uploaded []string
+		if err := tx.Model(&models.Upload{}).Where("user_id = ?", user.ID).
+			Pluck("name", &uploaded).Error; err != nil {
+			return fmt.Errorf("list uploads: %w", err)
+		}
+		for _, name := range uploaded {
+			attachments = append(attachments, uploadDir+"/"+name)
+		}
 		if err := tx.Model(&models.Upload{}).Where("user_id = ?", user.ID).
 			Update("user_id", nil).Error; err != nil {
 			return fmt.Errorf("detach uploads: %w", err)

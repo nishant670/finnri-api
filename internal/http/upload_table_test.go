@@ -564,6 +564,7 @@ func TestSweepRemovesNothingWhenTheSearchFails(t *testing.T) {
 func TestDeletedFilesAndAccountsLeaveNoRecords(t *testing.T) {
 	w := newUploadWorld(t)
 	used, unused := w.uploadAs(t, w.memberToken), w.uploadAs(t, w.memberToken)
+	other := w.uploadAs(t, w.ownerToken)
 	w.createEntry(t, w.memberToken, used)
 	status, body := w.request(t, http.MethodDelete, "/v1/user", w.memberToken, nil)
 	if status != http.StatusOK {
@@ -572,9 +573,13 @@ func TestDeletedFilesAndAccountsLeaveNoRecords(t *testing.T) {
 	if _, found := uploadRow(t, used); found || fileExists(used) {
 		t.Fatal("the deleted receipt kept its file or record")
 	}
-	row, found := uploadRow(t, unused)
-	if !found || row.UserID != nil {
-		t.Fatalf("an unused upload of a deleted account: found=%v owner=%v", found, row.UserID)
+	// A file the person uploaded and never attached is theirs alone: it goes too.
+	if _, found := uploadRow(t, unused); found || fileExists(unused) {
+		t.Fatal("an unused upload of a deleted account kept its file or record")
+	}
+	// The other person's files are untouched.
+	if _, found := uploadRow(t, other); !found || !fileExists(other) {
+		t.Fatal("deleting one account removed another person's upload")
 	}
 }
 
