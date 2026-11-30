@@ -1,0 +1,8 @@
+{
+  "name": "finnri-api-railway-config",
+  "private": true,
+  "description": "Railway infrastructure-as-code for finnri-api. Not part of the Go build.",
+  "dependencies": {
+    "railway": "3.19.1"
+  }
+}
