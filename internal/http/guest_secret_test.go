@@ -209,3 +209,36 @@ func TestStartForFreeAfterSigningOutOfGoogle(t *testing.T) {
 	// alone, and is told so rather than handed it.
 	guestIn(map[string]string{"device_id": "signout-device"}, http.StatusUnauthorized)
 }
+
+// On Postgres guest_secret_hash is char(64), so a guest from before secrets
+// comes back with 64 spaces rather than "". That once read as "already has a
+// secret" and answered guest_credentials_invalid to the guest's own phone.
+func TestLegacyGuestWithAPaddedEmptySecretIsStillClaimed(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	signIn := func(body map[string]string, status int) AuthResponse {
+		return performJSONRequest[AuthResponse](t, router, http.MethodPost, "/v1/auth/guest", "", body, status)
+	}
+
+	legacy := signIn(map[string]string{"device_id": "padded-legacy-device"}, http.StatusOK)
+	if legacy.User == nil {
+		t.Fatal("expected a legacy guest")
+	}
+	if err := database.DB.Model(&models.User{}).Where("id = ?", legacy.User.ID).
+		UpdateColumn("guest_secret_hash", strings.Repeat(" ", 64)).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	claimed := signIn(map[string]string{"device_id": "padded-legacy-device", "guest_secret": testGuestSecret}, http.StatusOK)
+	if claimed.User == nil || claimed.User.ID != legacy.User.ID {
+		t.Fatal("a padded empty secret must still let the first secret claim the guest")
+	}
+	var stored models.User
+	if err := database.DB.First(&stored, legacy.User.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.GuestSecretHash != hashGuestSecret(testGuestSecret) {
+		t.Fatalf("the claim must store the secret's hash, got %q", stored.GuestSecretHash)
+	}
+	signIn(map[string]string{"device_id": "padded-legacy-device", "guest_secret": otherTestGuestSecret}, http.StatusUnauthorized)
+}

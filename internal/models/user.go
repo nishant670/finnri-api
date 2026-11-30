@@ -2,6 +2,7 @@ package models
 
 import (
 	"finnri/internal/identity"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -46,6 +47,14 @@ type User struct {
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 	HasPin         bool      `gorm:"-" json:"has_pin"`
+}
+
+// AfterFind undoes CHAR padding. guest_secret_hash is char(64), and Postgres
+// hands an empty one back as 64 spaces, which reads as "this guest already has
+// a secret" and locked every guest from before secrets out of its own records.
+func (user *User) AfterFind(_ *gorm.DB) error {
+	user.GuestSecretHash = strings.TrimRight(user.GuestSecretHash, " ")
+	return nil
 }
 
 func (user *User) BeforeSave(_ *gorm.DB) error {
