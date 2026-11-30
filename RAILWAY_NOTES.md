@@ -1,6 +1,6 @@
 # Railway runtime notes
 
-- Keep `deploy.numReplicas` at `1` while HTTP rate limits use the in-process
+- Keep the replica count at `1` (`replicas` in `.railway/railway.ts`) while HTTP rate limits use the in-process
   token buckets in `internal/http/middleware.go`. Every additional replica has
   an independent bucket and therefore multiplies the effective limit.
 - Before increasing the replica count, move rate-limit state to a shared store
@@ -19,9 +19,9 @@
 
 ## Service settings live in `.railway/railway.ts` (Infrastructure as Code)
 
-Railway stops reading `railway.json` (Config as Code) at its cutoff. Until then it still overrides the dashboard, which on its own has the default builder and no pre-deploy migrate, health check or restart policy. `.railway/railway.ts` carries the same settings for both environments (production deploys `main`, staging deploys `testing/receipts-and-statements`). It also pins the uploads volume, because leaving the volume out makes apply detach it. The restart policy is left out on purpose: railway.json set Railway's default (ON_FAILURE, 10 retries), and Railway stores the default as empty, so writing it in the file showed as a change on every plan. Variables stay unmanaged, so the file never touches secrets.
+`.railway/railway.ts` holds the API service's settings for both environments (production deploys `main`, staging deploys `testing/receipts-and-statements`): Dockerfile build, `/app/migrate` before each deploy, the `/health` check, one replica, and the uploads volume. Leaving the volume out would make apply detach it. It replaced `railway.json` (Config as Code, retired by Railway) on 2026-11-30. The restart policy is left out on purpose: Railway's default is ON_FAILURE with 10 retries, and Railway stores the default as empty, so writing it in the file showed as a change on every plan. Variables stay unmanaged, so the file never touches secrets.
 
-Railway doesn't read `.railway/` on deploy. Apply it by hand, one environment at a time:
+Railway doesn't read `.railway/` on deploy, so change settings here, not in the dashboard, and apply by hand one environment at a time:
 
 ```bash
 cd .railway && npm ci && cd ..
@@ -31,4 +31,4 @@ railway config plan  --environment production
 railway config apply --environment production
 ```
 
-Delete `railway.json` only after both applies, and once `railway config plan` reports no changes in either environment.
+Never apply a plan that destroys something or detaches the volume.
