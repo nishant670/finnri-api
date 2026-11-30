@@ -2,6 +2,7 @@ package http
 
 import (
 	"encoding/binary"
+	"log"
 
 	"finnri/internal/ai"
 )
@@ -13,8 +14,10 @@ They used to be priced by file size, which only worked while every app
 recorded at the same bitrate. Spoken-day batches (P105) record at speech
 quality, about a quarter of the bytes per second, so size alone would price a
 90-second day as a short clip. The length is read from the audio file itself —
-the MPEG-4 `mvhd` box both platforms write — never from anything the app says.
-A file whose length can't be read falls back to the old size tiers.
+the MPEG-4 `mvhd` box both platforms write, and checked against the audio the
+file actually lists (voice_verify.go), since the box is the sender's to write.
+A file whose length can't be read falls back to the old size tiers, unless the
+server is set to refuse files it can't verify.
 */
 
 const (
@@ -22,6 +25,11 @@ const (
 	voiceMediumMaxSeconds = 120
 	voiceShortMaxBytes    = 512 * 1024
 	voiceMediumMaxBytes   = 1536 * 1024
+	// voiceLengthSlackSeconds is how far the listed audio may run past the
+	// label before it counts instead. An encoder's lead-in makes an honest
+	// file's list longer by under 0.2 s, which must not move a clip across a
+	// price line.
+	voiceLengthSlackSeconds = 1.0
 )
 
 // classifyVoiceParseAction picks the voice action (and so the price) for a
@@ -31,7 +39,7 @@ func classifyVoiceParseAction(audio []byte) (ai.ActionCode, bool) {
 	if size > voiceMediumMaxBytes {
 		return "", true
 	}
-	if seconds, ok := mp4DurationSeconds(audio); ok {
+	if seconds, ok := voiceClipSeconds(audio); ok {
 		switch {
 		case seconds <= voiceShortMaxSeconds:
 			return ai.ActionTransactionParseVoiceShort, false
@@ -45,6 +53,31 @@ func classifyVoiceParseAction(audio []byte) (ai.ActionCode, bool) {
 		return ai.ActionTransactionParseVoiceShort, false
 	}
 	return ai.ActionTransactionParseVoiceMedium, false
+}
+
+// voiceClipSeconds is the label's length, or the listed audio's when that is
+// clearly longer. A label is never used to make a clip shorter than its audio.
+func voiceClipSeconds(audio []byte) (float64, bool) {
+	labelled, ok := mp4DurationSeconds(audio)
+	if listed, _ := mp4AudioSeconds(audio); listed > 0 && (!ok || listed > labelled+voiceLengthSlackSeconds) {
+		return listed, true
+	}
+	return labelled, ok
+}
+
+// checkVoiceUpload logs what is odd about a voice upload and returns why its
+// length can't be verified, or "". Only sizes, lengths and a fixed reason are
+// logged, nothing of the recording. The lines are how to tell that real phones
+// pass before AI_VOICE_REQUIRE_VERIFIED is turned on.
+func checkVoiceUpload(audio []byte) string {
+	listed, problem := mp4AudioSeconds(audio)
+	if labelled, ok := mp4DurationSeconds(audio); ok && listed > labelled+voiceLengthSlackSeconds {
+		log.Printf("voice_length_corrected labelled=%.1f listed=%.1f bytes=%d", labelled, listed, len(audio))
+	}
+	if problem != "" {
+		log.Printf("voice_unverified reason=%s bytes=%d", problem, len(audio))
+	}
+	return problem
 }
 
 // mp4DurationSeconds reads the movie length from an MPEG-4 / 3GP file's
