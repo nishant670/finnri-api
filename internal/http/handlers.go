@@ -2085,6 +2085,13 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			return fmt.Errorf("detach payments: %w", err)
 		}
 
+		// A file somebody else's record still names, or one never attached, keeps
+		// its row without the person.
+		if err := tx.Model(&models.Upload{}).Where("user_id = ?", user.ID).
+			Update("user_id", nil).Error; err != nil {
+			return fmt.Errorf("detach uploads: %w", err)
+		}
+
 		guestDeviceHash := ""
 		if user.DeviceID != nil {
 			guestDeviceHash = billing.HashUsageKey(*user.DeviceID)
@@ -2247,7 +2254,9 @@ func deleteLocalUploadFiles(attachments []string) {
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("failed_delete_upload file=%s err=%v", filepath.Base(path), err)
+			continue
 		}
+		forgetUpload(filepath.Base(path))
 	}
 }
 

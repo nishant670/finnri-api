@@ -1576,7 +1576,8 @@ paths:
         determined by sniffing the file's leading bytes; the client-supplied
         filename and Content-Type are ignored. The file is saved under a random
         name and served from an unauthenticated static route, so the returned
-        URL is effectively a capability - treat it as secret.
+        URL is effectively a capability - treat it as secret. Each account has
+        a limit on stored files and bytes, in total and per 24 hours.
       requestBody:
         required: true
         content:
@@ -1603,7 +1604,13 @@ paths:
         "400":
           description: No file provided
         "413":
-          description: File exceeds MAX_UPLOAD_MB
+          description: >
+            File exceeds MAX_UPLOAD_MB, or (`upload_storage_full`) the
+            account's stored files have reached their limit
+        "429":
+          description: >
+            `upload_daily_limit`, the account's limit for 24 hours, or
+            `rate_limited`
         "415":
           description: File type is not an accepted image or PDF
           content:

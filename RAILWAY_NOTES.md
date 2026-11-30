@@ -32,3 +32,20 @@ railway config apply --environment production
 ```
 
 Never apply a plan that destroys something or detaches the volume.
+
+## Stored files: records, limits and the sweep
+
+- The pre-deploy migration creates the `uploads` table but does not see the
+  volume. The server records the files already there when it starts, in the
+  daily maintenance job (`MAINTENANCE_JOBS_ENABLED`). Check the first
+  `upload_sweep ... recorded=N` log line against the file count on the volume.
+- `UPLOAD_SWEEP_MODE` defaults to `report`: unused files are logged
+  (`upload_sweep_unused`, up to 50 names) and nothing is removed. Before
+  choosing `delete`: take a copy of the volume, check that `DATABASE_URL` is the
+  database that belongs to this volume, and spot-check the reported names.
+- In `delete` mode the first run only marks; a file goes on a run at least 7
+  days later, at most `UPLOAD_SWEEP_MAX_DELETES` per run, each logged as
+  `upload_sweep_removed`. After restoring an older database, set the mode back
+  to `report`: files saved since that backup would look unused.
+- A `pg_trgm unavailable` warning in the migration log means file lookups are
+  unindexed. Nothing else depends on it.

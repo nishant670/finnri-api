@@ -19,9 +19,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Only the credit concurrency tests use this: SQLite runs one transaction at
-    # a time, so it cannot show two requests overlapping. It exists for this job
-    # alone and holds nothing.
+    # For what SQLite cannot show: credit and upload requests overlapping, and
+    # the upload sweep against the real schema. It exists for this job alone and
+    # holds nothing.
     services:
       postgres:
         image: postgres:16

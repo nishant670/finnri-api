@@ -61,6 +61,7 @@ func Migrate() error {
 		&models.PaymentRefund{},
 		&models.PaymentWebhookEvent{},
 		&models.ProductEvent{},
+		&models.Upload{},
 	); err != nil {
 		return err
 	}
@@ -189,6 +190,41 @@ func EnsureRuntimeSchema() error {
 }
 
 func runtimeSchemaStatements() []string {
+	return append(coreSchemaStatements(), uploadSchemaStatements()...)
+}
+
+// uploadSchemaStatements: see migrations/0083_create_uploads.sql. AutoMigrate
+// creates the uploads table and its created_at index from the model.
+//
+// The trigram indexes make "which record names this file" an index lookup; the
+// queries use LIKE '%name%', which an ordinary index cannot serve. They are only
+// for speed, so a database that will not give the extension warns and deploys.
+func uploadSchemaStatements() []string {
+	return []string{
+		`CREATE INDEX IF NOT EXISTS idx_uploads_user_created
+			ON uploads (user_id, created_at)`,
+		`DO $$
+		BEGIN
+			BEGIN
+				CREATE EXTENSION IF NOT EXISTS pg_trgm;
+			EXCEPTION WHEN OTHERS THEN
+				RAISE WARNING 'pg_trgm unavailable (%); upload lookups stay unindexed', SQLERRM;
+				RETURN;
+			END;
+			CREATE INDEX IF NOT EXISTS idx_entries_attachment_trgm
+				ON entries USING gin (attachment gin_trgm_ops);
+			CREATE INDEX IF NOT EXISTS idx_split_bills_attachment_trgm
+				ON split_bills USING gin (attachment gin_trgm_ops);
+			CREATE INDEX IF NOT EXISTS idx_split_groups_photo_url_trgm
+				ON split_groups USING gin (photo_url gin_trgm_ops);
+			CREATE INDEX IF NOT EXISTS idx_feedbacks_attachments_trgm
+				ON feedbacks USING gin ((attachments::text) gin_trgm_ops);
+		END
+		$$`,
+	}
+}
+
+func coreSchemaStatements() []string {
 	return []string{
 		// Must run before any composite FK that references accounts(user_id, id):
 		// Postgres requires the unique constraint to exist first.
