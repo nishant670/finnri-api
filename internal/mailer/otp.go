@@ -37,16 +37,21 @@ func otpText(code, minutes string) string {
 // otpHTMLTemplate is deliberately table-free, inline-styled and single-column.
 // Anything cleverer renders unpredictably across Gmail, Outlook and Apple Mail,
 // and this email has exactly one job.
+//
+// Brand (locked 27 Nov 2026): blush #FDF5F7 ground, charcoal #2D2D2D text and
+// the coral app-icon tile from finnri.app. Mail clients that block images
+// show the alt text, so the email still reads without it.
 var otpHTMLTemplate = template.Must(template.New("otp").Parse(`<!doctype html>
 <html>
-<body style="margin:0;padding:24px;background:#f5f5f4;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#2d2d2d;">
-  <div style="max-width:420px;margin:0 auto;background:#ffffff;border-radius:16px;padding:32px;">
+<body style="margin:0;padding:24px;background:#FDF5F7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#2D2D2D;">
+  <div style="max-width:420px;margin:0 auto;background:#FFFFFF;border-radius:16px;padding:32px;">
+    <img src="https://finnri.app/finnri-logo.png" width="40" height="40" alt="Finnri" style="display:block;margin:0 0 20px;border:0;border-radius:9px;">
     <p style="margin:0 0 8px;font-size:15px;line-height:1.5;">Your Finnri verification code is</p>
     <p style="margin:0 0 20px;font-size:34px;font-weight:700;letter-spacing:6px;font-variant-numeric:tabular-nums;">{{.Code}}</p>
-    <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#57534e;">It expires in {{.Minutes}} and can be used once.</p>
-    <p style="margin:0;font-size:13px;line-height:1.6;color:#78716c;">If you did not ask to sign in to Finnri, you can ignore this email — nobody can get in with this code alone.</p>
+    <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#555555;">It expires in {{.Minutes}} and can be used once.</p>
+    <p style="margin:0;font-size:13px;line-height:1.6;color:#666666;">If you did not ask to sign in to Finnri, you can ignore this email — nobody can get in with this code alone.</p>
   </div>
-  <p style="max-width:420px;margin:16px auto 0;font-size:12px;color:#a8a29e;text-align:center;">Finnri</p>
+  <p style="max-width:420px;margin:16px auto 0;font-size:12px;color:#666666;text-align:center;">Finnri · Track money. Save money.</p>
 </body>
 </html>`))
 
