@@ -1,5 +1,7 @@
 # FINNRI MVP Codebase Review
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. July 2026 MVP code review; every finding is closed or superseded. Latest audit: `finnri/docs/product-audit/13-status-2026-11-30.md`.
+
 > Baseline review: 2026-07-09. Product authority: `/docs/PRD.md` and
 > `/docs/MVP_SCOPE.md`. Findings below describe the pre-implementation baseline;
 > the implementation update and per-PR statuses record subsequent progress.

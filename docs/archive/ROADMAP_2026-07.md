@@ -1,5 +1,7 @@
 # FINNRI Roadmap
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. July 2026 roadmap. What's next now lives in `PRODUCT_BRIEF.md` and `DEV_TASKS_CHECKLIST.md` in the shared `finnri/docs/` folder.
+
 ## Phase 0 - Product Cleanup
 Finalize MVP scope, repo docs, architecture decisions, backlog boundaries.
 

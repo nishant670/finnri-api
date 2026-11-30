@@ -1,5 +1,7 @@
 # Push notification delivery — deferred
 
+> **✅ COMPLETE** — moved to `docs/completed/` on 2026-11-30. Push delivery is built (`internal/http/push_delivery.go`); Firebase + FCM credentials set on EAS 2026-11-09 and delivery proved on Finnri Preview 2026-11-10.
+
 **Status:** superseded on 2026-11-08. `createNotification` now pushes, and
 `internal/http/push_delivery.go` holds the categories and receipt checks. Kept for
 history; only the FCM credentials step (4) still depends on setup outside the code.

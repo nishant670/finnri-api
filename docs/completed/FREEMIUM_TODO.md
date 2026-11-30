@@ -1,5 +1,7 @@
 # FINNRI Freemium And AI Usage Accounting TODO
 
+> **✅ COMPLETE** — moved to `docs/completed/` on 2026-11-30. Built: the AI usage registry (`internal/ai/registry.go`), credit reservation and finalisation (`internal/billing/`), passes and Razorpay. The boxes below were never ticked. Pricing rule today: only AI reads are paid.
+
 This is the implementation checklist for turning FINNRI into a freemium product
 with a robust AI usage accounting system. Pick tasks from top to bottom. Do not
 ship paid plans before Phase 1 and Phase 2 are complete, because pricing without

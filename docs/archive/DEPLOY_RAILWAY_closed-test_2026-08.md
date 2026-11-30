@@ -1,5 +1,7 @@
 # Railway deployment (closed Android test)
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. Written for the closed Android test on branch `phase-1.0.2`. Production now runs on Railway from `main`, staging from `testing/receipts-and-statements`; variables are in `finnri/docs/PRODUCTION_ENV.md`. Runtime limits still apply: see [RAILWAY_NOTES.md](../../RAILWAY_NOTES.md).
+
 Target: 5 testers, ~3 weeks, Android APKs distributed directly. Expected cost is
 the $5/mo Railway Hobby plan, which includes $5 of usage credit — this workload
 should stay inside that credit.

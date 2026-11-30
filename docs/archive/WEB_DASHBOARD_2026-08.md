@@ -1,5 +1,7 @@
 # FINNRI Web Dashboard
 
+> **🗄 ARCHIVED** — moved to `docs/archive/` on 2026-11-30. Route list from before the Nov 2026 web redesign (Insights has since merged into Overview and Reports). The web repo `finnri-web` is the reference now.
+
 ## Product role
 
 The web dashboard is FINNRI's big-screen analysis and management surface. It
