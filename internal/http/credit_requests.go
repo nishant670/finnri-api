@@ -38,8 +38,9 @@ const (
 
 	creditRequestApprovedNotification = "billing.credits.gifted"
 	creditRequestDeclinedNotification = "billing.credits.request_declined"
-	// The app opens its request screen for this; older builds read any
-	// /billing… url as Billing.
+	// The app opens its request screen for this. Builds older than the
+	// feature have no route for it (a list tap opens nothing, a push opens
+	// the list), but only newer builds can make a request.
 	creditRequestActionURL  = "/billing/credit-request"
 	creditRequestReasonCode = "credit_request"
 )
@@ -60,25 +61,32 @@ type creditRequestsResponse struct {
 }
 
 // creditRequestState is what a person may do now: ask, or wait until
-// nextAt (a pending request has no date; it waits on the team).
+// nextAt (a pending request has no date; it waits on the team). The wait is
+// read from the latest decision itself, not from the recent list, so
+// withdrawn requests can't push a decision out of view.
 func creditRequestState(userID uint, now time.Time) (requests []models.CreditRequest, canRequest bool, nextAt *time.Time, err error) {
 	if err = database.DB.Where("user_id = ?", userID).Order("created_at DESC, id DESC").Limit(10).Find(&requests).Error; err != nil {
 		return nil, false, nil, err
 	}
-	for _, request := range requests {
-		if request.Status == models.CreditRequestPending {
-			return requests, false, nil, nil
-		}
+	var pending int64
+	if err = database.DB.Model(&models.CreditRequest{}).
+		Where("user_id = ? AND status = ?", userID, models.CreditRequestPending).Count(&pending).Error; err != nil {
+		return nil, false, nil, err
 	}
-	for _, request := range requests {
-		if request.DecidedAt == nil || (request.Status != models.CreditRequestApproved && request.Status != models.CreditRequestDeclined) {
-			continue
-		}
-		until := request.DecidedAt.Add(creditRequestCooldown).UTC()
+	if pending > 0 {
+		return requests, false, nil, nil
+	}
+	var decided []models.CreditRequest
+	if err = database.DB.Where("user_id = ? AND status IN ? AND decided_at IS NOT NULL", userID,
+		[]string{models.CreditRequestApproved, models.CreditRequestDeclined}).
+		Order("decided_at DESC").Limit(1).Find(&decided).Error; err != nil {
+		return nil, false, nil, err
+	}
+	if len(decided) == 1 {
+		until := decided[0].DecidedAt.Add(creditRequestCooldown).UTC()
 		if until.After(now) {
 			return requests, false, &until, nil
 		}
-		break
 	}
 	return requests, true, nil, nil
 }
@@ -260,18 +268,15 @@ func (s *Server) listAdminCreditRequests(c *gin.Context) {
 	for _, row := range rows {
 		userIDs = append(userIDs, row.UserID)
 	}
-	type pastRow struct {
-		UserID  uint
-		Status  string
-		Count   int
-		Granted int
-	}
-	var past []pastRow
+	// Earlier decisions per person, to say how their asks went before this one.
+	var decided []models.CreditRequest
 	if len(userIDs) > 0 {
-		_ = database.DB.Model(&models.CreditRequest{}).
-			Select("user_id, status, COUNT(*) AS count, COALESCE(SUM(credits_granted), 0) AS granted").
+		if err := database.DB.Select("id, user_id, status, credits_granted, created_at").
 			Where("user_id IN ? AND status IN ?", uniqueIDs(userIDs), []string{models.CreditRequestApproved, models.CreditRequestDeclined}).
-			Group("user_id, status").Scan(&past).Error
+			Find(&decided).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"})
+			return
+		}
 	}
 
 	items := make([]adminCreditRequestItem, 0, len(rows))
@@ -283,24 +288,16 @@ func (s *Server) listAdminCreditRequests(c *gin.Context) {
 				Email: maskEmail(ptrString(row.User.Email)), IsGuest: row.User.IsGuest, IsTest: row.User.IsTest,
 			},
 		}
-		for _, p := range past {
-			if p.UserID != row.UserID {
+		for _, past := range decided {
+			if past.UserID != row.UserID || !past.CreatedAt.Before(row.CreatedAt) {
 				continue
 			}
-			if p.Status == models.CreditRequestApproved {
-				item.PastApproved, item.PastCreditsGifted = p.Count, p.Granted
+			if past.Status == models.CreditRequestApproved {
+				item.PastApproved++
+				item.PastCreditsGifted += past.CreditsGranted
 			} else {
-				item.PastDeclined = p.Count
+				item.PastDeclined++
 			}
-		}
-		// The row being shown counts as its own history once decided; take it
-		// out so "before" means before.
-		switch row.Status {
-		case models.CreditRequestApproved:
-			item.PastApproved--
-			item.PastCreditsGifted -= row.CreditsGranted
-		case models.CreditRequestDeclined:
-			item.PastDeclined--
 		}
 		if subject, ok := creditSubjectForUser(row.User); ok {
 			if summary, err := buildCreditSummary(subject, false); err == nil {

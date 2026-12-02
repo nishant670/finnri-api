@@ -249,3 +249,60 @@ func TestCreditRequestApproveOnPostgres(t *testing.T) {
 	}
 	adminCreditRequestCall(t, router, supportToken, http.MethodGet, "/v1/admin/credit-requests?status=approved", nil, http.StatusOK)
 }
+
+// Review finding: withdrawing ten throwaway requests pushed the last decision
+// out of the recent list and skipped the week's wait.
+func TestCreditRequestWithdrawalsDoNotSkipTheWait(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	token := creditRequestUserToken(t)
+	_, supportToken := createAdminSessionForTest(t, models.AdminRoleSupport)
+
+	first := performJSONRequest[models.CreditRequest](t, router, http.MethodPost, "/v1/billing/credit-requests", token,
+		map[string]any{"credits": 100, "reason": creditRequestReason}, http.StatusCreated)
+	adminCreditRequestCall(t, router, supportToken, http.MethodPost,
+		"/v1/admin/credit-requests/"+strconv.Itoa(int(first.ID))+"/decline", nil, http.StatusOK)
+
+	// Throwaway rows created after the decision, withdrawn at once.
+	later := time.Now().UTC().Add(time.Minute)
+	for i := 0; i < 12; i++ {
+		row := models.CreditRequest{UserID: first.UserID, Credits: 10, Reason: creditRequestReason,
+			Status: models.CreditRequestCancelled, CreatedAt: later.Add(time.Duration(i) * time.Second)}
+		if err := database.DB.Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := performJSONRequest[creditRequestsResponse](t, router, http.MethodGet, "/v1/billing/credit-requests", token, nil, http.StatusOK)
+	if state.CanRequest || state.NextRequestAt == nil {
+		t.Fatalf("withdrawals skipped the wait: %+v", state.CanRequest)
+	}
+	performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/billing/credit-requests", token,
+		map[string]any{"credits": 100, "reason": creditRequestReason}, http.StatusConflict)
+}
+
+// Review finding: "Before" counted later requests and the shown one.
+func TestAdminCreditRequestHistoryCountsOnlyEarlierDecisions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	user, _ := createBillingTestUserSession(t)
+	_, viewerToken := createAdminSessionForTest(t, models.AdminRoleViewer)
+	base := time.Now().UTC().Add(-30 * 24 * time.Hour)
+	decided := base
+	rows := []models.CreditRequest{
+		{UserID: user.ID, Credits: 100, CreditsGranted: 80, Reason: creditRequestReason, Status: models.CreditRequestApproved, CreatedAt: base, DecidedAt: &decided},
+		{UserID: user.ID, Credits: 100, Reason: creditRequestReason, Status: models.CreditRequestDeclined, CreatedAt: base.Add(24 * time.Hour), DecidedAt: &decided},
+		{UserID: user.ID, Credits: 100, CreditsGranted: 50, Reason: creditRequestReason, Status: models.CreditRequestApproved, CreatedAt: base.Add(48 * time.Hour), DecidedAt: &decided},
+	}
+	for i := range rows {
+		if err := database.DB.Create(&rows[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := adminCreditRequestCall(t, router, viewerToken, http.MethodGet, "/v1/admin/credit-requests?status=declined", nil, http.StatusOK)
+	item := list["requests"].([]any)[0].(map[string]any)
+	if item["past_approved"].(float64) != 1 || item["past_credits_gifted"].(float64) != 80 || item["past_declined"].(float64) != 0 {
+		t.Fatalf("declined row history = %v / %v / %v", item["past_approved"], item["past_credits_gifted"], item["past_declined"])
+	}
+}
