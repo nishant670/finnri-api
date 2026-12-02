@@ -216,6 +216,41 @@ paths:
       summary: Update lifetime quote status and notes
       responses:
         "200": {description: Lifetime quote updated}
+  /v1/billing/credit-requests:
+    get:
+      summary: The person's own free AI credit requests, whether they can ask now, and the limits
+      responses:
+        "200": {description: "Requests (newest first, up to 10), can_request, next_request_at, min/max credits and reason length; for a guest, requires_account true and no requests"}
+    post:
+      summary: Ask the team for free AI credits (signed-in only; credits 10-500, reason 20-500 characters)
+      responses:
+        "201": {description: Request created, pending}
+        "403": {description: login_required_for_credit_request (guests get the free trial only)}
+        "409": {description: "credit_request_pending, or credit_request_too_soon with next_request_at (7 days after the last decision)"}
+        "422": {description: Invalid credits or reason}
+  /v1/billing/credit-requests/{id}/cancel:
+    post:
+      summary: Withdraw one's own pending credit request
+      responses:
+        "200": {description: Request cancelled}
+        "409": {description: Request is no longer pending}
+  /v1/admin/credit-requests:
+    get:
+      summary: Browse free AI credit requests (status=pending|approved|declined|cancelled|all)
+      responses:
+        "200": {description: Credit request page with pending_count and the fixed decline reply}
+  /v1/admin/credit-requests/{id}/approve:
+    post:
+      summary: Gift the credits a person asked for (or another amount, optional expires_at)
+      responses:
+        "200": {description: Request approved and credits granted}
+        "409": {description: Request is no longer pending}
+  /v1/admin/credit-requests/{id}/decline:
+    post:
+      summary: Decline a credit request with the fixed reply
+      responses:
+        "200": {description: Request declined}
+        "409": {description: Request is no longer pending}
   /v1/admin/ai/abuse-blocks:
     get:
       summary: Browse AI abuse blocks

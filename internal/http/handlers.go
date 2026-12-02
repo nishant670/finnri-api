@@ -189,6 +189,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		admin.PUT("/plans/:code", requireAdminRole(models.AdminRoleOwner), s.updateAdminPlan)
 		admin.GET("/billing/lifetime-quotes", s.listLifetimeQuoteRequests)
 		admin.PATCH("/billing/lifetime-quotes/:id", requireAdminRole(models.AdminRoleSupport), s.updateLifetimeQuoteRequest)
+		admin.GET("/credit-requests", s.listAdminCreditRequests)
+		admin.POST("/credit-requests/:id/approve", requireAdminRole(models.AdminRoleSupport), s.approveAdminCreditRequest)
+		admin.POST("/credit-requests/:id/decline", requireAdminRole(models.AdminRoleSupport), s.declineAdminCreditRequest)
 		admin.GET("/ai/abuse-blocks", s.listAIAbuseBlocks)
 		admin.POST("/ai/abuse-blocks", requireAdminRole(models.AdminRoleSupport), s.createAIAbuseBlock)
 		admin.PATCH("/ai/abuse-blocks/:id", requireAdminRole(models.AdminRoleSupport), s.updateAIAbuseBlock)
@@ -271,6 +274,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.GET("/billing/payments", s.listBillingPayments)
 		authorized.POST("/billing/checkout", s.createBillingCheckout)
 		authorized.POST("/billing/lifetime-quote/request", s.requestLifetimeQuote)
+		authorized.GET("/billing/credit-requests", s.listCreditRequests)
+		authorized.POST("/billing/credit-requests", s.createCreditRequest)
+		authorized.POST("/billing/credit-requests/:id/cancel", s.cancelCreditRequest)
 		authorized.GET("/ai/usage", s.listAIUsage)
 		authorized.GET("/ai/credits", s.getAICredits)
 
@@ -2107,6 +2113,7 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{model: &models.DailyCreditUsage{}, name: "daily credit usage", hasGuestDevice: true},
 			{model: &models.AIAbuseBlock{}, name: "ai abuse blocks", hasGuestDevice: true},
 			{model: &models.LifetimeQuoteRequest{}, name: "lifetime quote requests"},
+			{model: &models.CreditRequest{}, name: "credit requests"},
 			{model: &models.CreditGrant{}, name: "credit grants", hasGuestDevice: true},
 			{model: &models.UserSubscription{}, name: "user subscriptions"},
 		}
