@@ -106,7 +106,18 @@ func (s *Server) getTransactionSummaryReport(c *gin.Context) {
 	c.JSON(http.StatusOK, report)
 }
 
+// ownSpendingOnly narrows a filtered entries query to the user's own money.
+//
+// The transaction list keeps showing a friend's EMI instalment — it is a real
+// charge on the card and the user has to be able to find it — but every figure
+// worked out over that list (this report, an Ask Finnri answer) leaves it out,
+// so no total anywhere calls it the user's spending. See notForFriendClause.
+func ownSpendingOnly(query *gorm.DB) *gorm.DB {
+	return query.Session(&gorm.Session{}).Where(notForFriendEntriesClause)
+}
+
 func buildTransactionSummaryReport(query *gorm.DB) (TransactionReportResponse, error) {
+	query = ownSpendingOnly(query)
 	summary, err := loadTransactionReportSummary(query)
 	if err != nil {
 		return TransactionReportResponse{}, err

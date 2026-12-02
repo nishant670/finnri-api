@@ -92,7 +92,7 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 			Where("user_id = ? AND account_id = ? AND source_entry_id = ?", userID, accountID, *input.SourceEntryID).
 			First(&existing).Error; err == nil {
 			c.Header("Idempotency-Replayed", "true")
-			respondWithEMIPlan(c, userID, existing.ID, http.StatusOK)
+			s.respondWithEMIPlan(c, userID, existing.ID, http.StatusOK)
 			return
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_plan_lookup_failed"})
@@ -183,7 +183,7 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 		log.Printf("card emi: could not bill due instalments for user %d: %v", userID, err)
 	}
 
-	respondWithEMIPlan(c, userID, plan.ID, http.StatusCreated)
+	s.respondWithEMIPlan(c, userID, plan.ID, http.StatusCreated)
 }
 
 // convertSourceEntry removes the original purchase.
@@ -236,10 +236,12 @@ func (s *Server) listCardEMIPlans(c *gin.Context) {
 
 	responses := make([]cardEMIPlanResponse, 0, len(plans))
 	for _, plan := range plans {
-		responses = append(responses, cardEMIPlanResponse{
-			CardEMIPlan: plan,
-			Progress:    summariseEMIPlan(plan.Installments),
-		})
+		response, err := s.emiPlanResponse(plan)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"})
+			return
+		}
+		responses = append(responses, response)
 	}
 	c.JSON(http.StatusOK, responses)
 }
@@ -251,7 +253,7 @@ func (s *Server) getCardEMIPlan(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid id"})
 		return
 	}
-	respondWithEMIPlan(c, userID, planID, http.StatusOK)
+	s.respondWithEMIPlan(c, userID, planID, http.StatusOK)
 }
 
 // forecloseCardEMIPlan pays a plan off early, releasing all remaining
@@ -280,7 +282,7 @@ func (s *Server) forecloseCardEMIPlan(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_foreclose_emi_plan"})
 		return
 	}
-	respondWithEMIPlan(c, userID, plan.ID, http.StatusOK)
+	s.respondWithEMIPlan(c, userID, plan.ID, http.StatusOK)
 }
 
 // deleteCardEMIPlan removes a plan added by mistake, along with the
@@ -309,7 +311,23 @@ func (s *Server) deleteCardEMIPlan(c *gin.Context) {
 
 	files := entryFiles(database.DB, userID, entryIDs...)
 
+	payer, err := loadEMIPayerForPlan(database.DB, plan.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_emi_plan"})
+		return
+	}
+
 	err = database.DB.Transaction(func(tx *gorm.DB) error {
+		// A friend paying this plan back goes first: their dues point at the
+		// instalments below. Months nobody has paid stop being owed; months
+		// with money against them keep their bill, so the paid history stays
+		// in the group.
+		if payer != nil {
+			resolveEMIPayerNotifications(tx, *payer)
+			if err := removeEMIPayerForDeletedPlan(tx, *payer); err != nil {
+				return err
+			}
+		}
 		if len(entryIDs) > 0 {
 			if err := tx.Where("id IN ? AND user_id = ?", entryIDs, userID).
 				Delete(&models.Entry{}).Error; err != nil {
@@ -327,17 +345,11 @@ func (s *Server) deleteCardEMIPlan(c *gin.Context) {
 		return
 	}
 	deleteLocalUploadFiles(files)
-	c.JSON(http.StatusOK, gin.H{"deleted": true})
-}
-
-func respondWithEMIPlan(c *gin.Context, userID, planID uint, status int) {
-	plan, err := loadEMIPlanWithInstallments(userID, planID)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "emi plan not found"})
-		return
+	if payer != nil {
+		if emiPayerBuildsDues(payer.Status) {
+			notifyEMIPayerEndedByOwner(database.DB, *payer, plan)
+		}
+		checkSplitGroupBalanceAlerts(database.DB, payer.GroupID)
 	}
-	c.JSON(status, cardEMIPlanResponse{
-		CardEMIPlan: plan,
-		Progress:    summariseEMIPlan(plan.Installments),
-	})
+	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }

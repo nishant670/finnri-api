@@ -386,7 +386,34 @@ const investmentEntryCondition = "(COALESCE(purpose_type, '') = 'investment' OR 
 // leaving the account today, so they are reported beside spending as
 // "invested" and counted in "money out" — never dropped. Activity counts keep
 // them; only the money rollups set them aside.
-const spendingRollupClause = notCardPaymentClause + " AND NOT " + investmentEntryCondition
+//
+// Nor a friend's EMI (see notForFriendClause): the instalment is on the user's
+// card, but it is somebody else's purchase and they are paying it back.
+const spendingRollupClause = notCardPaymentClause + notForFriendClause + " AND NOT " + investmentEntryCondition
+
+// notForFriendClause keeps a friend's EMI instalments out of the user's own
+// spending.
+//
+// When a friend buys something on the user's card as an EMI and pays it back
+// month by month, each instalment is still a real charge on the card: it is in
+// the card's ledger, inside the statement cycle, and it has to reconcile
+// against the bill. What it is not is the user's spending. Counted, it would
+// inflate "spent", break budgets the user never overran, and put somebody
+// else's phone under the user's Shopping.
+//
+// So every total that answers "what did I spend" filters with this, and every
+// figure that answers "what happened on this account" (balances, the card's
+// cycle, the statement check) deliberately does not.
+const notForFriendClause = " AND COALESCE(purpose_type, '') <> '" + friendEMIPurposeType + "'"
+
+// notForFriendEntriesClause is notForFriendClause for queries that qualify the
+// table, without the leading AND.
+const notForFriendEntriesClause = "COALESCE(entries.purpose_type, '') <> '" + friendEMIPurposeType + "'"
+
+// isFriendEMIEntry is the same test for entries already in memory.
+func isFriendEMIEntry(entry models.Entry) bool {
+	return strings.EqualFold(strings.TrimSpace(entry.PurposeType), friendEMIPurposeType)
+}
 
 // loadDashboardLargestExpense finds the window's biggest single expense, on
 // the same terms as "spent": no card payments, no investments. Ties go to the
@@ -571,6 +598,9 @@ func loadDashboardAccountSpending(userID uint, start, end string, totalSpent flo
 			COALESCE(SUM(entries.amount), 0) AS amount`).
 		Joins("LEFT JOIN accounts ON accounts.id = entries.account_id AND accounts.user_id = entries.user_id").
 		Where("entries.user_id = ? AND entries.date >= ? AND entries.date <= ? AND LOWER(entries.type) = ?", userID, start, end, "expense").
+		// Which account the user's own spending came from; a friend's EMI on
+		// the card is not that.
+		Where(notForFriendEntriesClause).
 		Group(`entries.account_id,
 			CASE
 				WHEN entries.account_id IS NULL THEN 'Unassigned'
@@ -728,6 +758,10 @@ func buildDashboard(entries []models.Entry, dateRange dashboardRange) DashboardR
 	current := make([]models.Entry, 0)
 	previous := make([]models.Entry, 0)
 	for _, entry := range entries {
+		// Not the user's own spending, whoever loaded the rows.
+		if isFriendEMIEntry(entry) {
+			continue
+		}
 		switch {
 		case entry.Date >= start && entry.Date <= end:
 			current = append(current, entry)
@@ -1133,6 +1167,10 @@ func budgetSpendFromEntries(entries []models.Entry, budget models.Budget, start,
 	category := strings.TrimSpace(budget.Category)
 	for _, entry := range entries {
 		if entry.Date < start || entry.Date > end || !strings.EqualFold(entry.Type, "expense") {
+			continue
+		}
+		// A friend's EMI on the user's card does not use up the user's budget.
+		if isFriendEMIEntry(entry) {
 			continue
 		}
 		if category != "" && !strings.EqualFold(strings.TrimSpace(entry.Category), category) {

@@ -12,10 +12,10 @@ Updated 2026-11-30.
 | `parse` | AI drafts: text and voice (`/v1/parse`, single or `multi` up to 10), receipts and bill batches. Drafts only, never saved |
 | `entries`, `entry-keys` | Transactions: create (idempotent), list with filters and paging, edit, delete, export; cancel an unanswered save |
 | `accounts`, `account-providers`, `payment-rules`, `payment-suggestion` | Cash, bank, card, wallet and Pay later accounts; "always use this card for…" rules and habits |
-| `statements`, `emi-plans`, `card-products` | Card statements (PDF, screenshots, SMS alerts), EMI plans, the card catalogue |
+| `statements`, `emi-plans`, `emi-payer-dues`, `card-products` | Card statements (PDF, screenshots, SMS alerts), EMI plans, a friend paying an EMI back (`emi-plans/:id/payer`, one month at a time under `emi-payer-dues`), the card catalogue |
 | `subscriptions`, `recurring`, `recurring-candidates`, `refundables` | Recurring items and autopay, salary that repeats, detected candidates, money owed back |
 | `budgets`, `dashboard`, `insights`, `reports`, `monthly-review`, `merchants`, `categories` | Rule-based views and the user's own categories (all free) |
-| `split` | Friends, groups, bills, settlements, invites, balance alerts |
+| `split` | Friends, groups, bills, settlements, invites, balance alerts; `split/emi-requests` is the payer's side of a friend's EMI (accept, decline, stop reminders) |
 | `events` | Private occasions that group spends |
 | `notifications`, `app`, `analytics`, `tools` | In-app notifications and push devices, release notes ("What's new"), product events, EMI/SIP maths |
 | `billing` | Plans, Razorpay checkout, status and webhook, payment history (partly still on the allowlist) |

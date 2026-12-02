@@ -287,6 +287,10 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
 	}
 	// A denial puts the balance back where it was, which can be over the limit.
 	checkSplitGroupBalanceAlerts(database.DB, derefUint(settlement.GroupID))
+	// In an EMI's group, a confirmed payment closes its months and a denied
+	// one reopens them. Nothing is stored either way — the months are read
+	// from the settlements — but reminders for a month that is covered stop.
+	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
 
 	decorated := []models.SplitSettlement{settlement}
 	decorateSettlementsForCounterparty(database.DB, decorated)

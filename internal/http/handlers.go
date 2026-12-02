@@ -314,6 +314,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.GET("/emi-plans/:id", s.getCardEMIPlan)
 		authorized.POST("/emi-plans/:id/foreclose", s.forecloseCardEMIPlan)
 		authorized.DELETE("/emi-plans/:id", s.deleteCardEMIPlan)
+		// Friend's EMI, the owner's side: who pays this plan back.
+		authorized.PUT("/emi-plans/:id/payer", s.putEMIPlanPayer)
+		authorized.DELETE("/emi-plans/:id/payer", s.deleteEMIPlanPayer)
+		// One month of it. "received" and "nudged" are the owner's; "paid" is
+		// the friend's. Both payments are ordinary split settlements.
+		authorized.POST("/emi-payer-dues/:id/received", s.markEMIPayerDueReceived)
+		authorized.POST("/emi-payer-dues/:id/nudged", s.markEMIPayerDueNudged)
+		authorized.POST("/emi-payer-dues/:id/paid", s.markEMIPayerDuePaid)
 
 		// Insights
 		authorized.GET("/monthly-review", s.getMonthlyReview)
@@ -364,6 +372,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			invites.GET("/pending-invites", s.listPendingSplitGroupInvites)
 			invites.GET("/invites/:token", s.getSplitGroupInvite)
 			invites.POST("/invites/:token/accept", s.acceptSplitGroupInvite)
+			// Friend's EMI, the payer's side. Being asked to pay an EMI back
+			// is an invitation like the ones above, so it sits outside the
+			// split entitlement with them.
+			invites.GET("/emi-requests", s.listEMIRequests)
+			invites.GET("/emi-requests/:id", s.getEMIRequest)
+			invites.POST("/emi-requests/:id/accept", s.acceptEMIRequest)
+			invites.POST("/emi-requests/:id/decline", s.declineEMIRequest)
+			invites.POST("/emi-requests/:id/mute", s.muteEMIRequest)
 		}
 
 		// Split ledger
@@ -474,6 +490,9 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/statements") ||
 		// Same for EMI plans addressed by their own id.
 		strings.HasPrefix(path, "/v1/emi-plans") ||
+		// One month of a friend's EMI: "/v1/emi-payer-dues/:id/paid" and its
+		// siblings are not under "/v1/emi-plans".
+		strings.HasPrefix(path, "/v1/emi-payer-dues") ||
 		strings.HasPrefix(path, "/v1/notifications") ||
 		strings.HasPrefix(path, "/v1/feedback") ||
 		// Usage events from the app's queue. "/v1/events" above is occasions.
@@ -1272,6 +1291,8 @@ func (s *Server) saveEntry(c *gin.Context) {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 		return
 	}
+	// Only the EMI billing step writes for_friend; a client cannot.
+	input.PurposeType = serverOwnedPurposeType("", input.PurposeType)
 	if input.EventID != nil {
 		if message, err := entryEventProblem(userID, *input.EventID, input.Type, input.PurposeType); err != nil {
 			c.JSON(500, gin.H{"error": "event_lookup_failed"})
@@ -1607,6 +1628,12 @@ func (s *Server) updateEntry(c *gin.Context) {
 			return
 		}
 	}
+	// for_friend is the server's own mark on a friend's EMI instalment: an
+	// edit can neither take it off such an entry nor put it on another one.
+	if input.PurposeType != nil {
+		kept := serverOwnedPurposeType(entry.PurposeType, *input.PurposeType)
+		input.PurposeType = &kept
+	}
 	purposeType := entry.PurposeType
 	if input.PurposeType != nil {
 		purposeType = *input.PurposeType
@@ -1729,6 +1756,24 @@ func userOwnsAccount(userID, accountID uint) (bool, error) {
 		Where("id = ? AND user_id = ?", accountID, userID).
 		Count(&count).Error
 	return count == 1, err
+}
+
+// serverOwnedPurposeType settles what purpose an entry is saved with when a
+// client sends one.
+//
+// for_friend marks a card instalment a friend is paying back, and it is what
+// keeps that instalment out of every spending total. It is written by the EMI
+// billing step and by nothing else: an entry that carries it keeps it whatever
+// an edit sends (the app's form posts a purpose with every save), and an entry
+// that does not carry it cannot be given it.
+func serverOwnedPurposeType(stored, requested string) string {
+	if strings.EqualFold(strings.TrimSpace(stored), friendEMIPurposeType) {
+		return friendEMIPurposeType
+	}
+	if strings.EqualFold(strings.TrimSpace(requested), friendEMIPurposeType) {
+		return stored
+	}
+	return requested
 }
 
 func ownedEntries(db *gorm.DB, userID uint) *gorm.DB {
@@ -2125,6 +2170,12 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			if err := query.Delete(item.model).Error; err != nil {
 				return fmt.Errorf("delete %s: %w", item.name, err)
 			}
+		}
+
+		// Friend's EMI rows hang off the plans, instalments, groups, friend
+		// rows and notifications deleted below, so they go first.
+		if err := deleteEMIPayerDataForUser(tx, user.ID); err != nil {
+			return fmt.Errorf("delete emi payers: %w", err)
 		}
 
 		deletes := []struct {
