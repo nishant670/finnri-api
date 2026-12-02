@@ -46,13 +46,49 @@ func adminCreditRequestCall(t *testing.T, router *gin.Engine, token, method, tar
 
 const creditRequestReason = "Out of credits mid-month, scanning bills for a family trip."
 
+func creditRequestUserToken(t *testing.T) string {
+	t.Helper()
+	_, token := createBillingTestUserSession(t)
+	return token
+}
+
+// Guests get the free trial and nothing more: they see they need an account,
+// and the API refuses an ask.
+func TestCreditRequestNeedsAnAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	guest := feedbackGuestToken(t, router, "credit-request-guest-device")
+
+	state := performJSONRequest[creditRequestsResponse](t, router, http.MethodGet, "/v1/billing/credit-requests", guest, nil, http.StatusOK)
+	if !state.RequiresAccount || state.CanRequest {
+		t.Fatalf("guest state = %+v", state)
+	}
+	refused := performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/billing/credit-requests", guest,
+		map[string]any{"credits": 100, "reason": creditRequestReason}, http.StatusForbidden)
+	if refused["error"] != "login_required_for_credit_request" {
+		t.Fatalf("guest ask = %v", refused)
+	}
+	var count int64
+	database.DB.Model(&models.CreditRequest{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("a guest request was stored")
+	}
+
+	member := creditRequestUserToken(t)
+	state = performJSONRequest[creditRequestsResponse](t, router, http.MethodGet, "/v1/billing/credit-requests", member, nil, http.StatusOK)
+	if state.RequiresAccount || !state.CanRequest {
+		t.Fatalf("member state = %+v", state)
+	}
+}
+
 // A person asks; the ask waits; an admin gifts a different amount; the
 // person's balance grows by exactly that, once, and they are told.
 func TestCreditRequestApprovedGiftsCreditsOnce(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	useSmokeDatabase(t)
 	router := smokeRouter(t)
-	token := feedbackGuestToken(t, router, "credit-request-device")
+	token := creditRequestUserToken(t)
 	_, viewerToken := createAdminSessionForTest(t, models.AdminRoleViewer)
 	_, supportToken := createAdminSessionForTest(t, models.AdminRoleSupport)
 
@@ -80,7 +116,7 @@ func TestCreditRequestApprovedGiftsCreditsOnce(t *testing.T) {
 		t.Fatalf("admin list = %v", list)
 	}
 	item := list["requests"].([]any)[0].(map[string]any)
-	if item["credits_remaining"] == nil || !item["user"].(map[string]any)["is_guest"].(bool) {
+	if item["credits_remaining"] == nil || item["user"].(map[string]any)["is_guest"].(bool) {
 		t.Fatalf("admin item = %v", item)
 	}
 
@@ -128,7 +164,7 @@ func TestCreditRequestDeclinedGetsTheFixedReply(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	useSmokeDatabase(t)
 	router := smokeRouter(t)
-	token := feedbackGuestToken(t, router, "credit-request-decline-device")
+	token := creditRequestUserToken(t)
 	_, supportToken := createAdminSessionForTest(t, models.AdminRoleSupport)
 
 	created := performJSONRequest[models.CreditRequest](t, router, http.MethodPost, "/v1/billing/credit-requests", token,
@@ -160,8 +196,8 @@ func TestCreditRequestCancelFreesTheNextAsk(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	useSmokeDatabase(t)
 	router := smokeRouter(t)
-	token := feedbackGuestToken(t, router, "credit-request-cancel-device")
-	other := feedbackGuestToken(t, router, "credit-request-other-device")
+	token := creditRequestUserToken(t)
+	other := creditRequestUserToken(t)
 
 	created := performJSONRequest[models.CreditRequest](t, router, http.MethodPost, "/v1/billing/credit-requests", token,
 		map[string]any{"credits": 50, "reason": creditRequestReason}, http.StatusCreated)
@@ -198,7 +234,7 @@ func TestCreditRequestApproveOnPostgres(t *testing.T) {
 	}
 	gin.SetMode(gin.TestMode)
 	router := smokeRouter(t)
-	token := feedbackGuestToken(t, router, "credit-request-pg-"+generateUUID())
+	token := creditRequestUserToken(t)
 	_, supportToken := createAdminSessionForTest(t, models.AdminRoleSupport)
 
 	created := performJSONRequest[models.CreditRequest](t, router, http.MethodPost, "/v1/billing/credit-requests", token,

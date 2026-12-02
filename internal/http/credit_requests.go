@@ -18,11 +18,11 @@ import (
 	"finnri/internal/models"
 )
 
-// Credit requests: a person out of AI credits can ask the team for some, says
-// how many and why, and waits. An admin gifts them (the amount asked, or
-// another) or declines with one fixed reply. The way in sits one level down in
-// the app (Billing → "Ask for free credits"), on purpose: it is a favour, not a
-// plan.
+// Credit requests: a signed-in person out of AI credits can ask the team for
+// some, saying how many and why, and waits. An admin gifts them (the amount
+// asked, or another) or declines with one fixed reply. Guests get the free
+// trial and nothing more: asking needs an account. In the app the way in sits
+// below the passes, on purpose: buying a pass comes first, this is a favour.
 
 const (
 	minCreditRequest       = 10
@@ -47,13 +47,16 @@ const (
 var errCreditRequestNotPending = errors.New("credit request is not pending")
 
 type creditRequestsResponse struct {
-	Requests      []models.CreditRequest `json:"requests"`
-	CanRequest    bool                   `json:"can_request"`
-	NextRequestAt *time.Time             `json:"next_request_at,omitempty"`
-	MinCredits    int                    `json:"min_credits"`
-	MaxCredits    int                    `json:"max_credits"`
-	MinReason     int                    `json:"min_reason"`
-	MaxReason     int                    `json:"max_reason"`
+	Requests   []models.CreditRequest `json:"requests"`
+	CanRequest bool                   `json:"can_request"`
+	// RequiresAccount: guests get the free trial and nothing more; asking
+	// for free credits needs an account.
+	RequiresAccount bool       `json:"requires_account"`
+	NextRequestAt   *time.Time `json:"next_request_at,omitempty"`
+	MinCredits      int        `json:"min_credits"`
+	MaxCredits      int        `json:"max_credits"`
+	MinReason       int        `json:"min_reason"`
+	MaxReason       int        `json:"max_reason"`
 }
 
 // creditRequestState is what a person may do now: ask, or wait until
@@ -99,6 +102,12 @@ func (s *Server) listCreditRequests(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 		return
 	}
+	if user.IsGuest {
+		payload := creditRequestsPayload(nil, false, nil)
+		payload.RequiresAccount = true
+		c.JSON(http.StatusOK, payload)
+		return
+	}
 	requests, canRequest, nextAt, err := creditRequestState(user.ID, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"})
@@ -112,6 +121,10 @@ func (s *Server) createCreditRequest(c *gin.Context) {
 	user := currentUser(c)
 	if user == nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+		return
+	}
+	if user.IsGuest {
+		c.JSON(http.StatusForbidden, gin.H{"error": "login_required_for_credit_request"})
 		return
 	}
 	var input struct {
