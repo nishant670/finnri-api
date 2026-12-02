@@ -323,7 +323,9 @@ func (s *Server) deleteCardEMIPlan(c *gin.Context) {
 		// with money against them keep their bill, so the paid history stays
 		// in the group.
 		if payer != nil {
-			resolveEMIPayerNotifications(tx, *payer)
+			if err := resolveEMIPayerNotifications(tx, *payer); err != nil {
+				return err
+			}
 			if err := removeEMIPayerForDeletedPlan(tx, *payer); err != nil {
 				return err
 			}

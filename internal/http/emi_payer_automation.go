@@ -219,7 +219,9 @@ func syncEMIPayerReminderFor(db *gorm.DB, payer *models.EMIPlanPayer, now time.T
 		open = append(open, due)
 	}
 	// Paid, or said to be: whatever was asking about that month is done.
-	resolveEMIDueNotifications(db, covered, nil)
+	if err := resolveEMIDueNotifications(db, covered, nil); err != nil {
+		return sent, err
+	}
 	if quiet || len(open) == 0 {
 		return sent, nil
 	}
@@ -356,6 +358,7 @@ const (
 // exists, nothing else happens. The notification is written in the same
 // transaction and pushed after it commits.
 func claimEMIReminder(db *gorm.DB, dueID uint, stage string, notification models.Notification) (bool, error) {
+	notification.Title = emiNotificationTitle(notification.Title)
 	created := false
 	err := db.Transaction(func(tx *gorm.DB) error {
 		reminder := models.EMIPayerReminder{DueID: dueID, Stage: stage}
@@ -383,6 +386,19 @@ func claimEMIReminder(db *gorm.DB, dueID uint, stage string, notification models
 	return created, nil
 }
 
+// emiNotificationTitle keeps a title inside the notifications column (140
+// characters). These titles carry a friend's or an owner's name, which can be
+// a long one or an email address; PostgreSQL would refuse the row, and for a
+// reminder that means failing again every minute.
+func emiNotificationTitle(title string) string {
+	const limit = 140
+	runes := []rune(strings.TrimSpace(title))
+	if len(runes) <= limit {
+		return string(runes)
+	}
+	return string(runes[:limit-1]) + "…"
+}
+
 func pushEMINotification(notification models.Notification) {
 	go sendUserPush(database.DB, notification.UserID, notification.Title, notification.Body, map[string]any{
 		"action_url": notification.ActionURL,
@@ -394,6 +410,7 @@ func pushEMINotification(notification models.Notification) {
 // stopped) with the amount and date it is about, and pushes it. The row is
 // what counts; a push that fails never fails the action that raised it.
 func createEMINotification(db *gorm.DB, notification models.Notification) error {
+	notification.Title = emiNotificationTitle(notification.Title)
 	if err := db.Create(&notification).Error; err != nil {
 		return err
 	}
@@ -607,29 +624,36 @@ func overdueByCopy(days int) string {
 // resolveEMIDueNotifications marks the reminders of some dues as done: the
 // month was paid, or the owner acted on the suggestion. With no stages it
 // clears every reminder of those dues, on both people's lists.
-func resolveEMIDueNotifications(db *gorm.DB, dueIDs []uint, stages []string) {
+//
+// The error matters to a caller inside a transaction (see
+// resolveNotificationsChecked); everybody else may drop it, because clearing a
+// reminder never fails the action that made it unnecessary.
+func resolveEMIDueNotifications(db *gorm.DB, dueIDs []uint, stages []string) error {
 	if len(dueIDs) == 0 {
-		return
+		return nil
 	}
 	sent := db.Model(&models.EMIPayerReminder{}).Select("notification_id").
 		Where("due_id IN ? AND notification_id IS NOT NULL", dueIDs)
 	if len(stages) > 0 {
 		sent = sent.Where("stage IN ?", stages)
 	}
-	resolveNotifications(db.Where("id IN (?)", sent))
+	return resolveNotificationsChecked(db.Where("id IN (?)", sent))
 }
 
 // resolveEMIPayerNotifications clears everything still asking about a payer:
 // the request, and every reminder of every month. For when the arrangement is
 // over — declined, removed, left.
-func resolveEMIPayerNotifications(db *gorm.DB, payer models.EMIPlanPayer) {
-	resolveNotifications(db.Where("type = ? AND action_url = ?", emiNotificationRequest, emiRequestActionURL(payer.ID)))
+func resolveEMIPayerNotifications(db *gorm.DB, payer models.EMIPlanPayer) error {
+	if err := resolveNotificationsChecked(db.
+		Where("type = ? AND action_url = ?", emiNotificationRequest, emiRequestActionURL(payer.ID))); err != nil {
+		return err
+	}
 	var dueIDs []uint
 	if err := db.Model(&models.EMIPayerDue{}).Where("payer_id = ?", payer.ID).
 		Pluck("id", &dueIDs).Error; err != nil {
-		return
+		return err
 	}
-	resolveEMIDueNotifications(db, dueIDs, nil)
+	return resolveEMIDueNotifications(db, dueIDs, nil)
 }
 
 // syncEMIPayerResolutions clears the reminders of months a group's settlements
@@ -660,7 +684,7 @@ func syncEMIPayerResolutions(db *gorm.DB, groupID uint, now time.Time) {
 				covered = append(covered, due.ID)
 			}
 		}
-		resolveEMIDueNotifications(db, covered, nil)
+		_ = resolveEMIDueNotifications(db, covered, nil)
 	}
 }
 
@@ -675,17 +699,47 @@ func stopEMIPayerForLeavingMember(db *gorm.DB, groupID, memberUserID uint) {
 		return
 	}
 	for _, payer := range payers {
-		result := db.Model(&models.EMIPlanPayer{}).
-			Where("id = ? AND status IN ?", payer.ID, []string{models.EMIPayerPending, models.EMIPayerAccepted}).
-			Update("status", models.EMIPayerStopped)
-		if result.Error != nil || result.RowsAffected == 0 {
+		stopped := false
+		err := db.Transaction(func(tx *gorm.DB) error {
+			changed, err := closeEMIPayer(tx, payer, models.EMIPayerStopped)
+			stopped = changed
+			return err
+		})
+		if err != nil || !stopped {
 			continue
 		}
 		payer.Status = models.EMIPayerStopped
-		// Their own reminders are done; the owner's suggestions too.
-		resolveEMIPayerNotifications(db, payer)
 		notifyEMIPayerStopped(db, payer, emiStoppedLeft)
 	}
+}
+
+// closeEMIPayer moves a payer who was still being asked or reminded to a
+// status where they are not — declined, or stopped. Their reminders and the
+// owner's suggestions are done, and the months the card has not billed yet are
+// dropped: from here those are the owner's own, so they must not sit on the
+// schedule looking owed. Months already billed stay as they were.
+//
+// Status-guarded, so two taps cannot both win; it reports whether this call
+// was the one that changed it.
+func closeEMIPayer(tx *gorm.DB, payer models.EMIPlanPayer, status string) (bool, error) {
+	from := []string{models.EMIPayerPending, models.EMIPayerAccepted}
+	if status == models.EMIPayerDeclined {
+		from = []string{models.EMIPayerPending}
+	}
+	changes := map[string]any{"status": status}
+	if status == models.EMIPayerDeclined {
+		changes["responded_at"] = time.Now()
+	}
+	result := tx.Model(&models.EMIPlanPayer{}).
+		Where("id = ? AND status IN ?", payer.ID, from).
+		Updates(changes)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return false, result.Error
+	}
+	if err := resolveEMIPayerNotifications(tx, payer); err != nil {
+		return false, err
+	}
+	return true, deleteUnbilledEMIPayerDues(tx, payer.ID)
 }
 
 // stopEMIPayersForArchivedOwnerRow is the payer archiving their own friend row
@@ -718,11 +772,37 @@ func endEMIPayersForArchivedGroup(tx *gorm.DB, groupID uint) error {
 		return err
 	}
 	for _, payer := range payers {
-		resolveEMIPayerNotifications(tx, payer)
-		var dueIDs []uint
-		if err := tx.Model(&models.EMIPayerDue{}).Where("payer_id = ?", payer.ID).
-			Pluck("id", &dueIDs).Error; err != nil {
+		if err := resolveEMIPayerNotifications(tx, payer); err != nil {
 			return err
+		}
+		var dues []models.EMIPayerDue
+		if err := tx.Where("payer_id = ?", payer.ID).Find(&dues).Error; err != nil {
+			return err
+		}
+		// Read before the group's settlements go. A billed month the friend
+		// never covered is owed by nobody once its bill is deleted, so its
+		// entry goes back to being the owner's own spending. A month they
+		// paid stays theirs.
+		progress, err := loadEMIPayerProgress(tx, payer, dues)
+		if err != nil {
+			return err
+		}
+		dueIDs := make([]uint, 0, len(dues))
+		var unpaidInstallments []uint
+		for _, due := range dues {
+			dueIDs = append(dueIDs, due.ID)
+			if due.SplitBillID != nil && progress[due.ID].Paid+progress[due.ID].Pending < due.Amount {
+				unpaidInstallments = append(unpaidInstallments, due.InstallmentID)
+			}
+		}
+		if len(unpaidInstallments) > 0 {
+			if err := tx.Model(&models.Entry{}).
+				Where("user_id = ? AND purpose_type = ?", payer.UserID, friendEMIPurposeType).
+				Where("id IN (?)", tx.Model(&models.CardEMIInstallment{}).Select("entry_id").
+					Where("id IN ? AND entry_id IS NOT NULL", unpaidInstallments)).
+				Update("purpose_type", "").Error; err != nil {
+				return err
+			}
 		}
 		if err := deleteEMIPayerDues(tx, dueIDs); err != nil {
 			return err
@@ -744,7 +824,6 @@ func endEMIPayersForArchivedFriend(tx *gorm.DB, ownerID, friendID uint) error {
 		return err
 	}
 	for index := range payers {
-		resolveEMIPayerNotifications(tx, payers[index])
 		if err := endEMIPayer(tx, &payers[index]); err != nil {
 			return err
 		}

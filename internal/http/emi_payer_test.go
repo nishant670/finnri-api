@@ -1727,3 +1727,143 @@ func TestFriendEMINotificationTypesAreSplitTypes(t *testing.T) {
 		}
 	}
 }
+
+// --- found by review -------------------------------------------------------
+
+// A recurring item copies its purpose onto every entry it logs, so it must
+// not be a back door for the mark.
+func TestFriendEMIPurposeCannotComeInThroughARecurringItem(t *testing.T) {
+	var subscription models.Subscription
+	subscriptionInput{Name: "Rent", PurposeType: friendEMIPurposeType}.apply(&subscription)
+	if subscription.PurposeType == friendEMIPurposeType {
+		t.Fatal("a recurring item was saved with the for_friend purpose")
+	}
+	if subscription.PurposeType != "normal_spend" {
+		t.Fatalf("purpose = %q, want the ordinary default", subscription.PurposeType)
+	}
+}
+
+// An already-billed instalment that becomes the friend's leaves any event it
+// was filed under: an event's total is the owner's spending on that occasion.
+func TestFriendEMIIncludeBilledTakesTheEntryOutOfItsEvent(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	f.bill(t, "2026-08-10")
+	if err := database.DB.Model(&models.Entry{}).Where("user_id = ?", f.owner.ID).
+		Update("event_id", 77).Error; err != nil {
+		t.Fatal(err)
+	}
+	f.addPayer(t, map[string]any{"include_billed": true})
+	var entry models.Entry
+	if err := database.DB.Where("user_id = ?", f.owner.ID).First(&entry).Error; err != nil {
+		t.Fatal(err)
+	}
+	if entry.PurposeType != friendEMIPurposeType || entry.EventID != nil {
+		t.Fatalf("entry after include_billed: purpose %q, event %v", entry.PurposeType, entry.EventID)
+	}
+}
+
+// A friend who declines takes no further months, so none may sit on the
+// schedule looking owed. If the owner puts them back, months billed in the
+// meantime are theirs only when the owner says so.
+func TestFriendEMIMonthsBilledWhileDeclinedAreNotLeftHalfOwed(t *testing.T) {
+	for _, includeBilled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("include_billed=%v", includeBilled), func(t *testing.T) {
+			f := newEMIPayerFixture(t)
+			created := f.addPayer(t, nil)
+			performJSONRequest[emiRequestView](
+				t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/emi-requests/%d/decline", created.Payer.ID), f.rahulToken,
+				nil, http.StatusOK,
+			)
+			if got := countRows(t, &models.EMIPayerDue{}, "payer_id = ?", created.Payer.ID); got != 0 {
+				t.Fatalf("a declined payer kept %d unbilled months on the schedule", got)
+			}
+			f.bill(t, "2026-09-10") // two months go by as the owner's own
+
+			back := performJSONRequest[cardEMIPlanResponse](
+				t, f.router, http.MethodPut, fmt.Sprintf("/v1/emi-plans/%d/payer", f.plan.ID), f.ownerToken,
+				map[string]any{"friend_id": f.friend.ID, "include_billed": includeBilled}, http.StatusOK,
+			)
+			wantDues, wantOwed, wantMarked := 10, models.Money(0), int64(0)
+			if includeBilled {
+				wantDues, wantOwed, wantMarked = 12, rupees(10000), 2
+			}
+			if len(back.Payer.Dues) != wantDues || back.Payer.OwedAmount != wantOwed {
+				t.Fatalf("after re-adding: %d dues, %s owed; want %d and %s", len(back.Payer.Dues), back.Payer.OwedAmount, wantDues, wantOwed)
+			}
+			for _, due := range back.Payer.Dues {
+				if due.Seq <= 2 && !due.Billed {
+					t.Fatalf("month %d is on the schedule without a bill", due.Seq)
+				}
+			}
+			if got := countRows(t, &models.Entry{}, "user_id = ? AND purpose_type = ?", f.owner.ID, friendEMIPurposeType); got != wantMarked {
+				t.Fatalf("%d entries marked for_friend, want %d", got, wantMarked)
+			}
+		})
+	}
+}
+
+// Deleting the plan's group deletes what the friend owed. A month they never
+// paid is then nobody's but the owner's, and must count as their spending
+// again; a month they paid stays the friend's.
+func TestFriendEMIDeletingTheGroupReturnsUnpaidMonthsToTheOwner(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	created := f.addPayer(t, nil)
+	f.accept(t, created.Payer.ID)
+	f.bill(t, "2026-09-10")
+	first := dueBySeq(t, created.Payer.Dues, 1)
+	response := performJSONRequest[struct {
+		Settlement models.SplitSettlement `json:"settlement"`
+	}](t, f.router, http.MethodPost, fmt.Sprintf("/v1/emi-payer-dues/%d/received", first.ID), f.ownerToken, nil, http.StatusCreated)
+	performJSONRequest[models.SplitSettlement](
+		t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/confirm", response.Settlement.ID), f.rahulToken, nil, http.StatusOK,
+	)
+
+	performJSONRequest[map[string]any](
+		t, f.router, http.MethodDelete, fmt.Sprintf("/v1/split/groups/%d", created.Payer.GroupID), f.ownerToken, nil, http.StatusOK,
+	)
+	purposes := map[string]string{}
+	var entries []models.Entry
+	database.DB.Where("user_id = ?", f.owner.ID).Find(&entries)
+	for _, entry := range entries {
+		purposes[entry.Date] = entry.PurposeType
+	}
+	if purposes["2026-08-10"] != friendEMIPurposeType || purposes["2026-09-10"] != "" {
+		t.Fatalf("after deleting the group: paid month %q, unpaid month %q", purposes["2026-08-10"], purposes["2026-09-10"])
+	}
+}
+
+// Removing the payer drops the months not yet billed. Whatever was still
+// asking about those months has to be cleared first, while it can be found.
+func TestFriendEMIRemovingThePayerClearsRemindersOfDroppedMonths(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	created := f.addPayer(t, nil) // no phone: the owner is offered the nudge
+	f.accept(t, created.Payer.ID)
+	if _, err := syncEMIPayerReminders(emiTestTime("2026-08-07", 10)); err != nil {
+		t.Fatal(err)
+	}
+	open := func() int64 {
+		return countRows(t, &models.Notification{}, "type IN ? AND resolved_at IS NULL",
+			[]string{emiNotificationDueSoon, emiNotificationNudgeSuggested})
+	}
+	if open() != 2 {
+		t.Fatalf("expected a due-soon reminder and a nudge suggestion, got %d", open())
+	}
+	performJSONRequest[cardEMIPlanResponse](
+		t, f.router, http.MethodDelete, fmt.Sprintf("/v1/emi-plans/%d/payer", f.plan.ID), f.ownerToken, nil, http.StatusOK,
+	)
+	if open() != 0 {
+		t.Fatalf("%d reminders still ask about a month that no longer exists", open())
+	}
+}
+
+// Titles carry a name, and a name can be an email address. The notifications
+// column is 140 characters; PostgreSQL refuses a longer one.
+func TestFriendEMINotificationTitlesFitTheColumn(t *testing.T) {
+	long := strings.Repeat("a", 130) + "@example.com has not accepted the EMI yet"
+	if got := []rune(emiNotificationTitle(long)); len(got) != 140 {
+		t.Fatalf("a long title was cut to %d characters, want 140", len(got))
+	}
+	if got := emiNotificationTitle("  Rahul accepted the EMI "); got != "Rahul accepted the EMI" {
+		t.Fatalf("a short title changed: %q", got)
+	}
+}

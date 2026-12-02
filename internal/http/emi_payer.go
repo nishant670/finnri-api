@@ -142,7 +142,30 @@ func syncEMIPayerDues(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlan
 
 		due, has := dueByInstallment[installment.ID]
 		if has {
-			if due.SplitBillID != nil || (due.Amount == amount && due.PayBy == payBy) {
+			if due.SplitBillID != nil {
+				continue
+			}
+			if installment.Status != emiInstallmentScheduled {
+				// A month the card billed while nobody was paying it back (the
+				// friend had declined or left at the time). It was the owner's
+				// own spending then; it becomes the friend's only if asked.
+				if !includeBilled {
+					if err := deleteEMIPayerDues(tx, []uint{due.ID}); err != nil {
+						return err
+					}
+					continue
+				}
+				due.Amount, due.PayBy = amount, payBy
+				if err := tx.Model(&models.EMIPayerDue{}).Where("id = ?", due.ID).
+					Updates(map[string]any{"amount": amount, "pay_by": payBy}).Error; err != nil {
+					return err
+				}
+				if err := chargeBilledEMIInstallment(tx, plan, payer, &due, installment); err != nil {
+					return err
+				}
+				continue
+			}
+			if due.Amount == amount && due.PayBy == payBy {
 				continue
 			}
 			if err := tx.Model(&models.EMIPayerDue{}).Where("id = ?", due.ID).
@@ -162,20 +185,27 @@ func syncEMIPayerDues(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlan
 		if installment.Status == emiInstallmentScheduled {
 			continue
 		}
-		// Already on the card: the friend owes it from today, and the entry it
-		// wrote stops being the owner's own spending.
-		if err := attachEMIPayerBill(tx, plan, payer, &due, installment); err != nil {
+		if err := chargeBilledEMIInstallment(tx, plan, payer, &due, installment); err != nil {
 			return err
-		}
-		if installment.EntryID != nil {
-			if err := tx.Model(&models.Entry{}).
-				Where("id = ? AND user_id = ?", *installment.EntryID, plan.UserID).
-				Update("purpose_type", friendEMIPurposeType).Error; err != nil {
-				return err
-			}
 		}
 	}
 	return nil
+}
+
+// chargeBilledEMIInstallment makes a month the card has already billed the
+// friend's: they owe it from today, and the entry it wrote stops being the
+// owner's own spending. The entry also leaves any event it was filed under,
+// because an event's total is the owner's spending on that occasion.
+func chargeBilledEMIInstallment(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, due *models.EMIPayerDue, installment models.CardEMIInstallment) error {
+	if err := attachEMIPayerBill(tx, plan, payer, due, installment); err != nil {
+		return err
+	}
+	if installment.EntryID == nil {
+		return nil
+	}
+	return tx.Model(&models.Entry{}).
+		Where("id = ? AND user_id = ?", *installment.EntryID, plan.UserID).
+		Updates(map[string]any{"purpose_type": friendEMIPurposeType, "event_id": nil}).Error
 }
 
 // billEMIPayerDue is the payer's half of billing an instalment: the month
@@ -256,10 +286,15 @@ func emiDueLabel(seq, tenure int) string {
 
 // deleteEMIPayerDues removes dues and, first, the reminders that hang off
 // them. Child rows go first in code: the schema cascades, but nothing here
-// leans on that.
+// leans on that. Whatever those reminders were still asking — the friend's
+// "due soon", the owner's nudge suggestion — is marked done before the rows
+// that lead to it are gone.
 func deleteEMIPayerDues(tx *gorm.DB, dueIDs []uint) error {
 	if len(dueIDs) == 0 {
 		return nil
+	}
+	if err := resolveEMIDueNotifications(tx, dueIDs, nil); err != nil {
+		return err
 	}
 	if err := tx.Where("due_id IN ?", dueIDs).Delete(&models.EMIPayerReminder{}).Error; err != nil {
 		return err
@@ -298,6 +333,11 @@ func deleteEMIPayerDuesForInstallments(tx *gorm.DB, installmentIDs []uint) error
 // endEMIPayer is the owner removing the payer: months not yet billed go back
 // to being the owner's own, months already billed stay as they were.
 func endEMIPayer(tx *gorm.DB, payer *models.EMIPlanPayer) error {
+	// Before the dues go: the reminders that lead to them cannot be found
+	// afterwards.
+	if err := resolveEMIPayerNotifications(tx, *payer); err != nil {
+		return err
+	}
 	if err := deleteUnbilledEMIPayerDues(tx, payer.ID); err != nil {
 		return err
 	}

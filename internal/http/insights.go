@@ -472,7 +472,7 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	var invested struct{ Total float64 }
 	if err := database.DB.Model(&models.Entry{}).
 		Select("COALESCE(SUM(amount), 0) AS total").
-		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+" AND "+investmentEntryCondition,
+		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+notForFriendClause+" AND "+investmentEntryCondition,
 			userID, start, end).
 		Scan(&invested).Error; err != nil {
 		return DashboardSummary{}, err
@@ -755,13 +755,19 @@ func buildDashboard(entries []models.Entry, dateRange dashboardRange) DashboardR
 	previousStart := dateRange.PreviousStart.Format("2006-01-02")
 	previousEnd := dateRange.PreviousEnd.Format("2006-01-02")
 
+	// Not the user's own spending, whoever loaded the rows: set aside before
+	// anything below counts, ranks or looks for a repeating pattern in them.
+	own := make([]models.Entry, 0, len(entries))
+	for _, entry := range entries {
+		if !isFriendEMIEntry(entry) {
+			own = append(own, entry)
+		}
+	}
+	entries = own
+
 	current := make([]models.Entry, 0)
 	previous := make([]models.Entry, 0)
 	for _, entry := range entries {
-		// Not the user's own spending, whoever loaded the rows.
-		if isFriendEMIEntry(entry) {
-			continue
-		}
 		switch {
 		case entry.Date >= start && entry.Date <= end:
 			current = append(current, entry)

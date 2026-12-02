@@ -109,6 +109,13 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 	var payer models.EMIPlanPayer
 	created := false
 	err = database.DB.Transaction(func(tx *gorm.DB) error {
+		// Read again inside the transaction: the statement ticker may have
+		// billed a month since the plan was loaded above, and the schedule is
+		// written from which instalments are still scheduled.
+		if err := tx.Where("plan_id = ?", plan.ID).Order("seq ASC").
+			Find(&plan.Installments).Error; err != nil {
+			return err
+		}
 		existing, err := loadEMIPayerForPlan(tx, plan.ID)
 		if err != nil {
 			return err
@@ -244,7 +251,6 @@ func (s *Server) deleteEMIPlanPayer(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_remove_emi_payer"})
 		return
 	}
-	resolveEMIPayerNotifications(database.DB, *payer)
 	if wasAsked {
 		notifyEMIPayerEndedByOwner(database.DB, *payer, plan)
 	}
@@ -305,7 +311,10 @@ func discardEMIPayer(tx *gorm.DB, payer models.EMIPlanPayer) error {
 	if err := tx.Where("id = ?", payer.ID).Delete(&models.EMIPlanPayer{}).Error; err != nil {
 		return err
 	}
-	resolveNotifications(tx.Where("type = ? AND action_url = ?", emiNotificationRequest, emiRequestActionURL(payer.ID)))
+	if err := resolveNotificationsChecked(tx.
+		Where("type = ? AND action_url = ?", emiNotificationRequest, emiRequestActionURL(payer.ID))); err != nil {
+		return err
+	}
 	return tx.Model(&models.SplitGroup{}).Where("id = ? AND user_id = ?", payer.GroupID, payer.UserID).
 		Update("archived", true).Error
 }
@@ -450,40 +459,29 @@ type emiDuePaymentInput struct {
 	Notes       string        `json:"notes"`
 }
 
-// readEMIDuePayment validates a payment against one month and fills the
-// defaults. It answers the request itself when the payment cannot stand.
-func readEMIDuePayment(c *gin.Context, payer models.EMIPlanPayer, due models.EMIPayerDue, plan models.CardEMIPlan) (models.Money, string, string, string, bool) {
+// emiDuePayment is a payment against one month, read and checked.
+type emiDuePayment struct {
+	// Nil means "whatever is still open on the month".
+	amount *models.Money
+	mode   string
+	date   string
+	notes  string
+}
+
+// readEMIDuePayment reads and validates the body. It answers the request
+// itself when the payment cannot stand.
+func readEMIDuePayment(c *gin.Context, due models.EMIPayerDue, plan models.CardEMIPlan) (emiDuePayment, bool) {
 	var input emiDuePaymentInput
 	// An empty body is the common case: "the whole month, today".
 	if c.Request.ContentLength != 0 {
 		if err := c.ShouldBindJSON(&input); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
-			return 0, "", "", "", false
+			return emiDuePayment{}, false
 		}
 	}
 
-	var dues []models.EMIPayerDue
-	if err := database.DB.Where("payer_id = ?", payer.ID).Find(&dues).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"})
-		return 0, "", "", "", false
-	}
-	progress, err := loadEMIPayerProgress(database.DB, payer, dues)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"})
-		return 0, "", "", "", false
-	}
-	open := due.Amount - progress[due.ID].Paid - progress[due.ID].Pending
-	if open <= 0 {
-		c.JSON(http.StatusConflict, gin.H{"error": errEMIDueSettled.Error()})
-		return 0, "", "", "", false
-	}
-
 	fields := map[string]string{}
-	amount := open
-	if input.Amount != nil {
-		amount = *input.Amount
-	}
-	if !amount.IsPositive() {
+	if input.Amount != nil && !input.Amount.IsPositive() {
 		fields["amount"] = "must be positive"
 	}
 	mode, modeOK := normalizeSettlementPaymentMode(input.PaymentMode)
@@ -498,35 +496,64 @@ func readEMIDuePayment(c *gin.Context, payer models.EMIPlanPayer, due models.EMI
 	}
 	if len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_emi_payment", "fields": fields})
-		return 0, "", "", "", false
+		return emiDuePayment{}, false
 	}
 	notes := strings.TrimSpace(input.Notes)
 	if notes == "" {
 		notes = fmt.Sprintf("%s · %s", emiDueLabel(due.Seq, plan.TenureMonths), strings.TrimSpace(plan.Title))
 	}
-	return amount, mode, date, notes, true
+	return emiDuePayment{amount: input.Amount, mode: mode, date: date, notes: notes}, true
 }
 
 // recordEMISettlement writes the payment as an ordinary settlement in the
 // plan's group, from whichever side is recording it. The other side, when
 // they have an account, is asked to confirm — the same prompt, the same
 // Confirm / Deny, as any settle-up.
-func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, direction string, amount models.Money, mode, date, notes string) (models.SplitSettlement, error) {
+//
+// "Is this month still open" and the insert are one transaction, and the
+// transaction starts by writing to the payer row. That write is the lock: two
+// taps arriving together queue behind it, and the second finds the month
+// covered and is refused instead of quietly paying the month after.
+func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, due models.EMIPayerDue, direction string, payment emiDuePayment) (models.SplitSettlement, error) {
 	groupID := payer.GroupID
 	settlement := models.SplitSettlement{
 		UserID: recorderID, FriendID: friendID, GroupID: &groupID,
-		Amount: amount, Direction: direction, Date: date, Notes: notes, PaymentMode: mode,
+		Direction: direction, Date: payment.date, Notes: payment.notes, PaymentMode: payment.mode,
 		Status: models.SplitSettlementConfirmed,
 	}
-	counterpartyID, err := splitSettlementCounterparty(database.DB, recorderID, friendID)
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.EMIPlanPayer{}).Where("id = ?", payer.ID).
+			Update("updated_at", time.Now()).Error; err != nil {
+			return err
+		}
+		var dues []models.EMIPayerDue
+		if err := tx.Where("payer_id = ?", payer.ID).Find(&dues).Error; err != nil {
+			return err
+		}
+		progress, err := loadEMIPayerProgress(tx, payer, dues)
+		if err != nil {
+			return err
+		}
+		open := due.Amount - progress[due.ID].Paid - progress[due.ID].Pending
+		if open <= 0 {
+			return errEMIDueSettled
+		}
+		settlement.Amount = open
+		if payment.amount != nil {
+			settlement.Amount = *payment.amount
+		}
+
+		counterpartyID, err := splitSettlementCounterparty(tx, recorderID, friendID)
+		if err != nil {
+			return err
+		}
+		settlement.CounterpartyUserID = counterpartyID
+		if counterpartyID != nil {
+			settlement.Status = models.SplitSettlementPending
+		}
+		return tx.Create(&settlement).Error
+	})
 	if err != nil {
-		return settlement, err
-	}
-	settlement.CounterpartyUserID = counterpartyID
-	if counterpartyID != nil {
-		settlement.Status = models.SplitSettlementPending
-	}
-	if err := database.DB.Create(&settlement).Error; err != nil {
 		return settlement, err
 	}
 	if settlement.CounterpartyUserID != nil {
@@ -539,6 +566,15 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 	// A month that is now covered stops asking.
 	syncEMIPayerResolutions(database.DB, groupID, time.Now())
 	return settlement, nil
+}
+
+// respondEMISettlementError answers a failed "paid" or "received".
+func respondEMISettlementError(c *gin.Context, err error) {
+	if errors.Is(err, errEMIDueSettled) {
+		c.JSON(http.StatusConflict, gin.H{"error": errEMIDueSettled.Error()})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
 }
 
 // markEMIPayerDueReceived is the owner saying the friend paid a month.
@@ -559,13 +595,13 @@ func (s *Server) markEMIPayerDueReceived(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "emi plan not found"})
 		return
 	}
-	amount, mode, date, notes, ok := readEMIDuePayment(c, payer, due, plan)
+	payment, ok := readEMIDuePayment(c, due, plan)
 	if !ok {
 		return
 	}
-	settlement, err := recordEMISettlement(userID, payer.FriendID, payer, settlementDirectionFriendPaidUser, amount, mode, date, notes)
+	settlement, err := recordEMISettlement(userID, payer.FriendID, payer, due, settlementDirectionFriendPaidUser, payment)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
+		respondEMISettlementError(c, err)
 		return
 	}
 	response, err := s.emiPlanResponse(plan)
@@ -758,20 +794,20 @@ func (s *Server) declineEMIRequest(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "emi_request_already_answered", "status": payer.Status})
 		return
 	}
-	now := time.Now()
-	result := database.DB.Model(&models.EMIPlanPayer{}).
-		Where("id = ? AND status = ?", payer.ID, models.EMIPayerPending).
-		Updates(map[string]any{"status": models.EMIPayerDeclined, "responded_at": now})
-	if result.Error != nil {
+	declined := false
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		changed, err := closeEMIPayer(tx, payer, models.EMIPayerDeclined)
+		declined = changed
+		return err
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_decline_emi_request"})
 		return
 	}
-	if result.RowsAffected == 0 {
+	if !declined {
 		c.JSON(http.StatusConflict, gin.H{"error": "emi_request_already_answered"})
 		return
 	}
 	payer.Status = models.EMIPayerDeclined
-	resolveEMIPayerNotifications(database.DB, payer)
 	notifyEMIPayerAnswered(database.DB, payer, false)
 	respondWithEMIRequest(c, payer.ID, userID, http.StatusOK)
 }
@@ -847,13 +883,13 @@ func (s *Server) markEMIPayerDuePaid(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "emi_payer_due_not_found"})
 		return
 	}
-	amount, mode, date, notes, ok := readEMIDuePayment(c, payer, due, plan)
+	payment, ok := readEMIDuePayment(c, due, plan)
 	if !ok {
 		return
 	}
-	settlement, err := recordEMISettlement(userID, ownerFriendID, payer, settlementDirectionUserPaidFriend, amount, mode, date, notes)
+	settlement, err := recordEMISettlement(userID, ownerFriendID, payer, due, settlementDirectionUserPaidFriend, payment)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
+		respondEMISettlementError(c, err)
 		return
 	}
 	// Paying is reading.

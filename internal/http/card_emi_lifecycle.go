@@ -187,7 +187,12 @@ func findCoveringStatementID(db *gorm.DB, userID, accountID uint, date string) (
 			userID, accountID, date, date).
 		Order("statement_date DESC").
 		Limit(1).
-		Find(&statements).Error; err != nil || len(statements) == 0 {
+		Find(&statements).Error; err != nil {
+		// Inside the billing transaction a swallowed error would leave
+		// PostgreSQL refusing every later statement for a reason nobody logged.
+		return nil, err
+	}
+	if len(statements) == 0 {
 		return nil, nil
 	}
 	return &statements[0].ID, nil
