@@ -1717,7 +1717,7 @@ func TestFriendEMINotificationTypesAreSplitTypes(t *testing.T) {
 	for _, kind := range []string{
 		emiNotificationRequest, emiNotificationAccepted, emiNotificationDeclined,
 		emiNotificationDueSoon, emiNotificationDue, emiNotificationOverdue,
-		emiNotificationNudgeSuggested, emiNotificationStopped,
+		emiNotificationNudgeSuggested, emiNotificationStopped, emiNotificationChanged,
 	} {
 		if !strings.HasPrefix(kind, "split.emi.") || len(kind) > 40 {
 			t.Errorf("type %q must be under split.emi. and at most 40 characters", kind)

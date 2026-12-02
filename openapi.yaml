@@ -627,7 +627,10 @@ paths:
         "400":
           description: Invalid payload
         "409":
-          description: The Idempotency-Key was cancelled (`entry_key_cancelled`)
+          description: >
+            The Idempotency-Key was cancelled (`entry_key_cancelled`), or the
+            split names a group that belongs to a friend's EMI
+            (`split_group_holds_emi`, with a message to show). Nothing is saved.
         "422":
           description: Field validation or account ownership failed
           content:
@@ -1590,6 +1593,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SavedEntry"
+        "409":
+          description: >
+            split_group_holds_emi — the split names a group that belongs to a
+            friend's EMI. Carries a message to show; nothing is changed.
         "422":
           description: Field validation or account ownership failed
           content:
@@ -2259,6 +2266,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SplitBill"
+        "409":
+          description: >
+            split_group_holds_emi — the group belongs to a friend's EMI, which
+            holds that EMI's months and nothing else. Carries a message to show.
         "422":
           description: Invalid bill payload or friend ownership
     get:
@@ -2296,6 +2307,12 @@ paths:
                 $ref: "#/components/schemas/SplitBill"
         "404":
           description: Split bill not found
+        "409":
+          description: >
+            split_bill_is_emi_due — the bill is one month of a friend's EMI and
+            is changed from the EMI plan; or split_group_holds_emi — the bill
+            is being moved into a group that belongs to a friend's EMI. Both
+            carry a message to show.
         "422":
           description: Invalid bill payload or ownership
     delete:
@@ -2305,6 +2322,10 @@ paths:
           description: Split bill deleted
         "404":
           description: Split bill not found
+        "409":
+          description: >
+            split_bill_is_emi_due — the bill is one month of a friend's EMI and
+            goes only with the plan or its payer
   /v1/split/settlements:
     post:
       summary: Record a split settlement
@@ -2879,7 +2900,9 @@ paths:
         Removes only entries this plan wrote. Transactions the user recorded
         themselves are untouched. If a friend is paying the plan back, months
         nobody has paid are removed from what they owe and they are told;
-        months with payments against them keep their bill in the group.
+        months with payments against them keep their bill in the group. That
+        notice links to the group (/split/groups/{id}) for a friend who
+        accepted, because their EMI screen is deleted with the plan.
       responses:
         "200":
           description: Deleted
@@ -2929,7 +2952,11 @@ paths:
         card and out of every spending total. If the friend has a Finnri
         account they are sent a request to accept; if not, the response
         carries the group's invite link to send them. Months not yet billed
-        follow new terms; months already billed are never rewritten. One
+        follow new terms; months already billed are never rewritten. A friend
+        who already accepted is sent one "split.emi.changed" notification when
+        the amount or pay-by date of a month still to come actually changes,
+        giving the old and the new value, whether or not they turned monthly
+        reminders off. One
         payer per plan: a different friend can replace the current one only
         while no month has been billed to them and no payment recorded.
         Free: no AI credits.
@@ -2987,11 +3014,25 @@ paths:
       summary: Owner marks a month of a friend's EMI as received
       description: >
         Writes an ordinary split settlement in the plan's group (the friend
-        paid the owner). When the friend has a Finnri account it is pending
-        until they confirm or deny it through /v1/split/settlements/{id}.
-        Payments close the oldest unpaid month first, whichever month this is
-        called on. The body is optional; the amount defaults to what is still
-        open on the month.
+        paid the owner). When the friend has a Finnri account and has accepted
+        the request it is pending until they confirm or deny it through
+        /v1/split/settlements/{id}. A friend who has not answered, declined,
+        left or was removed is not asked: the settlement is confirmed at once
+        and nothing is sent to them. Payments close the oldest unpaid month
+        first, whichever month this is called on. The body is optional; the
+        amount defaults to what is still open on the month. Send an
+        Idempotency-Key: a part payment leaves the month open, so only the key
+        tells a retry from a second payment.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          description: >
+            Reuse the same key when retrying one payment. A repeat with the
+            same key from the same caller answers 200 with the settlement the
+            first one wrote and an `Idempotency-Replayed: true` header, and
+            writes nothing. At most 128 characters.
+          schema:
+            type: string
       requestBody:
         required: false
         content:
@@ -3010,10 +3051,17 @@ paths:
                     $ref: "#/components/schemas/SplitSettlement"
                   plan:
                     $ref: "#/components/schemas/CardEMIPlan"
+        "200":
+          description: >
+            Replay of an earlier request with the same Idempotency-Key. Same
+            body as 201, with the plan as it stands now.
         "404":
           description: No such due on a plan of the caller's
         "409":
-          description: emi_due_already_paid — the month is paid or waiting on an answer
+          description: >
+            emi_due_already_paid — the month is paid or waiting on an answer;
+            or idempotency_key_reused — the key was already used for a payment
+            on a different plan
         "422":
           description: invalid_emi_payment, with a fields map
   /v1/emi-payer-dues/{id}/nudged:
@@ -3054,7 +3102,18 @@ paths:
         Writes an ordinary split settlement in the plan's group (the caller
         paid the owner), pending until the owner confirms or denies it through
         /v1/split/settlements/{id}. Needs an accepted request. The body is
-        optional; the amount defaults to what is still open on the month.
+        optional; the amount defaults to what is still open on the month. Send
+        an Idempotency-Key, as for "received".
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          description: >
+            Reuse the same key when retrying one payment. A repeat with the
+            same key from the same caller answers 200 with the settlement the
+            first one wrote and an `Idempotency-Replayed: true` header, and
+            writes nothing. At most 128 characters.
+          schema:
+            type: string
       requestBody:
         required: false
         content:
@@ -3073,12 +3132,17 @@ paths:
                     $ref: "#/components/schemas/SplitSettlement"
                   request:
                     $ref: "#/components/schemas/EMIRequest"
+        "200":
+          description: >
+            Replay of an earlier request with the same Idempotency-Key. Same
+            body as 201, with the request as it stands now.
         "404":
           description: No such due addressed to the caller
         "409":
           description: >
-            emi_request_not_accepted, or emi_due_already_paid when the month is
-            paid or waiting on an answer
+            emi_request_not_accepted; emi_due_already_paid when the month is
+            paid or waiting on an answer; or idempotency_key_reused when the
+            key was already used for a payment on a different plan
         "422":
           description: invalid_emi_payment, with a fields map
   /v1/split/emi-requests:

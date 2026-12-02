@@ -1291,6 +1291,11 @@ func (s *Server) saveEntry(c *gin.Context) {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 		return
 	}
+	// A transaction split into a plan's group would be an ordinary bill
+	// there, and that group holds one EMI and nothing else.
+	if input.Split != nil && refuseBillInEMIGroup(c, input.Split.GroupID) {
+		return
+	}
 	// Only the EMI billing step writes for_friend; a client cannot.
 	input.PurposeType = serverOwnedPurposeType("", input.PurposeType)
 	if input.EventID != nil {
@@ -1625,6 +1630,9 @@ func (s *Server) updateEntry(c *gin.Context) {
 			return
 		} else if len(fields) > 0 {
 			c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
+			return
+		}
+		if input.Split.Value != nil && refuseBillInEMIGroup(c, input.Split.Value.GroupID) {
 			return
 		}
 	}

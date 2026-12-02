@@ -3,13 +3,16 @@ package http
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"finnri/internal/database"
 	"finnri/internal/models"
 )
 
@@ -888,4 +891,59 @@ func splitBillIsEMIDue(db *gorm.DB, billID uint) (bool, error) {
 	var count int64
 	err := db.Model(&models.EMIPayerDue{}).Where("split_bill_id = ?", billID).Count(&count).Error
 	return count > 0, err
+}
+
+// errSplitGroupHoldsEMI stops an ordinary bill being put in a plan's group.
+// Every payment in that group is read as a payment of the plan's months (see
+// loadEMIPayerProgress), so a dinner split added beside them would have its
+// settle-up close EMI months, and the EMI's payments would look like they
+// cleared the dinner.
+var errSplitGroupHoldsEMI = errors.New("split_group_holds_emi")
+
+// splitGroupHoldsEMI says whether a group is the home of a friend's EMI: a
+// payer who is still being asked or has accepted, or any payer that still has
+// months on record there.
+func splitGroupHoldsEMI(db *gorm.DB, groupID uint) (bool, error) {
+	var payers []models.EMIPlanPayer
+	if err := db.Where("group_id = ?", groupID).Find(&payers).Error; err != nil {
+		return false, err
+	}
+	for _, payer := range payers {
+		if emiPayerBuildsDues(payer.Status) {
+			return true, nil
+		}
+		var dues int64
+		if err := db.Model(&models.EMIPayerDue{}).Where("payer_id = ?", payer.ID).
+			Count(&dues).Error; err != nil {
+			return false, err
+		}
+		if dues > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func respondSplitGroupHoldsEMI(c *gin.Context) {
+	c.JSON(http.StatusConflict, gin.H{
+		"error":   errSplitGroupHoldsEMI.Error(),
+		"message": "This group is for one EMI. Add other bills to a different group.",
+	})
+}
+
+// refuseBillInEMIGroup answers the request itself when the group a new bill
+// names is a plan's group. It reports whether it answered.
+func refuseBillInEMIGroup(c *gin.Context, groupID *uint) bool {
+	if groupID == nil {
+		return false
+	}
+	holds, err := splitGroupHoldsEMI(database.DB, *groupID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"})
+		return true
+	}
+	if holds {
+		respondSplitGroupHoldsEMI(c)
+	}
+	return holds
 }

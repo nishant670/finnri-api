@@ -45,6 +45,7 @@ const (
 	emiNotificationOverdue        = "split.emi.overdue"
 	emiNotificationNudgeSuggested = "split.emi.nudge_suggested"
 	emiNotificationStopped        = "split.emi.stopped"
+	emiNotificationChanged        = "split.emi.changed"
 )
 
 const (
@@ -128,6 +129,12 @@ func emiPlanActionURL(planID uint) string {
 
 func emiPlanDueActionURL(planID, dueID uint) string {
 	return fmt.Sprintf("/emi-plans/%d/dues/%d", planID, dueID)
+}
+
+// The plan's group. What a friend is sent to once the plan itself is gone:
+// the payer row went with it, and the group still holds what was paid.
+func emiGroupActionURL(groupID uint) string {
+	return fmt.Sprintf("/split/groups/%d", groupID)
 }
 
 // StartEMIPayerAutomation runs the reminder sweep every minute, in the style
@@ -530,8 +537,26 @@ func notifyEMIPayerStopped(db *gorm.DB, payer models.EMIPlanPayer, reason string
 }
 
 // notifyEMIPayerEndedByOwner tells the friend the owner took them off the
-// plan (or deleted it), so reminders that stop are not a mystery.
+// plan, so reminders that stop are not a mystery.
 func notifyEMIPayerEndedByOwner(db *gorm.DB, payer models.EMIPlanPayer, plan models.CardEMIPlan) {
+	notifyEMIPayerEnded(db, payer, plan, emiRequestActionURL(payer.ID))
+}
+
+// notifyEMIPayerPlanDeleted is the same message for a plan the owner deleted.
+// The payer row is deleted with the plan, so a link to the friend's EMI screen
+// would open on nothing. A friend who accepted is in the plan's group, which
+// keeps the months that had money against them, and is sent there. One who
+// never answered is not in the group either, so theirs opens the list it
+// arrived in.
+func notifyEMIPayerPlanDeleted(db *gorm.DB, payer models.EMIPlanPayer, plan models.CardEMIPlan) {
+	actionURL := "/notifications"
+	if payer.Status == models.EMIPayerAccepted {
+		actionURL = emiGroupActionURL(payer.GroupID)
+	}
+	notifyEMIPayerEnded(db, payer, plan, actionURL)
+}
+
+func notifyEMIPayerEnded(db *gorm.DB, payer models.EMIPlanPayer, plan models.CardEMIPlan, actionURL string) {
 	if payer.CounterpartyUserID == nil {
 		return
 	}
@@ -544,9 +569,86 @@ func notifyEMIPayerEndedByOwner(db *gorm.DB, payer models.EMIPlanPayer, plan mod
 		Title: fmt.Sprintf("%s stopped the EMI reminders", displayNameForUser(owner)),
 		Body: fmt.Sprintf("%s · No more monthly reminders. Anything already due still shows in your Splits.",
 			strings.TrimSpace(plan.Title)),
-		ActionURL: emiRequestActionURL(payer.ID),
+		ActionURL: actionURL,
 	}); err != nil {
 		log.Printf("emi payer %d: could not tell the friend: %v", payer.ID, err)
+	}
+}
+
+// emiTermsChanged is what moved for a friend who had already accepted: the
+// first month still to come whose amount or pay-by date is no longer what
+// they agreed to.
+type emiTermsChanged struct {
+	before, after models.EMIPayerDue
+	// The amount a month before and after, set by the caller.
+	monthlyBefore, monthlyAfter models.Money
+}
+
+// loadUnbilledEMIPayerDues is the months still to come, in order. Months the
+// card has billed are never rewritten, so they cannot change under anybody.
+func loadUnbilledEMIPayerDues(db *gorm.DB, payerID uint) ([]models.EMIPayerDue, error) {
+	dues := []models.EMIPayerDue{}
+	err := db.Where("payer_id = ? AND split_bill_id IS NULL", payerID).
+		Order("seq ASC").Find(&dues).Error
+	return dues, err
+}
+
+// emiTermsChange compares the months to come before and after an edit. A save
+// that left every one of them as it was changed nothing the friend agreed to,
+// whatever the form sent.
+func emiTermsChange(before, after []models.EMIPayerDue) (emiTermsChanged, bool) {
+	was := make(map[uint]models.EMIPayerDue, len(before))
+	for _, due := range before {
+		was[due.ID] = due
+	}
+	for _, due := range after {
+		old, ok := was[due.ID]
+		if !ok {
+			continue
+		}
+		if old.Amount != due.Amount || models.CalendarDay(old.PayBy) != models.CalendarDay(due.PayBy) {
+			return emiTermsChanged{before: old, after: due}, true
+		}
+	}
+	return emiTermsChanged{}, false
+}
+
+// notifyEMIPayerTermsChanged tells a friend who accepted that the amount or
+// the pay-by date is no longer what they said yes to, with what it was and
+// what it is now. It goes out even when they turned the monthly reminders
+// off: that switch stops the nagging, not news about what they owe.
+func notifyEMIPayerTermsChanged(db *gorm.DB, payer models.EMIPlanPayer, plan models.CardEMIPlan, change emiTermsChanged, now time.Time) {
+	if payer.CounterpartyUserID == nil {
+		return
+	}
+	var owner models.User
+	if err := db.First(&owner, payer.UserID).Error; err != nil {
+		return
+	}
+	label := emiDueLabel(change.after.Seq, plan.TenureMonths)
+	var parts []string
+	switch {
+	case change.monthlyBefore != change.monthlyAfter:
+		parts = append(parts, fmt.Sprintf("Now %s a month, was %s.",
+			rupeesForCopy(change.monthlyAfter), rupeesForCopy(change.monthlyBefore)))
+	case change.before.Amount != change.after.Amount:
+		// Only the extra on the first month moved.
+		parts = append(parts, fmt.Sprintf("%s is now %s, was %s.",
+			label, rupeesForCopy(change.after.Amount), rupeesForCopy(change.before.Amount)))
+	}
+	if models.CalendarDay(change.before.PayBy) != models.CalendarDay(change.after.PayBy) {
+		parts = append(parts, fmt.Sprintf("%s is now due on %s, was %s.",
+			label, dateForCopy(change.after.PayBy, now), dateForCopy(change.before.PayBy, now)))
+	}
+	if err := createEMINotification(db, models.Notification{
+		UserID: *payer.CounterpartyUserID, Type: emiNotificationChanged,
+		Title:     fmt.Sprintf("%s changed your EMI", displayNameForUser(owner)),
+		Body:      strings.TrimSpace(plan.Title) + " · " + strings.Join(parts, " "),
+		ActionURL: emiRequestActionURL(payer.ID),
+		Amount:    moneyPointer(change.after.Amount),
+		DueDate:   datePointer(change.after.PayBy),
+	}); err != nil {
+		log.Printf("emi payer %d: could not tell the friend the terms changed: %v", payer.ID, err)
 	}
 }
 

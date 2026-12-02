@@ -1620,6 +1620,10 @@ func (s *Server) createSplitBill(c *gin.Context) {
 			return
 		}
 	}
+	// A plan's group holds that EMI and nothing else.
+	if refuseBillInEMIGroup(c, input.GroupID) {
+		return
+	}
 
 	var bill models.SplitBill
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
@@ -1767,6 +1771,14 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 			return errSplitBillIsEMIDue
 		}
 		previousGroupID = derefUint(bill.GroupID)
+		// Nor is an ordinary bill moved into a plan's group.
+		if input.GroupID != nil && *input.GroupID != previousGroupID {
+			if holds, err := splitGroupHoldsEMI(tx, *input.GroupID); err != nil {
+				return err
+			} else if holds {
+				return errSplitGroupHoldsEMI
+			}
+		}
 		previousFiles = []string{bill.Attachment}
 		// Omission from an older split client must not detach its transaction.
 		if input.EntryID != nil {
@@ -1834,6 +1846,10 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 		}
 		if err == errSplitBillIsEMIDue {
 			respondSplitBillIsEMIDue(c)
+			return
+		}
+		if err == errSplitGroupHoldsEMI {
+			respondSplitGroupHoldsEMI(c)
 			return
 		}
 		if err == gorm.ErrRecordNotFound {

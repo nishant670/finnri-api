@@ -1689,6 +1689,13 @@ func runtimeSchemaStatements() []string {
 		`CREATE INDEX IF NOT EXISTS idx_split_settlements_counterparty_status
 			ON split_settlements (counterparty_user_id, status)
 			WHERE counterparty_user_id IS NOT NULL`,
+		// See migrations/0086_add_split_settlement_idempotency.sql: a "paid" or
+		// "received" on a friend's EMI sent again finds the first settlement.
+		`ALTER TABLE split_settlements
+			ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_settlements_user_idempotency
+			ON split_settlements (user_id, idempotency_key)
+			WHERE idempotency_key IS NOT NULL`,
 		// See migrations/0058_feedback_attachments.sql.
 		`ALTER TABLE feedbacks
 			ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,

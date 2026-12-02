@@ -108,6 +108,9 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 
 	var payer models.EMIPlanPayer
 	created := false
+	// What an accepted friend had agreed to, when this call changes it.
+	var agreedBefore, agreedAfter []models.EMIPayerDue
+	var monthlyBefore models.Money
 	err = database.DB.Transaction(func(tx *gorm.DB) error {
 		// Read again inside the transaction: the statement ticker may have
 		// billed a month since the plan was loaded above, and the schedule is
@@ -153,6 +156,12 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 			created = true
 		} else {
 			payer = *existing
+			if existing.Status == models.EMIPayerAccepted {
+				monthlyBefore = existing.MonthlyAmount
+				if agreedBefore, err = loadUnbilledEMIPayerDues(tx, existing.ID); err != nil {
+					return err
+				}
+			}
 			changes := map[string]any{
 				"monthly_amount": monthly, "first_month_extra": extra, "pay_by_day": payByDay,
 			}
@@ -192,7 +201,13 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 				return err
 			}
 		}
-		return syncEMIPayerDues(tx, plan, payer, input.IncludeBilled)
+		if err := syncEMIPayerDues(tx, plan, payer, input.IncludeBilled); err != nil {
+			return err
+		}
+		if agreedBefore != nil {
+			agreedAfter, err = loadUnbilledEMIPayerDues(tx, payer.ID)
+		}
+		return err
 	})
 	if errors.Is(err, errEMIPayerHasHistory) {
 		c.JSON(http.StatusConflict, gin.H{
@@ -210,6 +225,12 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 	// for a payer that was never saved.
 	if err := reachEMIPayer(database.DB, &payer, time.Now(), true); err != nil {
 		log.Printf("emi payer %d: could not reach the friend: %v", payer.ID, err)
+	}
+	// A friend who accepted agreed to an amount and a date. When either moves
+	// for a month still to come, they are told what it was and what it is now.
+	if change, changed := emiTermsChange(agreedBefore, agreedAfter); changed {
+		change.monthlyBefore, change.monthlyAfter = monthlyBefore, payer.MonthlyAmount
+		notifyEMIPayerTermsChanged(database.DB, payer, plan, change, time.Now())
 	}
 	checkSplitGroupBalanceAlerts(database.DB, payer.GroupID)
 
@@ -466,6 +487,8 @@ type emiDuePayment struct {
 	mode   string
 	date   string
 	notes  string
+	// The request's Idempotency-Key, when the app sent one.
+	key string
 }
 
 // readEMIDuePayment reads and validates the body. It answers the request
@@ -494,6 +517,10 @@ func readEMIDuePayment(c *gin.Context, due models.EMIPayerDue, plan models.CardE
 	} else if _, err := time.Parse(apiDateLayout, date); err != nil {
 		fields["date"] = "must use YYYY-MM-DD"
 	}
+	key, keyFields := parseIdempotencyKey(c.GetHeader("Idempotency-Key"))
+	for field, message := range keyFields {
+		fields[field] = message
+	}
 	if len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_emi_payment", "fields": fields})
 		return emiDuePayment{}, false
@@ -502,29 +529,57 @@ func readEMIDuePayment(c *gin.Context, due models.EMIPayerDue, plan models.CardE
 	if notes == "" {
 		notes = fmt.Sprintf("%s · %s", emiDueLabel(due.Seq, plan.TenureMonths), strings.TrimSpace(plan.Title))
 	}
-	return emiDuePayment{amount: input.Amount, mode: mode, date: date, notes: notes}, true
+	return emiDuePayment{amount: input.Amount, mode: mode, date: date, notes: notes, key: key}, true
 }
 
+// errEMIPaymentKeyReused is one Idempotency-Key sent for two different plans.
+var errEMIPaymentKeyReused = errors.New("idempotency_key_reused")
+
 // recordEMISettlement writes the payment as an ordinary settlement in the
-// plan's group, from whichever side is recording it. The other side, when
-// they have an account, is asked to confirm — the same prompt, the same
-// Confirm / Deny, as any settle-up.
+// plan's group, from whichever side is recording it. The other side is asked
+// to confirm — the same prompt, the same Confirm / Deny, as any settle-up —
+// when they have an account and are part of the arrangement: a friend who
+// declined, has not answered, left or was removed is not asked to vouch for a
+// payment on an EMI they never agreed to, so the owner's word stands alone.
 //
 // "Is this month still open" and the insert are one transaction, and the
 // transaction starts by writing to the payer row. That write is the lock: two
 // taps arriving together queue behind it, and the second finds the month
 // covered and is refused instead of quietly paying the month after.
-func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, due models.EMIPayerDue, direction string, payment emiDuePayment) (models.SplitSettlement, error) {
+//
+// A part payment leaves the month open, so that check cannot tell a retry
+// from a second payment. The request's Idempotency-Key can: a send repeated
+// because its answer was lost finds the settlement the first one wrote, and
+// gets it back (replayed) instead of writing another.
+func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, due models.EMIPayerDue, direction string, payment emiDuePayment) (models.SplitSettlement, bool, error) {
 	groupID := payer.GroupID
 	settlement := models.SplitSettlement{
 		UserID: recorderID, FriendID: friendID, GroupID: &groupID,
 		Direction: direction, Date: payment.date, Notes: payment.notes, PaymentMode: payment.mode,
 		Status: models.SplitSettlementConfirmed,
 	}
+	if payment.key != "" {
+		key := payment.key
+		settlement.IdempotencyKey = &key
+	}
+	replayed := false
 	err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.EMIPlanPayer{}).Where("id = ?", payer.ID).
 			Update("updated_at", time.Now()).Error; err != nil {
 			return err
+		}
+		if payment.key != "" {
+			earlier, found, err := findEMISettlementByKey(tx, recorderID, payment.key)
+			if err != nil {
+				return err
+			}
+			if found {
+				if earlier.GroupID == nil || *earlier.GroupID != groupID {
+					return errEMIPaymentKeyReused
+				}
+				settlement, replayed = earlier, true
+				return nil
+			}
 		}
 		var dues []models.EMIPayerDue
 		if err := tx.Where("payer_id = ?", payer.ID).Find(&dues).Error; err != nil {
@@ -543,18 +598,39 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 			settlement.Amount = *payment.amount
 		}
 
-		counterpartyID, err := splitSettlementCounterparty(tx, recorderID, friendID)
-		if err != nil {
+		// Read under the lock: the friend may have answered since the caller
+		// loaded the payer.
+		var current models.EMIPlanPayer
+		if err := tx.Select("status").First(&current, payer.ID).Error; err != nil {
 			return err
 		}
-		settlement.CounterpartyUserID = counterpartyID
-		if counterpartyID != nil {
-			settlement.Status = models.SplitSettlementPending
+		if current.Status == models.EMIPayerAccepted {
+			counterpartyID, err := splitSettlementCounterparty(tx, recorderID, friendID)
+			if err != nil {
+				return err
+			}
+			settlement.CounterpartyUserID = counterpartyID
+			if counterpartyID != nil {
+				settlement.Status = models.SplitSettlementPending
+			}
 		}
 		return tx.Create(&settlement).Error
 	})
+	if err != nil && payment.key != "" && !errors.Is(err, errEMIDueSettled) && !errors.Is(err, errEMIPaymentKeyReused) {
+		// Two sends of one key at once, for different plans' locks: the unique
+		// index on (user, key) let one in, and this is the other.
+		if earlier, found, lookupErr := findEMISettlementByKey(database.DB, recorderID, payment.key); lookupErr == nil && found {
+			if earlier.GroupID == nil || *earlier.GroupID != groupID {
+				return settlement, false, errEMIPaymentKeyReused
+			}
+			return earlier, true, nil
+		}
+	}
 	if err != nil {
-		return settlement, err
+		return settlement, false, err
+	}
+	if replayed {
+		return settlement, true, nil
 	}
 	if settlement.CounterpartyUserID != nil {
 		var recorder models.User
@@ -565,16 +641,46 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 	checkSplitGroupBalanceAlerts(database.DB, groupID)
 	// A month that is now covered stops asking.
 	syncEMIPayerResolutions(database.DB, groupID, time.Now())
-	return settlement, nil
+	return settlement, false, nil
+}
+
+// findEMISettlementByKey is the settlement this caller's Idempotency-Key
+// already wrote, if it wrote one.
+func findEMISettlementByKey(db *gorm.DB, recorderID uint, key string) (models.SplitSettlement, bool, error) {
+	var earlier []models.SplitSettlement
+	if err := db.Where("user_id = ? AND idempotency_key = ?", recorderID, key).
+		Limit(1).Find(&earlier).Error; err != nil {
+		return models.SplitSettlement{}, false, err
+	}
+	if len(earlier) == 0 {
+		return models.SplitSettlement{}, false, nil
+	}
+	return earlier[0], true, nil
 }
 
 // respondEMISettlementError answers a failed "paid" or "received".
 func respondEMISettlementError(c *gin.Context, err error) {
-	if errors.Is(err, errEMIDueSettled) {
+	switch {
+	case errors.Is(err, errEMIDueSettled):
 		c.JSON(http.StatusConflict, gin.H{"error": errEMIDueSettled.Error()})
-		return
+	case errors.Is(err, errEMIPaymentKeyReused):
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   errEMIPaymentKeyReused.Error(),
+			"message": "This Idempotency-Key was already used for a different payment.",
+		})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
 	}
-	c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
+}
+
+// emiSettlementStatus is 201 for a payment just written and 200, marked as a
+// replay, for one an earlier send of the same Idempotency-Key wrote.
+func emiSettlementStatus(c *gin.Context, replayed bool) int {
+	if replayed {
+		c.Header("Idempotency-Replayed", "true")
+		return http.StatusOK
+	}
+	return http.StatusCreated
 }
 
 // markEMIPayerDueReceived is the owner saying the friend paid a month.
@@ -599,7 +705,7 @@ func (s *Server) markEMIPayerDueReceived(c *gin.Context) {
 	if !ok {
 		return
 	}
-	settlement, err := recordEMISettlement(userID, payer.FriendID, payer, due, settlementDirectionFriendPaidUser, payment)
+	settlement, replayed, err := recordEMISettlement(userID, payer.FriendID, payer, due, settlementDirectionFriendPaidUser, payment)
 	if err != nil {
 		respondEMISettlementError(c, err)
 		return
@@ -609,7 +715,7 @@ func (s *Server) markEMIPayerDueReceived(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"})
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"settlement": settlement, "plan": response})
+	c.JSON(emiSettlementStatus(c, replayed), gin.H{"settlement": settlement, "plan": response})
 }
 
 // markEMIPayerDueNudged records that the owner sent their own nudge, so Finnri
@@ -887,7 +993,7 @@ func (s *Server) markEMIPayerDuePaid(c *gin.Context) {
 	if !ok {
 		return
 	}
-	settlement, err := recordEMISettlement(userID, ownerFriendID, payer, due, settlementDirectionUserPaidFriend, payment)
+	settlement, replayed, err := recordEMISettlement(userID, ownerFriendID, payer, due, settlementDirectionUserPaidFriend, payment)
 	if err != nil {
 		respondEMISettlementError(c, err)
 		return
@@ -900,5 +1006,5 @@ func (s *Server) markEMIPayerDuePaid(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"})
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"settlement": settlement, "request": view})
+	c.JSON(emiSettlementStatus(c, replayed), gin.H{"settlement": settlement, "request": view})
 }

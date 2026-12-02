@@ -63,32 +63,55 @@ func StartCardStatementAutomation(_ *config.Config) {
 	}()
 }
 
+// syncAllCardStatements runs the sweep for every user with a credit card.
+//
+// One user's failure is theirs alone. Billing an instalment now also writes a
+// friend's due and a split bill, and one arrangement that cannot be written
+// must not leave everybody else's instalments, bills and reminders waiting
+// behind it. A step that fails is logged, that user's later steps are left for
+// the next tick (they read what the earlier ones write), and the sweep moves
+// on. The first error is returned at the end so the caller still reports it.
 func syncAllCardStatements(now time.Time) error {
 	var userIDs []uint
 	if err := database.DB.Model(&models.Account{}).
 		Where("LOWER(type) IN ?", []string{"credit_card", "credit"}).
-		Distinct("user_id").Pluck("user_id", &userIDs).Error; err != nil {
+		Distinct("user_id").Order("user_id").Pluck("user_id", &userIDs).Error; err != nil {
 		return err
 	}
+	var firstErr error
 	for _, userID := range userIDs {
-		// Instalments first: billing one writes a card expense inside the
-		// closing cycle, and the reminders that follow read a statement's
-		// reconciliation. Doing it the other way round would nag about an
-		// unitemised gap that this sweep was about to close.
-		if _, err := syncCardEMIInstallments(userID, now); err != nil {
-			return err
+		step, err := syncCardStatementsForUser(userID, now)
+		if err == nil {
+			continue
 		}
-		if _, err := openDueCardStatementDrafts(userID, now); err != nil {
-			return err
-		}
-		if _, err := syncCardStatementReminders(userID, now); err != nil {
-			return err
-		}
-		if _, err := syncAnnualFeeReminders(userID, now); err != nil {
-			return err
+		log.Printf("card statement automation: %s failed for user %d: %v", step, userID, err)
+		if firstErr == nil {
+			firstErr = fmt.Errorf("%s for user %d: %w", step, userID, err)
 		}
 	}
-	return nil
+	return firstErr
+}
+
+// syncCardStatementsForUser runs one user's four steps in order and names the
+// one that failed.
+func syncCardStatementsForUser(userID uint, now time.Time) (string, error) {
+	// Instalments first: billing one writes a card expense inside the
+	// closing cycle, and the reminders that follow read a statement's
+	// reconciliation. Doing it the other way round would nag about an
+	// unitemised gap that this sweep was about to close.
+	if _, err := syncCardEMIInstallments(userID, now); err != nil {
+		return "billing EMI instalments", err
+	}
+	if _, err := openDueCardStatementDrafts(userID, now); err != nil {
+		return "opening statement drafts", err
+	}
+	if _, err := syncCardStatementReminders(userID, now); err != nil {
+		return "statement reminders", err
+	}
+	if _, err := syncAnnualFeeReminders(userID, now); err != nil {
+		return "annual fee reminders", err
+	}
+	return "", nil
 }
 
 // openDueCardStatementDrafts creates the placeholder for a cycle that has just

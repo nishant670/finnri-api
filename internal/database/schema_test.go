@@ -156,6 +156,9 @@ func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
 		"ON emi_payer_reminders (due_id, stage)",
 		"REFERENCES emi_payer_dues(id) ON DELETE CASCADE",
 		"REFERENCES notifications(id) ON DELETE SET NULL",
+		// A retried "paid" / "received" is caught by this index.
+		"ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)",
+		"ON split_settlements (user_id, idempotency_key)",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("runtime schema must contain %q", want)

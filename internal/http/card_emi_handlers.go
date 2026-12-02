@@ -349,7 +349,7 @@ func (s *Server) deleteCardEMIPlan(c *gin.Context) {
 	deleteLocalUploadFiles(files)
 	if payer != nil {
 		if emiPayerBuildsDues(payer.Status) {
-			notifyEMIPayerEndedByOwner(database.DB, *payer, plan)
+			notifyEMIPayerPlanDeleted(database.DB, *payer, plan)
 		}
 		checkSplitGroupBalanceAlerts(database.DB, payer.GroupID)
 	}
