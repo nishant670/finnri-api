@@ -140,6 +140,32 @@ func TestAppReleaseChecksAllowEveryValueTheEditorSends(t *testing.T) {
 	}
 }
 
+// The friend's-EMI tables exist only through these statements (the models are
+// not in AutoMigrate), and their CHECKs are built from the lists the handlers
+// and the reminder job write. Pinned here because SQLite applies none of it.
+func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
+	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS emi_plan_payers",
+		"CREATE TABLE IF NOT EXISTS emi_payer_dues",
+		"CREATE TABLE IF NOT EXISTS emi_payer_reminders",
+		"CHECK (status IN ('pending', 'accepted', 'declined', 'stopped', 'ended'))",
+		"CHECK (stage IN ('due_soon', 'due', 'overdue_1', 'overdue_2', 'overdue_3', 'overdue_4', 'overdue_5', 'nudge_suggested'))",
+		"idx_emi_plan_payers_plan",
+		"idx_emi_payer_dues_installment",
+		"ON emi_payer_reminders (due_id, stage)",
+		"REFERENCES emi_payer_dues(id) ON DELETE CASCADE",
+		"REFERENCES notifications(id) ON DELETE SET NULL",
+		// A retried "paid" / "received" is caught by this index.
+		"ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)",
+		"ON split_settlements (user_id, idempotency_key)",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("runtime schema must contain %q", want)
+		}
+	}
+}
+
 // AutoMigrate creates payments with GORM's NO ACTION foreign keys, which made
 // deleting anyone who had ever paid fail. The runtime statements must replace
 // them so the payment is kept and only loses the link to the deleted user.

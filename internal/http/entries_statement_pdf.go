@@ -60,6 +60,11 @@ func summariseEntries(entries []models.Entry) statementTotals {
 			totals.Income += entry.Amount
 			continue
 		}
+		// A friend's EMI stays in the rows — it is on the card — but it is not
+		// part of what the user spent.
+		if isFriendEMIEntry(entry) {
+			continue
+		}
 		totals.Spent += entry.Amount
 	}
 	return totals

@@ -132,11 +132,14 @@ func (input eventInput) apply(event *models.Event) {
 }
 
 // entryFitsEvent says whether an entry can belong to an event: expenses only,
-// as with tags, and never a card bill payment, whose purchases are already
-// counted where they were made.
+// as with tags, never a card bill payment, whose purchases are already
+// counted where they were made, and never a friend's EMI, which is not the
+// user's spending on anything.
 func entryFitsEvent(entryType, purposeType string) bool {
+	purpose := strings.TrimSpace(purposeType)
 	return strings.EqualFold(strings.TrimSpace(entryType), "expense") &&
-		!strings.EqualFold(strings.TrimSpace(purposeType), cardPaymentPurposeType)
+		!strings.EqualFold(purpose, cardPaymentPurposeType) &&
+		!strings.EqualFold(purpose, friendEMIPurposeType)
 }
 
 // entryEventMessage is the field error for an entry that cannot have an event.

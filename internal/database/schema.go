@@ -1689,6 +1689,13 @@ func runtimeSchemaStatements() []string {
 		`CREATE INDEX IF NOT EXISTS idx_split_settlements_counterparty_status
 			ON split_settlements (counterparty_user_id, status)
 			WHERE counterparty_user_id IS NOT NULL`,
+		// See migrations/0086_add_split_settlement_idempotency.sql: a "paid" or
+		// "received" on a friend's EMI sent again finds the first settlement.
+		`ALTER TABLE split_settlements
+			ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_settlements_user_idempotency
+			ON split_settlements (user_id, idempotency_key)
+			WHERE idempotency_key IS NOT NULL`,
 		// See migrations/0058_feedback_attachments.sql.
 		`ALTER TABLE feedbacks
 			ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
@@ -1950,6 +1957,86 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE card_emi_installments
 			ADD CONSTRAINT card_emi_installments_status_check
 			CHECK (status IN ('scheduled', 'billed', 'paid'))`,
+		// Friend's EMI: see migrations/0085_create_emi_plan_payers.sql. The
+		// models are deliberately not in AutoMigrate, so these foreign keys
+		// are the only ones and they cascade as written.
+		`CREATE TABLE IF NOT EXISTS emi_plan_payers (
+			id BIGSERIAL PRIMARY KEY,
+			plan_id BIGINT NOT NULL REFERENCES card_emi_plans(id) ON DELETE CASCADE,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			friend_id BIGINT NOT NULL REFERENCES split_friends(id) ON DELETE CASCADE,
+			group_id BIGINT NOT NULL REFERENCES split_groups(id) ON DELETE CASCADE,
+			counterparty_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+			monthly_amount NUMERIC(19,2) NOT NULL,
+			first_month_extra NUMERIC(19,2) NOT NULL DEFAULT 0,
+			pay_by_day INTEGER NOT NULL,
+			status VARCHAR(16) NOT NULL DEFAULT 'pending',
+			requested_at TIMESTAMPTZ,
+			request_reminded_at TIMESTAMPTZ,
+			responded_at TIMESTAMPTZ,
+			reminders_muted BOOLEAN NOT NULL DEFAULT FALSE,
+			last_viewed_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_plan_payers_plan
+			ON emi_plan_payers (plan_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_user
+			ON emi_plan_payers (user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_counterparty
+			ON emi_plan_payers (counterparty_user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_group
+			ON emi_plan_payers (group_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_friend
+			ON emi_plan_payers (friend_id)`,
+		`ALTER TABLE emi_plan_payers
+			DROP CONSTRAINT IF EXISTS emi_plan_payers_status_check`,
+		`ALTER TABLE emi_plan_payers
+			ADD CONSTRAINT emi_plan_payers_status_check
+			CHECK (status IN ` + sqlList(models.EMIPayerStatuses) + `)`,
+		`ALTER TABLE emi_plan_payers
+			DROP CONSTRAINT IF EXISTS emi_plan_payers_terms_check`,
+		`ALTER TABLE emi_plan_payers
+			ADD CONSTRAINT emi_plan_payers_terms_check
+			CHECK (monthly_amount > 0 AND first_month_extra >= 0 AND pay_by_day BETWEEN 1 AND 31)`,
+		`CREATE TABLE IF NOT EXISTS emi_payer_dues (
+			id BIGSERIAL PRIMARY KEY,
+			payer_id BIGINT NOT NULL REFERENCES emi_plan_payers(id) ON DELETE CASCADE,
+			installment_id BIGINT NOT NULL REFERENCES card_emi_installments(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL,
+			pay_by DATE NOT NULL,
+			amount NUMERIC(19,2) NOT NULL,
+			split_bill_id BIGINT REFERENCES split_bills(id) ON DELETE SET NULL,
+			nudged_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_payer_dues_installment
+			ON emi_payer_dues (installment_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_payer_dues_payer
+			ON emi_payer_dues (payer_id, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_payer_dues_bill
+			ON emi_payer_dues (split_bill_id)`,
+		`ALTER TABLE emi_payer_dues
+			DROP CONSTRAINT IF EXISTS emi_payer_dues_amount_check`,
+		`ALTER TABLE emi_payer_dues
+			ADD CONSTRAINT emi_payer_dues_amount_check CHECK (amount > 0)`,
+		`CREATE TABLE IF NOT EXISTS emi_payer_reminders (
+			id BIGSERIAL PRIMARY KEY,
+			due_id BIGINT NOT NULL REFERENCES emi_payer_dues(id) ON DELETE CASCADE,
+			stage VARCHAR(24) NOT NULL,
+			notification_id BIGINT REFERENCES notifications(id) ON DELETE SET NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_payer_reminder_once
+			ON emi_payer_reminders (due_id, stage)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_payer_reminders_notification
+			ON emi_payer_reminders (notification_id)`,
+		`ALTER TABLE emi_payer_reminders
+			DROP CONSTRAINT IF EXISTS emi_payer_reminders_stage_check`,
+		`ALTER TABLE emi_payer_reminders
+			ADD CONSTRAINT emi_payer_reminders_stage_check
+			CHECK (stage IN ` + sqlList(models.EMIPayerReminderStages) + `)`,
 		// See migrations/0073_resolve_answered_autopay_notifications.sql.
 		// Confirm and Fix it used to mark an autopay notification read but not
 		// resolved, so answered ones stayed in Needs you. Idempotent.

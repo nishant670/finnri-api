@@ -116,7 +116,7 @@ func (s *Server) deleteBudget(c *gin.Context) {
 }
 
 func maybeCreateBudgetAlertsForEntry(entry models.Entry) error {
-	if !strings.EqualFold(entry.Type, "expense") {
+	if !strings.EqualFold(entry.Type, "expense") || isFriendEMIEntry(entry) {
 		return nil
 	}
 	entryDate, err := time.Parse("2006-01-02", entry.Date)
@@ -154,7 +154,9 @@ func maybeCreateBudgetAlertsForEntry(entry models.Entry) error {
 
 func budgetPeriodSpend(db *gorm.DB, userID uint, budget models.Budget, periodStart, periodEnd string) (models.Money, error) {
 	var entries []models.Entry
-	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?", userID, "expense", periodStart, periodEnd)
+	// A friend's EMI on the user's card is not the user's spending, so it
+	// neither uses up a budget nor raises its alerts (see notForFriendClause).
+	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?"+notForFriendClause, userID, "expense", periodStart, periodEnd)
 	if strings.TrimSpace(budget.Category) != "" {
 		query = query.Where("LOWER(category) = LOWER(?)", strings.TrimSpace(budget.Category))
 	}
