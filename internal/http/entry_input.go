@@ -308,7 +308,7 @@ func (input entryInput) toModel(userID uint) models.Entry {
 	return models.Entry{
 		Title: input.Title, Type: strings.ToLower(input.Type), Amount: input.Amount,
 		Currency: currency, Source: source, Mode: input.Mode, CardNetwork: input.CardNetwork,
-		Category: category, Merchant: input.Merchant, PurposeType: input.PurposeType,
+		Category: category, Merchant: input.Merchant, PurposeType: serverOwnedPurposeType("", input.PurposeType),
 		Tag: input.Tag, Tags: input.Tags, Notes: input.Notes, Date: input.Date,
 		Time: input.Time, SourceText: input.SourceText, Attachment: input.Attachment,
 		RefundableAmount: input.RefundableAmount, RefundExpectedOn: input.RefundExpectedOn,

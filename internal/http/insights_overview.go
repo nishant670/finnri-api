@@ -170,7 +170,7 @@ func loadDashboardOverview(userID uint, now time.Time) (DashboardOverview, error
 		Select(`COALESCE(SUM(CASE WHEN LOWER(type) = 'expense' THEN amount ELSE 0 END), 0) AS spent,
 			COALESCE(SUM(CASE WHEN LOWER(type) = 'income' THEN amount ELSE 0 END), 0) AS income,
 			COUNT(*) AS count,
-			COALESCE(` + firstExpression + `, '') AS first`).
+			COALESCE(`+firstExpression+`, '') AS first`).
 		Where("user_id = ?"+spendingRollupClause, userID).
 		Scan(&lifetime).Error; err != nil {
 		return DashboardOverview{}, err
