@@ -1337,12 +1337,26 @@ func (s *Server) saveEntry(c *gin.Context) {
 	}
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if idempotencyKey != "" {
-			claim, err := claimEntryKey(tx, userID, idempotencyKey)
+			claim, existed, err := claimEntryKey(tx, userID, idempotencyKey)
 			if err != nil {
 				return err
 			}
 			if claim.Cancelled {
 				return errEntryKeyCancelled
+			}
+			if existed {
+				// Another create of this key finished first (the lookup
+				// below answers with it), or its entry was deleted since.
+				var saved int64
+				if err := tx.Model(&models.Entry{}).
+					Where("user_id = ? AND idempotency_key = ?", userID, idempotencyKey).
+					Count(&saved).Error; err != nil {
+					return err
+				}
+				if saved == 0 {
+					return errEntryKeyDeleted
+				}
+				return errEntryKeyReplayed
 			}
 		}
 		if err := tx.Create(&entry).Error; err != nil {
@@ -1352,6 +1366,10 @@ func (s *Server) saveEntry(c *gin.Context) {
 	}); err != nil {
 		if errors.Is(err, errEntryKeyCancelled) {
 			c.JSON(409, gin.H{"error": "entry_key_cancelled", "message": "This save was cancelled."})
+			return
+		}
+		if errors.Is(err, errEntryKeyDeleted) {
+			c.JSON(409, gin.H{"error": "entry_deleted", "message": "This transaction was saved and then deleted, so it wasn't saved again."})
 			return
 		}
 		if idempotencyKey != "" {
