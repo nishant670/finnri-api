@@ -411,6 +411,12 @@ type SplitSettlement struct {
 	// check. Empty on rows recorded before it was asked, and from app builds
 	// that do not ask.
 	PaymentMode string `gorm:"type:varchar(24);not null;default:''" json:"payment_mode"`
+	// IdempotencyKey is the Idempotency-Key of the request that recorded the
+	// payment, when it sent one: a "paid" or "received" on a friend's EMI sent
+	// again because its answer was lost finds this row instead of writing a
+	// second payment. The unique index on (user_id, idempotency_key) is
+	// hand-written (migration 0086 and EnsureRuntimeSchema), not declared here.
+	IdempotencyKey *string `gorm:"type:varchar(128)" json:"-"`
 	// Status is whether the other side agrees this payment happened.
 	//
 	// A settlement is one person's account of a transfer that took place off

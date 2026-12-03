@@ -13,7 +13,7 @@ One Go service (Go 1.24, Gin, GORM) on PostgreSQL, deployed on Railway as a **si
 
 ## Entry points (`cmd/`)
 
-- `cmd/server` — the HTTP server. On start it also runs in-process tickers: maintenance, subscription automation (recurring and autopay), refund reminders, card statement automation, and the monthly review.
+- `cmd/server` — the HTTP server. On start it also runs in-process tickers: maintenance, subscription automation (recurring and autopay), refund reminders, friend's-EMI reminders (to the payer, capped at seven per instalment, quiet 9 pm to 9 am India), card statement automation, and the monthly review.
 - `cmd/migrate` — the only path that changes schema. Railway runs it before each deploy. It applies the GORM baseline, then `internal/database/schema.go` (constraints, indexes, CHECKs) and the numbered repairs.
 - `cmd/adminpin` — sets an admin's PIN.
 

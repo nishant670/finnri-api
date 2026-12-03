@@ -1,8 +1,11 @@
 package http
 
 import (
+	"errors"
 	"strconv"
 	"time"
+
+	"gorm.io/gorm"
 
 	"finnri/internal/database"
 	"finnri/internal/models"
@@ -85,61 +88,114 @@ func dateOnly(value string) string {
 
 // billEMIInstallment writes the month's expense onto the card and links the
 // instalment to whichever statement covers its due date.
+//
+// When somebody else is paying the plan back (see emi_payer.go), the same
+// transaction also turns the month into a bill that person owes, and the
+// entry is marked for_friend so it stays on the card without counting as the
+// owner's spending.
+//
+// Everything is one transaction, and the instalment only moves out of
+// `scheduled` through a status-guarded update. Two sweeps racing — the
+// statement ticker and a plan being created — therefore cannot both bill the
+// same month: the loser's update matches nothing and its entry is rolled back.
 func billEMIInstallment(installment *models.CardEMIInstallment) error {
-	var plan models.CardEMIPlan
-	if err := database.DB.First(&plan, installment.PlanID).Error; err != nil {
-		return err
-	}
-	dueDate := dateOnly(installment.DueDate)
+	billed := *installment
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		var plan models.CardEMIPlan
+		if err := tx.First(&plan, installment.PlanID).Error; err != nil {
+			return err
+		}
+		payer, err := loadEMIPayerForPlan(tx, plan.ID)
+		if err != nil {
+			return err
+		}
+		if payer != nil && !emiPayerBuildsDues(payer.Status) {
+			payer = nil
+		}
+		dueDate := dateOnly(installment.DueDate)
 
-	entry := models.Entry{
-		Title:     plan.Title,
-		Type:      "expense",
-		Amount:    installment.Amount,
-		Currency:  plan.Currency,
-		Source:    "manual",
-		Category:  emiEntryCategory(plan.Category),
-		Merchant:  plan.Merchant,
-		Tag:       emiInstallmentTag,
-		Notes:     emiInstallmentNote(plan, *installment),
-		Date:      dueDate,
-		AccountID: &installment.AccountID,
-		UserID:    installment.UserID,
-	}
-	if err := database.DB.Create(&entry).Error; err != nil {
-		return err
-	}
+		entry := models.Entry{
+			Title:     plan.Title,
+			Type:      "expense",
+			Amount:    installment.Amount,
+			Currency:  plan.Currency,
+			Source:    "manual",
+			Category:  emiEntryCategory(plan.Category),
+			Merchant:  plan.Merchant,
+			Tag:       emiInstallmentTag,
+			Notes:     emiInstallmentNote(plan, *installment),
+			Date:      dueDate,
+			AccountID: &installment.AccountID,
+			UserID:    installment.UserID,
+		}
+		if payer != nil {
+			entry.PurposeType = friendEMIPurposeType
+		}
+		if err := tx.Create(&entry).Error; err != nil {
+			return err
+		}
 
-	statementID, err := findCoveringStatementID(installment.UserID, installment.AccountID, dueDate)
+		statementID, err := findCoveringStatementID(tx, installment.UserID, installment.AccountID, dueDate)
+		if err != nil {
+			return err
+		}
+
+		billed.Status = emiInstallmentBilled
+		billed.EntryID = &entry.ID
+		billed.StatementID = statementID
+
+		result := tx.Model(&models.CardEMIInstallment{}).
+			Where("id = ? AND status = ?", installment.ID, emiInstallmentScheduled).
+			Updates(map[string]any{
+				"status":       billed.Status,
+				"entry_id":     billed.EntryID,
+				"statement_id": billed.StatementID,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return errEMIInstallmentAlreadyBilled
+		}
+		if payer == nil {
+			return nil
+		}
+		return billEMIPayerDue(tx, plan, *payer, billed)
+	})
+	if errors.Is(err, errEMIInstallmentAlreadyBilled) {
+		// Another sweep got there first. Report the row as it now stands.
+		return database.DB.First(installment, installment.ID).Error
+	}
 	if err != nil {
 		return err
 	}
-
-	installment.Status = emiInstallmentBilled
-	installment.EntryID = &entry.ID
-	installment.StatementID = statementID
-
-	return database.DB.Model(installment).Updates(map[string]any{
-		"status":       installment.Status,
-		"entry_id":     installment.EntryID,
-		"statement_id": installment.StatementID,
-	}).Error
+	*installment = billed
+	return nil
 }
+
+// errEMIInstallmentAlreadyBilled rolls back a second attempt at a month that
+// has already been billed. It never leaves billEMIInstallment.
+var errEMIInstallmentAlreadyBilled = errors.New("emi installment already billed")
 
 // findCoveringStatementID is the statement whose cycle contains a date, when
 // one exists. Nil is an ordinary answer: the bill for the cycle an instalment
 // just landed in usually has not been entered yet.
-func findCoveringStatementID(userID, accountID uint, date string) (*uint, error) {
-	var statement models.CardStatement
-	err := database.DB.
+func findCoveringStatementID(db *gorm.DB, userID, accountID uint, date string) (*uint, error) {
+	var statements []models.CardStatement
+	if err := db.
 		Where("user_id = ? AND account_id = ? AND cycle_start <= ? AND cycle_end >= ?",
 			userID, accountID, date, date).
 		Order("statement_date DESC").
-		First(&statement).Error
-	if err != nil {
+		Limit(1).
+		Find(&statements).Error; err != nil {
+		// Inside the billing transaction a swallowed error would leave
+		// PostgreSQL refusing every later statement for a reason nobody logged.
+		return nil, err
+	}
+	if len(statements) == 0 {
 		return nil, nil
 	}
-	return &statement.ID, nil
+	return &statements[0].ID, nil
 }
 
 // releaseEMIPrincipalForStatement is called when a statement is settled. Every
@@ -209,13 +265,27 @@ func closeFullyPaidEMIPlans(userID uint) error {
 // Instalments already billed are left alone. They are on a statement the user
 // still owes, and cancelling them would erase a charge the bank has made.
 func forecloseEMIPlan(plan *models.CardEMIPlan) error {
-	if err := database.DB.Model(&models.CardEMIInstallment{}).
-		Where("plan_id = ? AND status = ?", plan.ID, emiInstallmentScheduled).
-		Delete(&models.CardEMIInstallment{}).Error; err != nil {
-		return err
-	}
-	plan.Status = emiPlanForeclosed
-	return database.DB.Model(plan).Update("status", emiPlanForeclosed).Error
+	return database.DB.Transaction(func(tx *gorm.DB) error {
+		var scheduledIDs []uint
+		if err := tx.Model(&models.CardEMIInstallment{}).
+			Where("plan_id = ? AND status = ?", plan.ID, emiInstallmentScheduled).
+			Pluck("id", &scheduledIDs).Error; err != nil {
+			return err
+		}
+		// A friend paying this plan back has a due for each of these months.
+		// They were never billed, so they go with the instalments, and they go
+		// first. What the friend already owes for billed months is untouched.
+		if err := deleteEMIPayerDuesForInstallments(tx, scheduledIDs); err != nil {
+			return err
+		}
+		if err := tx.Model(&models.CardEMIInstallment{}).
+			Where("plan_id = ? AND status = ?", plan.ID, emiInstallmentScheduled).
+			Delete(&models.CardEMIInstallment{}).Error; err != nil {
+			return err
+		}
+		plan.Status = emiPlanForeclosed
+		return tx.Model(plan).Update("status", emiPlanForeclosed).Error
+	})
 }
 
 // emiEntryCategory keeps a plan's category if it is one Finnri recognises, and
