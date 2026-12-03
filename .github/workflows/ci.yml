@@ -40,15 +40,18 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Format
-        # insights_overview.go predates this check; take it off the list once
-        # it has been formatted in a change of its own.
         run: |
-          unformatted=$(gofmt -l cmd internal | grep -v '^internal/http/insights_overview.go$' || true)
+          unformatted=$(gofmt -l cmd internal)
           if [ -n "$unformatted" ]; then
             echo "gofmt needs to be run on:"; echo "$unformatted"; exit 1
           fi
       - name: Vet
         run: go vet ./...
+      # Known vulnerabilities in code this server actually calls (standard
+      # library included). Pinned so a new release of the tool can't change
+      # what passes.
+      - name: Vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
       - name: Build
         run: go build ./...
       # Most tests use an in-memory SQLite database. Without TEST_POSTGRES_DSN
