@@ -158,6 +158,9 @@ func summariseEMIPlan(installments []models.CardEMIInstallment) emiPlanProgress 
 type cardEMIPlanResponse struct {
 	models.CardEMIPlan
 	Progress emiPlanProgress `json:"progress"`
+	// Payer is the friend paying this plan back, with their month-by-month
+	// dues, when there is one. See emi_payer.go.
+	Payer *emiPayerView `json:"payer,omitempty"`
 }
 
 func loadEMIPlanWithInstallments(userID, planID uint) (models.CardEMIPlan, error) {

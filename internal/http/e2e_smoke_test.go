@@ -3,11 +3,13 @@ package http
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -203,6 +205,9 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	admin.PUT("/plans/:code", requireAdminRole(models.AdminRoleOwner), server.updateAdminPlan)
 	admin.GET("/billing/lifetime-quotes", server.listLifetimeQuoteRequests)
 	admin.PATCH("/billing/lifetime-quotes/:id", requireAdminRole(models.AdminRoleSupport), server.updateLifetimeQuoteRequest)
+	admin.GET("/credit-requests", server.listAdminCreditRequests)
+	admin.POST("/credit-requests/:id/approve", requireAdminRole(models.AdminRoleSupport), server.approveAdminCreditRequest)
+	admin.POST("/credit-requests/:id/decline", requireAdminRole(models.AdminRoleSupport), server.declineAdminCreditRequest)
 	admin.GET("/ai/abuse-blocks", server.listAIAbuseBlocks)
 	admin.POST("/ai/abuse-blocks", requireAdminRole(models.AdminRoleSupport), server.createAIAbuseBlock)
 	admin.PATCH("/ai/abuse-blocks/:id", requireAdminRole(models.AdminRoleSupport), server.updateAIAbuseBlock)
@@ -244,6 +249,9 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized.GET("/billing/payments", server.listBillingPayments)
 	authorized.POST("/billing/checkout", server.createBillingCheckout)
 	authorized.POST("/billing/lifetime-quote/request", server.requestLifetimeQuote)
+	authorized.GET("/billing/credit-requests", server.listCreditRequests)
+	authorized.POST("/billing/credit-requests", server.createCreditRequest)
+	authorized.POST("/billing/credit-requests/:id/cancel", server.cancelCreditRequest)
 	authorized.GET("/ai/usage", server.listAIUsage)
 	authorized.GET("/ai/credits", server.getAICredits)
 	authorized.GET("/accounts", server.listAccounts)
@@ -341,11 +349,26 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	return router
 }
 
+// smokeDatabaseSeq numbers the in-memory databases, one per useSmokeDatabase.
+var smokeDatabaseSeq atomic.Uint64
+
+// useSmokeDatabase gives a test an empty in-memory SQLite database of its own.
+//
+// Each call opens a differently named database. A shared-cache in-memory
+// database lives for as long as any connection to it is open, and handlers
+// send pushes from goroutines (`go sendUserPush(database.DB, …)`) that can
+// still be mid-query on the test's connection when its cleanup closes the
+// handle. With one fixed name, the next test then opened the same database
+// before that connection let go, and started with the last test's rows: a
+// fixture saving a fixed phone number failed on `users.phone`, about once in
+// three hundred runs locally and more often on a slower runner. A name nobody
+// else will open cannot be kept alive into somebody else's test.
 func useSmokeDatabase(t *testing.T) {
 	t.Helper()
 
 	previous := database.DB
-	db, err := gorm.Open(sqlite.Open("file:finnri_smoke?mode=memory&cache=shared"), &gorm.Config{})
+	dsn := fmt.Sprintf("file:finnri_smoke_%d?mode=memory&cache=shared", smokeDatabaseSeq.Add(1))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("failed to open smoke database: %v", err)
 	}
@@ -371,6 +394,7 @@ func useSmokeDatabase(t *testing.T) {
 		&models.DailyCreditUsage{},
 		&models.GuestUsageKey{},
 		&models.LifetimeQuoteRequest{},
+		&models.CreditRequest{},
 		&models.AIUsageLimitEvent{},
 		&models.AIModelPricing{},
 		&models.AIAbuseBlock{},
@@ -392,6 +416,9 @@ func useSmokeDatabase(t *testing.T) {
 		&models.CardStatementReminder{},
 		&models.CardEMIPlan{},
 		&models.CardEMIInstallment{},
+		&models.EMIPlanPayer{},
+		&models.EMIPayerDue{},
+		&models.EMIPayerReminder{},
 		&models.RecurringCandidateDecision{},
 		&models.UserCategory{},
 		&models.AccountRule{},

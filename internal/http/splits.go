@@ -418,6 +418,10 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		Where("action_url = ?", fmt.Sprintf("/invite/split/%s", strings.TrimSpace(c.Param("token")))).
 		Update("read_at", time.Now()).Error
 
+	// Joining the group of an EMI the owner put them on: now that they have an
+	// account, the request to accept it can reach them.
+	linkEMIPayersForJoinedMember(database.DB, group.ID, friend.ID, time.Now())
+
 	_ = createNotification(
 		owner.ID,
 		"split.group_invite.accepted",
@@ -956,7 +960,8 @@ func (s *Server) archiveSplitFriend(c *gin.Context) {
 				return err
 			}
 		}
-		return nil
+		// Somebody archived cannot go on being billed an EMI every month.
+		return endEMIPayersForArchivedFriend(tx, userID, id)
 	})
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
@@ -966,6 +971,9 @@ func (s *Server) archiveSplitFriend(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_archive_split_friend"})
 		return
 	}
+	// And the other way round: archiving the row for somebody whose EMI the
+	// caller was paying back stops that EMI's reminders, and they are told.
+	stopEMIPayersForArchivedOwnerRow(database.DB, userID, id)
 	c.JSON(http.StatusOK, gin.H{"message": "split friend archived"})
 }
 
@@ -1427,6 +1435,12 @@ func (s *Server) archiveSplitGroup(c *gin.Context) {
 			return gorm.ErrRecordNotFound
 		}
 
+		// A group that holds a friend's EMI: its bills go below, so the dues
+		// that point at them go here, first, and the payer ends.
+		if err := endEMIPayersForArchivedGroup(tx, id); err != nil {
+			return err
+		}
+
 		// Settlements first, and unconditionally: they are not attached to a
 		// bill, so an early return on "this group had no bills" would leave
 		// them behind. A settlement closes debts from this group's expenses,
@@ -1556,6 +1570,9 @@ func (s *Server) leaveSplitGroup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_leave_split_group"})
 		return
 	}
+	// Leaving the group of an EMI they were paying back stops its reminders,
+	// and the owner is told.
+	stopEMIPayerForLeavingMember(database.DB, id, userID)
 	c.JSON(http.StatusOK, gin.H{"message": "split group left"})
 }
 
@@ -1602,6 +1619,10 @@ func (s *Server) createSplitBill(c *gin.Context) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"group_id": "must be a group you can access"}})
 			return
 		}
+	}
+	// A plan's group holds that EMI and nothing else.
+	if refuseBillInEMIGroup(c, input.GroupID) {
+		return
 	}
 
 	var bill models.SplitBill
@@ -1743,7 +1764,21 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 		if err := tx.Where("user_id = ? AND id = ?", userID, id).First(&bill).Error; err != nil {
 			return err
 		}
+		// One month of a friend's EMI is changed from the plan, not here.
+		if isDue, err := splitBillIsEMIDue(tx, bill.ID); err != nil {
+			return err
+		} else if isDue {
+			return errSplitBillIsEMIDue
+		}
 		previousGroupID = derefUint(bill.GroupID)
+		// Nor is an ordinary bill moved into a plan's group.
+		if input.GroupID != nil && *input.GroupID != previousGroupID {
+			if holds, err := splitGroupHoldsEMI(tx, *input.GroupID); err != nil {
+				return err
+			} else if holds {
+				return errSplitGroupHoldsEMI
+			}
+		}
 		previousFiles = []string{bill.Attachment}
 		// Omission from an older split client must not detach its transaction.
 		if input.EntryID != nil {
@@ -1809,6 +1844,14 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"total_amount": "update refund details in the linked transaction first"}})
 			return
 		}
+		if err == errSplitBillIsEMIDue {
+			respondSplitBillIsEMIDue(c)
+			return
+		}
+		if err == errSplitGroupHoldsEMI {
+			respondSplitGroupHoldsEMI(c)
+			return
+		}
 		if err == gorm.ErrRecordNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_bill_not_found"})
 			return
@@ -1823,6 +1866,18 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 	applySplitBillViewerPermissions(&bill, userID)
 	decorateSplitBillForViewer(database.DB, &bill, userID)
 	c.JSON(http.StatusOK, bill)
+}
+
+// errSplitBillIsEMIDue stops the ordinary bill editor changing one month of a
+// friend's EMI. That bill exists because a card instalment was billed; its
+// amount, its date and whether it exists at all follow the plan.
+var errSplitBillIsEMIDue = errors.New("split_bill_is_emi_due")
+
+func respondSplitBillIsEMIDue(c *gin.Context) {
+	c.JSON(http.StatusConflict, gin.H{
+		"error":   errSplitBillIsEMIDue.Error(),
+		"message": "This is one month of an EMI. Change it from the EMI plan.",
+	})
 }
 
 func (s *Server) deleteSplitBill(c *gin.Context) {
@@ -1844,6 +1899,13 @@ func (s *Server) deleteSplitBill(c *gin.Context) {
 		}
 		if len(found) > 0 {
 			deletedGroupID, receipt = derefUint(found[0].GroupID), found[0].Attachment
+			// A due and its bill are written and removed together, from the
+			// plan. Deleting the bill alone would leave the due behind.
+			if isDue, err := splitBillIsEMIDue(tx, id); err != nil {
+				return err
+			} else if isDue {
+				return errSplitBillIsEMIDue
+			}
 		}
 		if err := tx.Where("user_id = ? AND bill_id = ?", userID, id).Delete(&models.SplitParticipant{}).Error; err != nil {
 			return err
@@ -1859,6 +1921,10 @@ func (s *Server) deleteSplitBill(c *gin.Context) {
 	}); err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_bill_not_found"})
+			return
+		}
+		if err == errSplitBillIsEMIDue {
+			respondSplitBillIsEMIDue(c)
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_split_bill"})
@@ -1966,6 +2032,9 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		}
 	}
 	checkSplitGroupBalanceAlerts(database.DB, derefUint(settlement.GroupID))
+	// Settling up in an EMI's group pays its months, whichever screen it came
+	// from: a month that is now covered stops reminding.
+	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
 	c.JSON(http.StatusCreated, settlement)
 }
 

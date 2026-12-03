@@ -526,6 +526,9 @@ func answerLedgerQuestion(userID uint, question ledgerQuestion) (ledgerAnswer, e
 		question.UnsupportedReason = "too_complex"
 		return unsupportedLedgerAnswer(question), nil
 	}
+	// An answer is about the user's own money: a friend's EMI on their card
+	// is in the list the answer opens, but never in the number.
+	query = ownSpendingOnly(query)
 
 	summary, err := loadTransactionReportSummary(query)
 	if err != nil {
