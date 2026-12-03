@@ -95,6 +95,13 @@ func runMaintenanceOnce(cfg *config.Config) (maintenanceResult, error) {
 	if err := recountDailyActiveUsersOnce(); err != nil {
 		return maintenanceResult{}, fmt.Errorf("recount daily active users: %w", err)
 	}
+	// Last, so a problem with the files never holds up the work above.
+	uploads, err := sweepUploads(uploadSweepOptionsFrom(cfg, time.Now().UTC()))
+	log.Printf("upload_sweep mode=%s recorded=%d unused=%d unused_bytes=%d marked=%d removed=%d unrecognised_files=%d",
+		cfg.UploadSweepMode, uploads.Recorded, uploads.Candidates, uploads.CandidateSize, uploads.Marked, uploads.Deleted, uploads.Unrecorded)
+	if err != nil {
+		return maintenanceResult{}, fmt.Errorf("sweep uploads: %w", err)
+	}
 	return maintenanceResult{ExpiredCreditGrants: expired, AnonymousGuestRetention: retention}, nil
 }
 
