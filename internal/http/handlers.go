@@ -255,6 +255,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/entries/:id", s.deleteEntry)
 		authorized.GET("/refundables", s.listRefundables)
 		authorized.PATCH("/refundables/:id", s.updateRefundStatus)
+		authorized.POST("/refundables/:id/receive", s.receiveRefund)
 		authorized.GET("/quick-prompts", s.listQuickPrompts)
 		authorized.POST("/quick-prompts", s.saveQuickPrompt)
 		authorized.PUT("/quick-prompts/:id", s.updateQuickPrompt)
@@ -1809,6 +1810,18 @@ func ownedEntries(db *gorm.DB, userID uint) *gorm.DB {
 // deleteEntryDependents clears what exists only because of an entry, ahead of
 // deleting it.
 func deleteEntryDependents(tx *gorm.DB, userID, entryID uint) error {
+	// A refund's entry going means the money is not back yet: reopen the
+	// expense it refunded and give the split its shares back.
+	var entry models.Entry
+	if err := ownedEntries(tx, userID).Where("id = ? AND refund_of_entry_id IS NOT NULL", entryID).
+		Limit(1).Find(&entry).Error; err != nil {
+		return err
+	}
+	if entry.ID != 0 {
+		if err := reopenRefundOf(tx, userID, entry); err != nil {
+			return err
+		}
+	}
 	if err := deleteEntrySplitBills(tx, userID, entryID); err != nil {
 		return err
 	}

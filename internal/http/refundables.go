@@ -148,22 +148,49 @@ func (s *Server) updateRefundStatus(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "refundable entry not found"})
 		return
 	}
-	if err := database.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&entry).Update("refund_status", status).Error; err != nil {
-			return err
+	if entry.RefundEntryID != nil && status != refundStatusPending {
+		// The money is already recorded. Writing it off, or marking it
+		// received again, would leave that record saying otherwise.
+		if status == refundStatusReceived {
+			_ = database.DB.Preload("Account").First(&entry, entry.ID).Error
+			c.JSON(http.StatusOK, entry)
+			return
 		}
-		if status != refundStatusPending {
-			// The refund is settled either way: its reminder is done (P49).
-			resolveNotifications(tx.
-				Where("user_id = ? AND type = ? AND action_url = ?", userID, refundReminderType, fmt.Sprintf("/entry/%d", entry.ID)))
+		c.JSON(http.StatusConflict, gin.H{"error": "refund_already_recorded"})
+		return
+	}
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if status == refundStatusPending {
+			// Undo. The refund entry goes, and the split gets its shares back.
+			refundEntryID := entry.RefundEntryID
+			if err := reopenRefund(tx, userID, entry); err != nil {
+				return err
+			}
+			if refundEntryID != nil {
+				if err := deleteEntryDependents(tx, userID, *refundEntryID); err != nil {
+					return err
+				}
+				if err := ownedEntries(tx, userID).Where("id = ?", *refundEntryID).
+					Delete(&models.Entry{}).Error; err != nil {
+					return err
+				}
+			}
 			return nil
 		}
+		if err := tx.Model(&entry).Updates(map[string]any{
+			"refund_status": status, "refund_resolved_at": time.Now(),
+		}).Error; err != nil {
+			return err
+		}
+		// The refund is settled either way: its reminder is done (P49).
+		resolveNotifications(tx.
+			Where("user_id = ? AND type = ? AND action_url = ?", userID, refundReminderType, fmt.Sprintf("/entry/%d", entry.ID)))
 		return nil
 	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_refund_status"})
 		return
 	}
-	entry.RefundStatus = &status
-	_ = database.DB.Preload("Account").First(&entry, entry.ID).Error
+	entry = models.Entry{}
+	_ = database.DB.Preload("Account").First(&entry, entryID).Error
 	c.JSON(http.StatusOK, entry)
 }

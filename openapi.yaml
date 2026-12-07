@@ -911,8 +911,71 @@ paths:
                 $ref: "#/components/schemas/SavedEntry"
         "404":
           description: Refundable entry not found
+        "409":
+          description: The refund's money is already recorded; set it back to pending first
         "422":
           description: Invalid refund status
+  /v1/refundables/{id}/receive:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Record a refund as received
+      description: >-
+        Writes an income entry (category Refund) for the money into the chosen
+        account, links it to the expense, marks the refund received and closes
+        its reminder. With share_with_split, each friend's share of the
+        expense's split falls by their part of the refund, in the split's own
+        proportion. Setting the refund back to pending, or deleting the refund
+        entry, undoes all of it. Also records the money for a refund an older
+        client marked received without recording it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [amount, date]
+              properties:
+                amount:
+                  oneOf:
+                    - type: number
+                      exclusiveMinimum: 0
+                    - type: string
+                date:
+                  type: string
+                  format: date
+                time:
+                  type: string
+                account_id:
+                  type: [integer, "null"]
+                  description: Where the money landed. Defaults to the expense's account.
+                share_with_split:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: The expense and its new refund entry
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entry, refund_entry]
+                properties:
+                  entry:
+                    $ref: "#/components/schemas/SavedEntry"
+                  refund_entry:
+                    $ref: "#/components/schemas/SavedEntry"
+        "404":
+          description: Refundable entry not found
+        "409":
+          description: The refund's money is already recorded
+        "422":
+          description: Invalid amount, date or account, or no split the user paid for to share with
   /v1/merchants/suggestions:
     get:
       summary: Suggest merchants from the authenticated user's entry history
@@ -4171,6 +4234,41 @@ components:
               enum: [manual, text, voice, receipt]
             source_text:
               type: string
+            refund_resolved_at:
+              type: [string, "null"]
+              format: date-time
+              description: When the refund was marked received or written off.
+            refund_entry_id:
+              type: [integer, "null"]
+              description: On a refundable expense, the income entry that recorded the money coming back.
+            refund_of_entry_id:
+              type: [integer, "null"]
+              description: On a refund's income entry, the expense it refunds.
+            refund_split:
+              description: How a refund shared with the expense's split cut each friend's share.
+              oneOf:
+                - $ref: "#/components/schemas/RefundSplitAdjustment"
+                - type: "null"
+    RefundSplitAdjustment:
+      type: object
+      required: [bill_id, amount, shares]
+      properties:
+        bill_id:
+          type: integer
+        amount:
+          type: number
+        shares:
+          type: array
+          items:
+            type: object
+            required: [friend_id, before, after]
+            properties:
+              friend_id:
+                type: integer
+              before:
+                type: number
+              after:
+                type: number
     EntryPage:
       type: object
       required: [entries, page, page_size, total, total_pages]
