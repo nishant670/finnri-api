@@ -126,6 +126,14 @@ func TestReceivingRefundIntoAnotherAccount(t *testing.T) {
 	}
 }
 
+func TestReceivingRefundWithNoSavedAccount(t *testing.T) {
+	f := newRefundFixture(t, false)
+	got := f.receive(t, map[string]any{"amount": "5000", "date": "2026-12-09", "mode": "UPI"}, http.StatusOK)
+	if got.RefundEntry.AccountID != nil || got.RefundEntry.Mode != "UPI" {
+		t.Fatalf("refund entry = %#v", got.RefundEntry)
+	}
+}
+
 func TestReceivingRefundValidates(t *testing.T) {
 	f := newRefundFixture(t, false)
 	other, _ := createPaidBillingTestUserSession(t)
@@ -139,6 +147,7 @@ func TestReceivingRefundValidates(t *testing.T) {
 		"bad date":        {"amount": "5000", "date": "9 Dec"},
 		"foreign account": {"amount": "5000", "date": "2026-12-09", "account_id": foreign.ID},
 		"no split":        {"amount": "5000", "date": "2026-12-09", "share_with_split": true},
+		"bad mode":        {"amount": "5000", "date": "2026-12-09", "mode": "Barter"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f.receive(t, body, http.StatusUnprocessableEntity)

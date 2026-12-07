@@ -26,6 +26,9 @@ type refundReceiveInput struct {
 	Date      string       `json:"date"`
 	Time      string       `json:"time"`
 	AccountID *uint        `json:"account_id"`
+	// How the money came back when it landed in no saved account. Ignored
+	// with account_id, which says it already.
+	Mode string `json:"mode"`
 	// Share the refund with the people the expense was split with, in the
 	// same proportion as the split.
 	ShareWithSplit bool `json:"share_with_split"`
@@ -115,6 +118,13 @@ func (s *Server) receiveRefund(c *gin.Context) {
 	}
 	accountID := expense.AccountID
 	mode := expense.Mode
+	if input.AccountID == nil && strings.TrimSpace(input.Mode) != "" {
+		if canonical, ok := canonicalMode(input.Mode); ok {
+			accountID, mode = nil, canonical
+		} else {
+			fields["mode"] = modeMessage()
+		}
+	}
 	if input.AccountID != nil {
 		var account models.Account
 		if err := database.DB.Where("user_id = ? AND id = ?", userID, *input.AccountID).First(&account).Error; err != nil {

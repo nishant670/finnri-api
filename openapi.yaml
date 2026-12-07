@@ -954,6 +954,10 @@ paths:
                 account_id:
                   type: [integer, "null"]
                   description: Where the money landed. Defaults to the expense's account.
+                mode:
+                  type: string
+                  enum: [Cash, Bank Account, UPI, Credit Card, Wallets]
+                  description: How the money came back when it landed in no saved account. Ignored with account_id.
                 share_with_split:
                   type: boolean
                   default: false
