@@ -56,3 +56,39 @@ func TestEditCannotSetAServerOnlySource(t *testing.T) {
 		t.Fatalf("status %d body %s, want 422 on source", status, body)
 	}
 }
+
+// The case reported from the phone: putting a split with a group onto an
+// autopay entry. It saves, the split bill is made, and the entry stays
+// "recurring".
+func TestSplittingAnAutopayEntry(t *testing.T) {
+	w := newAttachmentWorld(t)
+	entry := models.Entry{
+		UserID: w.owner.ID, Title: "AVRWA", Type: "expense", Amount: mustMoney(t, "1500"),
+		Currency: "INR", Source: models.EntrySourceRecurring, Mode: "UPI", Category: "Bills", Date: "2026-12-02",
+	}
+	mustCreate(t, &entry)
+
+	w.ownerDoes(t, http.MethodPut, fmt.Sprintf("/v1/entries/%d", entry.ID), map[string]any{
+		"split": map[string]any{
+			"group_name": "Bubu Dudu Daily",
+			"participants": []map[string]any{
+				{"friend": map[string]any{"name": "Biwi"}, "share_amount": "600.00"},
+			},
+		},
+	})
+
+	var saved models.Entry
+	if err := database.DB.First(&saved, entry.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if saved.Source != models.EntrySourceRecurring {
+		t.Fatalf("source = %q, want recurring kept", saved.Source)
+	}
+	var bills []models.SplitBill
+	if err := database.DB.Where("entry_id = ?", entry.ID).Find(&bills).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(bills) != 1 || bills[0].GroupID == nil {
+		t.Fatalf("want one grouped split bill for the entry, got %#v", bills)
+	}
+}
