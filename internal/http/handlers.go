@@ -776,6 +776,8 @@ func (s *Server) handleParse(c *gin.Context) {
 
 	if readAsBatch {
 		if items, isBatch := parsedBatchItems(parsedObj); isBatch {
+			// "Rent 32,500, split it in the flat group" is one payment, not two.
+			items = foldInstructionItems(items, transcript, knownNames)
 			if len(items) >= 2 {
 				overCap, _ := parsedObj["over_cap_text"].(string)
 				s.respondParsedBatch(c, batchParseRequest{
@@ -842,6 +844,7 @@ func (s *Server) handleParse(c *gin.Context) {
 		return
 	}
 
+	markSpokenSplit(parsedObj, transcript, knownNames)
 	normalizeParsedDraft(parsedObj, transcript)
 	dropUnstatedSubscription(parsedObj, transcript, knownNames)
 	resolveParsedEvent(parsedObj, knownEvents)
