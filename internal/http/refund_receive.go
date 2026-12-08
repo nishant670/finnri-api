@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"finnri/internal/database"
 	"finnri/internal/models"
@@ -51,27 +53,55 @@ func refundEntryTitle(expense models.Entry) string {
 }
 
 // refundSplitCuts works out each friend's part of a refund shared the same
-// way as the split: share × refund ÷ bill total, to the paisa. It refuses a
-// bill a friend paid, where the money did not come back to the user.
-func refundSplitCuts(bill models.SplitBill, refund models.Money) ([]models.RefundSplitShareCut, bool) {
-	if bill.TotalAmount <= 0 || refund >= bill.TotalAmount || len(bill.Participants) == 0 {
-		return nil, false
+// way as the split: share × refund ÷ bill total, to the paisa. The friends
+// together give up ceil(their shares × refund ÷ total), so their shares never
+// add up to more than the smaller bill; the paise left over go to the largest
+// remainders, earlier friends first. It refuses a bill a friend paid, where
+// the money did not come back to the user, and a cut that would leave anyone
+// owing nothing. The app's preview (lib/refund-receive) runs the same sums.
+func refundSplitCuts(bill models.SplitBill, refund models.Money) ([]models.RefundSplitShareCut, error) {
+	total := int64(bill.TotalAmount)
+	if total <= 0 || refund <= 0 || len(bill.Participants) == 0 {
+		return nil, errRefundSplitNotShareable
 	}
-	cuts := make([]models.RefundSplitShareCut, 0, len(bill.Participants))
-	for _, participant := range bill.Participants {
+	if int64(refund) >= total {
+		return nil, errRefundSplitWholeBill
+	}
+	type part struct {
+		index    int
+		cut, rem int64
+	}
+	parts := make([]part, len(bill.Participants))
+	friends, floors := int64(0), int64(0)
+	for i, participant := range bill.Participants {
 		if participant.Direction != splitDirectionFriendOwesUser {
-			return nil, false
+			return nil, errRefundSplitNotShareable
 		}
-		// Rounded half up in paise; int64 holds share × refund for any
-		// amount the app can enter.
-		part := (int64(participant.ShareAmount)*int64(refund) + int64(bill.TotalAmount)/2) / int64(bill.TotalAmount)
+		// int64 holds share × refund for any amount the app can enter.
+		product := int64(participant.ShareAmount) * int64(refund)
+		parts[i] = part{index: i, cut: product / total, rem: product % total}
+		friends += int64(participant.ShareAmount)
+		floors += parts[i].cut
+	}
+	extra := (friends*int64(refund)+total-1)/total - floors
+	order := make([]part, len(parts))
+	copy(order, parts)
+	sort.SliceStable(order, func(a, b int) bool { return order[a].rem > order[b].rem })
+	for i := 0; i < len(order) && extra > 0; i++ {
+		parts[order[i].index].cut++
+		extra--
+	}
+	cuts := make([]models.RefundSplitShareCut, 0, len(parts))
+	for i, participant := range bill.Participants {
+		after := participant.ShareAmount - models.Money(parts[i].cut)
+		if after <= 0 {
+			return nil, errRefundSplitWipesShare
+		}
 		cuts = append(cuts, models.RefundSplitShareCut{
-			FriendID: participant.FriendID,
-			Before:   participant.ShareAmount,
-			After:    participant.ShareAmount - models.Money(part),
+			FriendID: participant.FriendID, Before: participant.ShareAmount, After: after,
 		})
 	}
-	return cuts, true
+	return cuts, nil
 }
 
 func loadEntrySplitBill(tx *gorm.DB, userID, entryID uint) (*models.SplitBill, error) {
@@ -148,11 +178,17 @@ func (s *Server) receiveRefund(c *gin.Context) {
 	refundEntry := models.Entry{
 		UserID: userID, Title: refundEntryTitle(expense), Type: "income",
 		Amount: input.Amount, Currency: "INR", Source: models.EntrySourceManual,
-		Mode: mode, CardNetwork: expense.CardNetwork, Category: "Refund",
+		Mode: mode, Category: "Refund",
 		Merchant: expense.Merchant, Tags: models.StringArray{},
 		Notes: fmt.Sprintf("Refund for “%s” of %s.", strings.TrimSpace(expense.Title), models.CalendarDay(expense.Date)),
 		Date:  strings.TrimSpace(input.Date), Time: strings.TrimSpace(input.Time),
 		AccountID: accountID, RefundOfEntryID: &expense.ID,
+	}
+
+	if mode == expense.Mode {
+		// Back onto the card it was paid with; a refund into cash or a bank
+		// has no card network.
+		refundEntry.CardNetwork = expense.CardNetwork
 	}
 
 	now := time.Now()
@@ -191,11 +227,11 @@ func (s *Server) receiveRefund(c *gin.Context) {
 	})
 	switch {
 	case errors.Is(err, errRefundAlreadyRecorded):
-		c.JSON(http.StatusConflict, gin.H{"error": "refund_already_recorded"})
+		s.answerRefundAlreadyResolved(c, userID, expense.ID, input.Amount)
 		return
-	case errors.Is(err, errRefundSplitNotShareable):
+	case errors.Is(err, errRefundSplitNotShareable), errors.Is(err, errRefundSplitWholeBill), errors.Is(err, errRefundSplitWipesShare):
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_refund", "fields": gin.H{
-			"share_with_split": "this expense has no split you paid for to share the refund with",
+			"share_with_split": refundSplitMessage(err),
 		}})
 		return
 	case err != nil:
@@ -208,7 +244,48 @@ func (s *Server) receiveRefund(c *gin.Context) {
 	c.JSON(http.StatusOK, refundReceiveResponse{Entry: expense, RefundEntry: refundEntry})
 }
 
-var errRefundSplitNotShareable = errors.New("refund split not shareable")
+func refundSplitMessage(err error) string {
+	switch {
+	case errors.Is(err, errRefundSplitWholeBill):
+		return "a refund of the whole bill can't be shared with the split"
+	case errors.Is(err, errRefundSplitWipesShare):
+		return "sharing this refund would leave a friend owing nothing; keep it all instead"
+	default:
+		return "this expense has no split you paid for to share the refund with"
+	}
+}
+
+// answerRefundAlreadyResolved answers a receive that lost its claim. The same
+// refund sent again (a retry after a lost response) gets the recorded state,
+// as if it had just been made; anything else is a conflict.
+func (s *Server) answerRefundAlreadyResolved(c *gin.Context, userID, expenseID uint, amount models.Money) {
+	var expense models.Entry
+	if err := ownedEntries(database.DB.Preload("Account"), userID).Where("id = ?", expenseID).First(&expense).Error; err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "refund_already_recorded"})
+		return
+	}
+	if expense.RefundEntryID == nil {
+		if expense.RefundStatus != nil && *expense.RefundStatus == refundStatusWrittenOff {
+			c.JSON(http.StatusConflict, gin.H{"error": "refund_written_off"})
+			return
+		}
+		c.JSON(http.StatusConflict, gin.H{"error": "refund_already_recorded"})
+		return
+	}
+	var refundEntry models.Entry
+	if err := ownedEntries(database.DB.Preload("Account"), userID).Where("id = ?", *expense.RefundEntryID).
+		First(&refundEntry).Error; err != nil || refundEntry.Amount != amount {
+		c.JSON(http.StatusConflict, gin.H{"error": "refund_already_recorded"})
+		return
+	}
+	c.JSON(http.StatusOK, refundReceiveResponse{Entry: expense, RefundEntry: refundEntry})
+}
+
+var (
+	errRefundSplitNotShareable = errors.New("refund split not shareable")
+	errRefundSplitWholeBill    = errors.New("refund covers the whole bill")
+	errRefundSplitWipesShare   = errors.New("refund would wipe out a share")
+)
 
 // shareRefundWithSplit takes each friend's part of the refund off their share
 // of the expense's split, and the refund off the bill's total, so the bill
@@ -221,9 +298,9 @@ func shareRefundWithSplit(tx *gorm.DB, userID, expenseID uint, refund models.Mon
 	if bill == nil {
 		return nil, errRefundSplitNotShareable
 	}
-	cuts, ok := refundSplitCuts(*bill, refund)
-	if !ok {
-		return nil, errRefundSplitNotShareable
+	cuts, err := refundSplitCuts(*bill, refund)
+	if err != nil {
+		return nil, err
 	}
 	for _, participant := range bill.Participants {
 		for _, cut := range cuts {
@@ -265,21 +342,45 @@ func restoreRefundSplit(tx *gorm.DB, userID, expenseID uint, adjustment *models.
 		Update("total_amount", gorm.Expr("total_amount + ?", adjustment.Amount)).Error
 }
 
+// errRefundChanged: the refund moved on (another undo, or a receive) between
+// the caller's read and its lock. The caller must leave it alone.
+var errRefundChanged = errors.New("refund changed")
+
 // reopenRefund undoes a received refund: the split gets its shares back and
-// the expense waits for the money again. It leaves the refund entry alone —
-// callers either delete it or are deleting it.
-func reopenRefund(tx *gorm.DB, userID uint, expense models.Entry) error {
+// the expense waits for the money again. It locks the expense and re-reads
+// it, and does nothing unless its refund entry is still `recorded` (nil for a
+// refund marked received or written off with no money recorded), so two undos
+// at once restore the split once. It leaves the refund entry alone — callers
+// either delete it or are deleting it.
+func reopenRefund(tx *gorm.DB, userID, expenseID uint, recorded *uint) error {
+	var expense models.Entry
+	if err := ownedEntries(tx.Clauses(clause.Locking{Strength: "UPDATE"}), userID).
+		Where("id = ?", expenseID).First(&expense).Error; err != nil {
+		return err
+	}
+	if !sameRefundEntry(expense.RefundEntryID, recorded) {
+		return errRefundChanged
+	}
 	if err := restoreRefundSplit(tx, userID, expense.ID, expense.RefundSplit); err != nil {
 		return err
 	}
-	pending := refundStatusPending
-	return tx.Model(&models.Entry{}).Where("id = ? AND user_id = ?", expense.ID, userID).
-		Updates(map[string]any{
-			"refund_status":      pending,
-			"refund_resolved_at": nil,
-			"refund_entry_id":    nil,
-			"refund_split":       nil,
-		}).Error
+	updates := map[string]any{
+		"refund_resolved_at": nil,
+		"refund_entry_id":    nil,
+		"refund_split":       nil,
+	}
+	if expense.RefundableAmount != nil {
+		// An expense no longer tagged Refundable has no refund to wait for.
+		updates["refund_status"] = refundStatusPending
+	}
+	return tx.Model(&models.Entry{}).Where("id = ? AND user_id = ?", expense.ID, userID).Updates(updates).Error
+}
+
+func sameRefundEntry(a, b *uint) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // reopenRefundOf is the delete hook for a refund entry: deleting the money
@@ -298,5 +399,9 @@ func reopenRefundOf(tx *gorm.DB, userID uint, refundEntry models.Entry) error {
 	if err != nil {
 		return err
 	}
-	return reopenRefund(tx, userID, expense)
+	recorded := refundEntry.ID
+	if err := reopenRefund(tx, userID, expense.ID, &recorded); err != nil && !errors.Is(err, errRefundChanged) {
+		return err
+	}
+	return nil
 }

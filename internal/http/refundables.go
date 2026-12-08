@@ -163,7 +163,7 @@ func (s *Server) updateRefundStatus(c *gin.Context) {
 		if status == refundStatusPending {
 			// Undo. The refund entry goes, and the split gets its shares back.
 			refundEntryID := entry.RefundEntryID
-			if err := reopenRefund(tx, userID, entry); err != nil {
+			if err := reopenRefund(tx, userID, entry.ID, refundEntryID); err != nil {
 				return err
 			}
 			if refundEntryID != nil {
@@ -186,7 +186,9 @@ func (s *Server) updateRefundStatus(c *gin.Context) {
 		resolveNotifications(tx.
 			Where("user_id = ? AND type = ? AND action_url = ?", userID, refundReminderType, fmt.Sprintf("/entry/%d", entry.ID)))
 		return nil
-	}); err != nil {
+	}); errors.Is(err, errRefundChanged) {
+		// Another undo or a receive got there first; answer with where it is now.
+	} else if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_refund_status"})
 		return
 	}

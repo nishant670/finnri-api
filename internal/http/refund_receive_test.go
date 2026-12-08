@@ -1,11 +1,13 @@
 package http
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"finnri/internal/database"
 	"finnri/internal/models"
@@ -110,8 +112,13 @@ func TestReceivingRefundRecordsTheMoney(t *testing.T) {
 	if expense.RefundSplit != nil {
 		t.Fatalf("no split, yet a split adjustment: %#v", expense.RefundSplit)
 	}
-	// Twice is a conflict, not a second ₹5,000.
-	f.receive(t, map[string]any{"amount": "5000", "date": "2026-12-09"}, http.StatusConflict)
+	// The same refund again (a retry after a lost answer) gets the recorded
+	// one back, not a second ₹5,000; a different amount is a conflict.
+	again := f.receive(t, map[string]any{"amount": "5000", "date": "2026-12-09"}, http.StatusOK)
+	if again.RefundEntry.ID != refund.ID {
+		t.Fatalf("retry answered refund %d, want %d", again.RefundEntry.ID, refund.ID)
+	}
+	f.receive(t, map[string]any{"amount": "4000", "date": "2026-12-09"}, http.StatusConflict)
 	if got := countRows(t, &models.Entry{}, "user_id = ? AND refund_of_entry_id = ?", f.user.ID, f.expense.ID); got != 1 {
 		t.Fatalf("refund entries = %d, want 1", got)
 	}
@@ -308,20 +315,64 @@ func TestWritingOffRecordsWhen(t *testing.T) {
 }
 
 func TestRefundSplitCutsRound(t *testing.T) {
-	bill := models.SplitBill{TotalAmount: 300000, Participants: []models.SplitParticipant{
-		{FriendID: 1, ShareAmount: 100000, Direction: splitDirectionFriendOwesUser},
-		{FriendID: 2, ShareAmount: 100000, Direction: splitDirectionFriendOwesUser},
-	}}
-	cuts, ok := refundSplitCuts(bill, 100000) // ₹1,000 back on ₹3,000 split three ways
-	if !ok || cuts[0].After.String() != "666.67" || cuts[1].After.String() != "666.67" {
-		t.Fatalf("cuts = %#v", cuts)
+	friendsOwe := func(total int64, shares ...int64) models.SplitBill {
+		bill := models.SplitBill{TotalAmount: models.Money(total)}
+		for i, share := range shares {
+			bill.Participants = append(bill.Participants, models.SplitParticipant{
+				FriendID: uint(i + 1), ShareAmount: models.Money(share), Direction: splitDirectionFriendOwesUser,
+			})
+		}
+		return bill
 	}
-	bill.Participants[1].Direction = splitDirectionUserOwesFriend
-	if _, ok := refundSplitCuts(bill, 100000); ok {
-		t.Fatal("a bill a friend paid must not be shareable")
+	afters := func(cuts []models.RefundSplitShareCut) []int64 {
+		out := make([]int64, len(cuts))
+		for i, cut := range cuts {
+			out[i] = int64(cut.After)
+		}
+		return out
 	}
-	if _, ok := refundSplitCuts(bill, 300000); ok {
-		t.Fatal("a refund of the whole bill must not empty it")
+	cases := []struct {
+		name   string
+		bill   models.SplitBill
+		refund int64
+		want   []int64
+	}{
+		// ₹1,000 back on ₹3,000 split three ways: the leftover paisa goes to
+		// the first friend, and the friends never owe more than the new total.
+		{"thirds", friendsOwe(300000, 100000, 100000), 100000, []int64{66666, 66667}},
+		// Friends cover the whole bill: the ₹10 cut adds up to exactly ₹10.
+		{"whole bill on friends", friendsOwe(10000, 3333, 3333, 3334), 1000, []int64{3000, 3000, 3000}},
+		// The device case: Biwi's ₹4,000 of ₹10,000, ₹5,000 back.
+		{"device case", friendsOwe(1000000, 400000), 500000, []int64{200000}},
+	}
+	for _, tc := range cases {
+		cuts, err := refundSplitCuts(tc.bill, models.Money(tc.refund))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got := afters(cuts)
+		sum := int64(0)
+		for i := range got {
+			sum += got[i]
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: afters = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+		if sum > int64(tc.bill.TotalAmount)-tc.refund {
+			t.Fatalf("%s: friends owe %d of a %d bill", tc.name, sum, int64(tc.bill.TotalAmount)-tc.refund)
+		}
+	}
+
+	if _, err := refundSplitCuts(friendsOwe(100000, 1000), 99960); !errors.Is(err, errRefundSplitWipesShare) {
+		t.Fatalf("a cut to ₹0 must be refused, got %v", err)
+	}
+	if _, err := refundSplitCuts(friendsOwe(300000, 100000), 300000); !errors.Is(err, errRefundSplitWholeBill) {
+		t.Fatalf("a refund of the whole bill must not empty it, got %v", err)
+	}
+	paidByFriend := friendsOwe(300000, 100000, 100000)
+	paidByFriend.Participants[1].Direction = splitDirectionUserOwesFriend
+	if _, err := refundSplitCuts(paidByFriend, 100000); !errors.Is(err, errRefundSplitNotShareable) {
+		t.Fatalf("a bill a friend paid must not be shareable, got %v", err)
 	}
 }
 
@@ -341,7 +392,7 @@ func TestPostgresSharedRefundReceiveAndUndo(t *testing.T) {
 	if stored.RefundSplit == nil || stored.RefundSplit.Shares[0].After.String() != "2000.00" {
 		t.Fatalf("stored adjustment = %#v", stored.RefundSplit)
 	}
-	f.receive(t, map[string]any{"amount": "5000", "date": "2026-12-09"}, http.StatusConflict)
+	f.receive(t, map[string]any{"amount": "4000", "date": "2026-12-09"}, http.StatusConflict)
 	performJSONRequest[map[string]any](t, f.router, http.MethodDelete,
 		fmt.Sprintf("/v1/entries/%d", got.RefundEntry.ID), f.token, nil, http.StatusOK)
 	if got := f.friendBalance(t); got != "4000.00" {
@@ -357,5 +408,77 @@ func TestPostgresSharedRefundReceiveAndUndo(t *testing.T) {
 	}
 	if orphan.RefundOfEntryID != nil {
 		t.Fatalf("refund entry still points at a deleted expense: %d", *orphan.RefundOfEntryID)
+	}
+}
+
+// Review of api#142: an edit must not leave the refund half-undone.
+func TestEditingAnExpenseWithARecordedRefund(t *testing.T) {
+	checkEditsKeepRecordedRefund(t, newRefundFixture(t, true))
+}
+
+func TestPostgresEditingAnExpenseWithARecordedRefund(t *testing.T) {
+	checkEditsKeepRecordedRefund(t, newRefundFixtureOn(t, true, usePostgresEntryKeyDB))
+}
+
+func checkEditsKeepRecordedRefund(t *testing.T, f refundFixture) {
+	t.Helper()
+	got := f.receive(t, map[string]any{"amount": "5000", "date": "2026-12-09", "share_with_split": true}, http.StatusOK)
+	path := fmt.Sprintf("/v1/entries/%d", f.expense.ID)
+
+	// Taking off the Refundable tag would strand the refund entry and the cut.
+	performJSONRequest[map[string]any](t, f.router, http.MethodPut, path, f.token,
+		map[string]any{"tag": "Bills"}, http.StatusConflict)
+	performJSONRequest[map[string]any](t, f.router, http.MethodPut, path, f.token,
+		map[string]any{"refund_status": refundStatusWrittenOff}, http.StatusConflict)
+	// The bill is ₹5,000 after the shared refund: shares above that, or an
+	// expense cut to the refund, are refused.
+	performJSONRequest[map[string]any](t, f.router, http.MethodPut, path, f.token, map[string]any{
+		"split": map[string]any{"group_name": "Noida Home Greh Parvesh", "participants": []map[string]any{{
+			"friend": map[string]any{"name": "Biwi"}, "share_amount": "8000", "direction": splitDirectionFriendOwesUser,
+		}}},
+	}, http.StatusUnprocessableEntity)
+	performJSONRequest[map[string]any](t, f.router, http.MethodPut, path, f.token,
+		map[string]any{"amount": "5000"}, http.StatusUnprocessableEntity)
+	// The refund entry's amount is fixed while its refund cut the split.
+	performJSONRequest[map[string]any](t, f.router, http.MethodPut,
+		fmt.Sprintf("/v1/entries/%d", got.RefundEntry.ID), f.token,
+		map[string]any{"amount": "4000"}, http.StatusUnprocessableEntity)
+
+	// An ordinary edit keeps the link.
+	edited := performJSONRequest[models.Entry](t, f.router, http.MethodPut, path, f.token,
+		map[string]any{"notes": "AC back to the shop"}, http.StatusOK)
+	if edited.RefundEntryID == nil || *edited.RefundEntryID != got.RefundEntry.ID || edited.RefundSplit == nil ||
+		edited.RefundResolvedAt == nil {
+		t.Fatalf("edit lost the refund link: %#v", edited)
+	}
+}
+
+// Two undos at once (a double tap, or an undo racing the refund entry's
+// delete) must give the split its shares back once.
+func TestUndoingRefundTwiceRestoresOnce(t *testing.T) {
+	checkDoubleUndoRestoresOnce(t, newRefundFixture(t, true))
+}
+
+func TestPostgresUndoingRefundTwiceRestoresOnce(t *testing.T) {
+	checkDoubleUndoRestoresOnce(t, newRefundFixtureOn(t, true, usePostgresEntryKeyDB))
+}
+
+func checkDoubleUndoRestoresOnce(t *testing.T, f refundFixture) {
+	t.Helper()
+	got := f.receive(t, map[string]any{"amount": "5000", "date": "2026-12-09", "share_with_split": true}, http.StatusOK)
+	recorded := got.RefundEntry.ID
+	for i := 0; i < 2; i++ {
+		err := database.DB.Transaction(func(tx *gorm.DB) error {
+			return reopenRefund(tx, f.user.ID, f.expense.ID, &recorded)
+		})
+		if i == 0 && err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 && !errors.Is(err, errRefundChanged) {
+			t.Fatalf("second undo: %v, want errRefundChanged", err)
+		}
+	}
+	if got := f.friendBalance(t); got != "4000.00" {
+		t.Fatalf("after two undos: Biwi owes %s, want 4000.00", got)
 	}
 }

@@ -963,7 +963,10 @@ paths:
                   default: false
       responses:
         "200":
-          description: The expense and its new refund entry
+          description: >-
+            The expense and its new refund entry. The same refund sent again
+            (a retry after a lost response, same amount) gets the one already
+            recorded.
           content:
             application/json:
               schema:
@@ -977,9 +980,14 @@ paths:
         "404":
           description: Refundable entry not found
         "409":
-          description: The refund's money is already recorded
+          description: >-
+            `refund_already_recorded` when a different amount is already
+            recorded; `refund_written_off` when the refund was written off.
         "422":
-          description: Invalid amount, date or account, or no split the user paid for to share with
+          description: >-
+            Invalid amount, date or account. fields.share_with_split when the
+            refund can't be shared: no split the user paid for, a refund of
+            the whole bill, or a cut that would leave a friend owing nothing.
   /v1/merchants/suggestions:
     get:
       summary: Suggest merchants from the authenticated user's entry history
@@ -1671,8 +1679,15 @@ paths:
           description: >
             split_group_holds_emi — the split names a group that belongs to a
             friend's EMI. Carries a message to show; nothing is changed.
+            refund_recorded — the expense's refund is recorded as its own
+            entry, and the edit would remove the Refundable tag or change the
+            refund's status; undo the refund first.
         "422":
-          description: Field validation or account ownership failed
+          description: >
+            Field validation or account ownership failed. After a refund shared
+            with the split, the amount must stay above the refund and the
+            shares within the bill after it; a refund entry whose refund was
+            shared keeps its amount.
           content:
             application/json:
               schema:
