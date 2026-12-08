@@ -1612,7 +1612,15 @@ func (s *Server) updateEntry(c *gin.Context) {
 			return
 		}
 	}
-	if fields := validateEntryValues(amount, title, entryType, currency, source, mode, category, date); len(fields) > 0 {
+	// The source is checked only when the client sends one. An entry the
+	// server wrote (autopay's "recurring", a card statement's "statement")
+	// keeps its own source, which no client may send; checking the stored
+	// value refused every edit of such an entry, even a note (9 Dec).
+	sourceToCheck := ""
+	if input.Source != nil {
+		sourceToCheck = source
+	}
+	if fields := validateEntryValues(amount, title, entryType, currency, sourceToCheck, mode, category, date); len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 		return
 	}
