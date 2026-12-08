@@ -49,11 +49,12 @@ var notASplit = regexp.MustCompile(`(?i)` +
 var eventInstruction = regexp.MustCompile(`(?i)\b(add|put|move|log)\s+(it|this|that|them)\s+(to|in|into|under)\b|\bin\s+(the\s+)?event\b|इवेंट`)
 
 // ownAmount spots words that state an amount: digits, or the number words an
-// amount is spoken with in English, Hinglish and Hindi.
+// amount is spoken with in English, Hinglish and Hindi. Not "saath": it is
+// sixty, but far more often "with" ("Rahul ke saath split kar do").
 var ownAmount = regexp.MustCompile(`(?i)[0-9०-९]` +
 	`|\b(hundred|thousand|lakh|lac|crore|sau|hazaa?r|hajaa?r|rupees?|rs|bucks|` +
 	`ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|` +
-	`das|gyarah|barah|pandrah|bees|pachees|tees|chalees|chalis|pachaas|pachas|saath|sattar|assi|nabbe)\b` +
+	`das|gyarah|barah|pandrah|bees|pachees|tees|chalees|chalis|pachaas|pachas|sattar|assi|nabbe)\b` +
 	`|सौ|हज़ार|हजार|लाख|करोड़|रुपये|रुपए|रुपया|दस|ग्यारह|बारह|पंद्रह|पन्द्रह|बीस|पच्चीस|तीस|चालीस|पचास|साठ|सत्तर|अस्सी|नब्बे`)
 
 func asksForSplit(text string) bool {
@@ -273,8 +274,17 @@ func namesSomethingElse(item, prev map[string]any, known ai.KnownNames) bool {
 	}
 	prevTitle, _ := prev["title"].(string)
 	prevMerchant, _ := prev["merchant"].(string)
+	prevSource, _ := prev["source_text"].(string)
 	add(prevTitle)
 	add(prevMerchant)
+	add(prevSource)
+	// The payment's own words in Devanagari, by sound: "Monthly" is "मंथली".
+	spoken := map[string]bool{}
+	for _, word := range strings.Fields(transliterateDevanagari(prevSource)) {
+		if skeleton := consonantSkeleton(word); len(skeleton) >= 2 {
+			spoken[skeleton] = true
+		}
+	}
 	if details, _ := item["split_candidate_details"].(map[string]any); details != nil {
 		if name, _ := details["group_name"].(string); name != "" {
 			add(name)
@@ -296,9 +306,10 @@ func namesSomethingElse(item, prev map[string]any, known ai.KnownNames) bool {
 		}
 	}
 	for _, word := range titleWords(title) {
-		if !instructionTitleWords[word] && !allowed[word] {
-			return true
+		if instructionTitleWords[word] || allowed[word] || spoken[consonantSkeleton(word)] {
+			continue
 		}
+		return true
 	}
 	return false
 }

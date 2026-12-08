@@ -66,6 +66,8 @@ func TestFoldInstructionItemsKeepsRealPayments(t *testing.T) {
 		{"movie said in words stays", []map[string]any{item("Dinner", 650, "dinner 650 split with Rahul"), item("Movie tickets", 650, "movie six fifty split with Rahul too")}, 2},
 		{"movie with no amount stays", []map[string]any{item("Dinner", 2400, "dinner 2400 on card"), {"type": "expense", "title": "Movie tickets", "source_text": "and movie tickets, split with Rahul"}}, 2},
 		{"पचास is an amount", []map[string]any{item("Chai", 50, "चाय 50"), item("Auto", 50, "ऑटो पचास स्प्लिट कर दो")}, 2},
+		{"titled with the payment's own words", []map[string]any{item("Rent", 32500, "बत्तीस हज़ार पाँच सौ मंथली रेंट फॉर नोएडा होम"), item("Monthly Noida Rent Split", 32500, "स्प्लिट कर दो बूबू डुडू ग्रुप में")}, 1},
+		{"ke saath is not sixty", []map[string]any{item("Rent", 20000, "rent 20000"), item("Rent split", 20000, "Rahul ke saath split kar do")}, 1},
 		{"income is not folded into an expense", []map[string]any{item("Rent", 20000, "rent 20000"), {"type": "income", "title": "Ria", "amount": float64(20000), "source_text": "split it with Ria"}}, 2},
 	}
 	for _, tc := range cases {
