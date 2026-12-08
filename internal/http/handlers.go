@@ -255,6 +255,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/entries/:id", s.deleteEntry)
 		authorized.GET("/refundables", s.listRefundables)
 		authorized.PATCH("/refundables/:id", s.updateRefundStatus)
+		authorized.POST("/refundables/:id/receive", s.receiveRefund)
 		authorized.GET("/quick-prompts", s.listQuickPrompts)
 		authorized.POST("/quick-prompts", s.saveQuickPrompt)
 		authorized.PUT("/quick-prompts/:id", s.updateQuickPrompt)
@@ -1630,6 +1631,37 @@ func (s *Server) updateEntry(c *gin.Context) {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 		return
 	}
+	if entry.RefundEntryID != nil && (refundableAmount == nil || refundStatus == nil || *refundStatus != refundStatusReceived) {
+		// The money that came back is recorded as its own entry, and may have
+		// cut the split. Undo the refund first, or the two would disagree.
+		c.JSON(http.StatusConflict, gin.H{"error": "refund_recorded"})
+		return
+	}
+	// A refund shared with the split took its amount off the bill.
+	splitLimit := amount
+	if entry.RefundSplit != nil {
+		if amount <= entry.RefundSplit.Amount {
+			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{
+				"amount": "must stay above the refund shared with the split; undo the refund first",
+			}})
+			return
+		}
+		splitLimit = amount - entry.RefundSplit.Amount
+	}
+	if entry.RefundOfEntryID != nil && input.Amount != nil && *input.Amount != entry.Amount {
+		var refunded models.Entry
+		if err := ownedEntries(database.DB, userID).Where("id = ? AND refund_entry_id = ?", *entry.RefundOfEntryID, entry.ID).
+			Limit(1).Find(&refunded).Error; err != nil {
+			c.JSON(500, gin.H{"error": "failed_update_entry"})
+			return
+		}
+		if refunded.RefundSplit != nil {
+			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{
+				"amount": "this refund was shared with the split; undo it and record it again to change the amount",
+			}})
+			return
+		}
+	}
 	if input.Split.Set {
 		if input.Split.Value != nil && !s.ensureEntitlement(c, billing.FeatureSplitLedger) {
 			return
@@ -1646,8 +1678,12 @@ func (s *Server) updateEntry(c *gin.Context) {
 			for _, participant := range input.Split.Value.Participants {
 				totalShares += participant.ShareAmount
 			}
-			if totalShares > amount {
-				splitFields["split.participants"] = "shares must not exceed transaction amount"
+			if totalShares > splitLimit {
+				if splitLimit < amount {
+					splitFields["split.participants"] = "shares must not exceed the bill after the refund"
+				} else {
+					splitFields["split.participants"] = "shares must not exceed transaction amount"
+				}
 			}
 		}
 		if len(splitFields) > 0 {
@@ -1739,6 +1775,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 	entry.RefundableAmount = refundableAmount
 	entry.RefundExpectedOn = refundExpectedOn
 	entry.RefundReminderAt = refundReminderAt
+	refundStatusChanged := !sameOptionalString(entry.RefundStatus, refundStatus)
 	entry.RefundStatus = refundStatus
 	if input.Tags != nil {
 		entry.Tags = *input.Tags
@@ -1766,8 +1803,21 @@ func (s *Server) updateEntry(c *gin.Context) {
 	}
 
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(&entry).Error; err != nil {
+		// The refund link is written only by receive and undo; an edit read
+		// before them must not put an old link back.
+		if err := tx.Omit("refund_entry_id", "refund_of_entry_id", "refund_split", "refund_resolved_at").
+			Save(&entry).Error; err != nil {
 			return err
+		}
+		if refundStatusChanged {
+			var resolvedAt any
+			if refundStatus != nil && *refundStatus != refundStatusPending {
+				resolvedAt = time.Now()
+			}
+			if err := tx.Model(&models.Entry{}).Where("id = ?", entry.ID).
+				Update("refund_resolved_at", resolvedAt).Error; err != nil {
+				return err
+			}
 		}
 		if input.Split.Set {
 			return replaceEntrySplitBill(tx, userID, entry, input.Split.Value)
@@ -1820,6 +1870,18 @@ func ownedEntries(db *gorm.DB, userID uint) *gorm.DB {
 // deleteEntryDependents clears what exists only because of an entry, ahead of
 // deleting it.
 func deleteEntryDependents(tx *gorm.DB, userID, entryID uint) error {
+	// A refund's entry going means the money is not back yet: reopen the
+	// expense it refunded and give the split its shares back.
+	var entry models.Entry
+	if err := ownedEntries(tx, userID).Where("id = ? AND refund_of_entry_id IS NOT NULL", entryID).
+		Limit(1).Find(&entry).Error; err != nil {
+		return err
+	}
+	if entry.ID != 0 {
+		if err := reopenRefundOf(tx, userID, entry); err != nil {
+			return err
+		}
+	}
 	if err := deleteEntrySplitBills(tx, userID, entryID); err != nil {
 		return err
 	}
@@ -2737,4 +2799,11 @@ func (s *Server) deleteAccount(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"message": "account deleted"})
+}
+
+func sameOptionalString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
