@@ -225,7 +225,6 @@ func TestDevanagariGroupNameIsNotRecurringLanguage(t *testing.T) {
 	}
 }
 
-
 func TestFoldTakesTheSaidPaymentOverACarriedOne(t *testing.T) {
 	items := []map[string]any{
 		{"type": "expense", "title": "Breakfast", "amount": float64(180), "mode": "UPI", "mode_carried": false, "source_text": "breakfast 180 on UPI"},
