@@ -482,3 +482,15 @@ func checkDoubleUndoRestoresOnce(t *testing.T, f refundFixture) {
 		t.Fatalf("after two undos: Biwi owes %s, want 4000.00", got)
 	}
 }
+
+func TestRefundNoteDateReadsLikeADate(t *testing.T) {
+	for in, want := range map[string]string{
+		"2026-08-19":           "19 Aug 2026",
+		"2026-12-08T00:00:00Z": "8 Dec 2026",
+		"not a date":           "not a date",
+	} {
+		if got := refundNoteDate(in); got != want {
+			t.Fatalf("refundNoteDate(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
