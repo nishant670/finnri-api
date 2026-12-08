@@ -245,6 +245,13 @@ func withoutSavedNames(transcript string, entry map[string]any, known ai.KnownNa
 			text = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(name)).ReplaceAllString(text, " ")
 		}
 	}
+	groups := append([]string{}, known.Groups...)
+	if details, ok := entry["split_candidate_details"].(map[string]any); ok {
+		if group, ok := details["group_name"].(string); ok {
+			groups = append(groups, group)
+		}
+	}
+	text = withoutSpokenGroupNames(text, groups)
 	return dailyGroupPhrase.ReplaceAllString(text, " ")
 }
 

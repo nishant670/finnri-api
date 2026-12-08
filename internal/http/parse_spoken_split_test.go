@@ -63,11 +63,14 @@ func TestFoldInstructionItemsKeepsRealPayments(t *testing.T) {
 		{"split row with the share", []map[string]any{item("Rent", 32500, "रेंट"), item("Split with Bubu Dudu", 16250, "स्प्लिट कर दो बूबू डुडू ग्रुप में")}, 1},
 		{"bigger amount stays", []map[string]any{item("Rent", 20000, "rent 20000"), item("Deposit", 40000, "split it with Ria")}, 2},
 		{"split AC is a thing", []map[string]any{item("AC", 35000, "split AC 35000"), item("Install", 35000, "split ac installed")}, 2},
+		{"movie said in words stays", []map[string]any{item("Dinner", 650, "dinner 650 split with Rahul"), item("Movie tickets", 650, "movie six fifty split with Rahul too")}, 2},
+		{"movie with no amount stays", []map[string]any{item("Dinner", 2400, "dinner 2400 on card"), {"type": "expense", "title": "Movie tickets", "source_text": "and movie tickets, split with Rahul"}}, 2},
+		{"पचास is an amount", []map[string]any{item("Chai", 50, "चाय 50"), item("Auto", 50, "ऑटो पचास स्प्लिट कर दो")}, 2},
 		{"income is not folded into an expense", []map[string]any{item("Rent", 20000, "rent 20000"), {"type": "income", "title": "Ria", "amount": float64(20000), "source_text": "split it with Ria"}}, 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := foldInstructionItems(tc.items, ""); len(got) != tc.want {
+			if got := foldInstructionItems(tc.items, "", ai.KnownNames{Groups: []string{"Bubu Dudu Daily"}, Friends: []string{"Rahul", "Ria"}}); len(got) != tc.want {
 				t.Fatalf("items = %d, want %d", len(got), tc.want)
 			}
 		})
@@ -81,7 +84,7 @@ func TestFoldInstructionCarriesTheSplitAndSaidPayment(t *testing.T) {
 		{"type": "expense", "title": "Rent split", "amount": float64(20000), "mode": "UPI", "mode_carried": false, "event_name": nil,
 			"split_candidate_details": map[string]any{"group_name": "Flat 4B", "participants": []any{}}, "source_text": "split it in Flat 4B and paid by UPI"},
 	}
-	got := foldInstructionItems(items, transcript)
+	got := foldInstructionItems(items, transcript, ai.KnownNames{Groups: []string{"Flat 4B"}})
 	if len(got) != 1 {
 		t.Fatalf("items = %d, want 1", len(got))
 	}
@@ -180,5 +183,101 @@ func TestJoinedSourceDoesNotRepeatWords(t *testing.T) {
 	from := map[string]any{"source_text": "split kar do flat group mein"}
 	if got := joinedSource(into, from, "rent 20000, split kar do flat group mein"); got != "rent 20000, split kar do flat group mein" {
 		t.Fatalf("source = %q", got)
+	}
+}
+
+// Review of api#143: the cases a careless guard gets wrong.
+
+func TestSplitWordsThatAreNotASharing(t *testing.T) {
+	for _, text := range []string{
+		"Laptop 60000 split into 6 EMIs on HDFC card",
+		"phone 30000 split in 3 instalments",
+		"Groceries 3000, split between card and cash",
+		"dinner 2400 split the payment, half on UPI",
+		"settled on Splitwise 500",
+		"फ़ोन 30000 6 ईएमआई में स्प्लिट कर दो",
+		"phone 30000 6 emi mein split kar do",
+	} {
+		if asksForSplit(text) {
+			t.Errorf("%q read as a split with people", text)
+		}
+	}
+	for _, text := range []string{"split the EMI with Rahul", "split it between Rahul and me", "split kar do flat group mein"} {
+		if !asksForSplit(text) {
+			t.Errorf("%q should still be a split", text)
+		}
+	}
+}
+
+func TestDevanagariGroupNameIsNotRecurringLanguage(t *testing.T) {
+	known := ai.KnownNames{Groups: []string{"Bubu Dudu Daily"}}
+	entry := map[string]any{"type": "expense", "tag": "Subscription", "subscription_candidate": map[string]any{"interval": "daily"}}
+	dropUnstatedSubscription(entry, "पाँच सौ डिनर स्प्लिट कर दो बूबू डुडू डेली ग्रुप में", known)
+	if entry["subscription_candidate"] != nil {
+		t.Fatalf("the group's डेली kept a subscription: %v", entry)
+	}
+	monthly := map[string]any{"type": "expense", "subscription_candidate": map[string]any{"interval": "monthly"}}
+	dropUnstatedSubscription(monthly, rentTranscript, known)
+	if monthly["subscription_candidate"] == nil {
+		t.Fatal("मंथली rent lost its subscription")
+	}
+}
+
+
+func TestFoldTakesTheSaidPaymentOverACarriedOne(t *testing.T) {
+	items := []map[string]any{
+		{"type": "expense", "title": "Breakfast", "amount": float64(180), "mode": "UPI", "mode_carried": false, "source_text": "breakfast 180 on UPI"},
+		{"type": "expense", "title": "Rent", "amount": float64(32500), "mode": "UPI", "mode_carried": true, "source_text": "rent 32500"},
+		{"type": "expense", "title": "Rent split", "amount": float64(32500), "mode": "Cash", "mode_carried": false, "source_text": "split it in the flat group, paid by cash"},
+	}
+	got := foldInstructionItems(items, "", ai.KnownNames{})
+	if len(got) != 2 {
+		t.Fatalf("items = %d, want 2", len(got))
+	}
+	if got[1]["mode"] != "Cash" || got[1]["mode_carried"] != false {
+		t.Fatalf("rent mode = %v carried %v, want Cash said", got[1]["mode"], got[1]["mode_carried"])
+	}
+}
+
+func TestMarkSpokenSplitDoesNotCrossWords(t *testing.T) {
+	known := ai.KnownNames{Groups: []string{"Goa Trip"}, Friends: []string{"Rahul", "Aditya"}}
+	dinner := map[string]any{"type": "expense"}
+	markSpokenSplit(dinner, "dinner 2400 split with Rahul and Aditya, got rupees 200 change", known)
+	details := dinner["split_candidate_details"].(map[string]any)
+	if details["group_name"] != nil {
+		t.Fatalf("group = %v, want none", details["group_name"])
+	}
+	if people, _ := details["participants"].([]any); len(people) != 2 {
+		t.Fatalf("people = %v, want Rahul and Aditya", people)
+	}
+}
+
+func TestMarkSpokenSplitKeepsPeopleSaidInDevanagari(t *testing.T) {
+	known := ai.KnownNames{Groups: []string{"Flat 4B", "Ria & Me"}, Friends: []string{"Rahul", "Ria", "Mona"}}
+
+	rent := map[string]any{"type": "expense", "split_candidate": true, "split_candidate_details": map[string]any{
+		"group_name":   "Flat 4B",
+		"participants": []any{map[string]any{"friend_name": "Rahul", "share_amount": 5000.0, "direction": "friend_owes_user"}},
+	}}
+	markSpokenSplit(rent, "किराया फ्लैट 4B ग्रुप में स्प्लिट कर दो, राहुल का 5000", known)
+	if people, _ := rent["split_candidate_details"].(map[string]any)["participants"].([]any); len(people) != 1 {
+		t.Fatalf("people = %v, want Rahul kept", people)
+	}
+
+	cab := map[string]any{"type": "expense", "split_candidate": true, "split_candidate_details": map[string]any{
+		"group_name":   "Ria & Me",
+		"participants": []any{map[string]any{"friend_name": "Ria", "share_amount": nil, "direction": "friend_owes_user"}},
+	}}
+	markSpokenSplit(cab, "cab 400 split in Ria & Me with Ria", known)
+	if people, _ := cab["split_candidate_details"].(map[string]any)["participants"].([]any); len(people) != 1 {
+		t.Fatalf("people = %v, want Ria kept", people)
+	}
+
+	// "में" is not Mona.
+	chai := map[string]any{"type": "expense"}
+	markSpokenSplit(chai, "चाय स्प्लिट कर दो राहुल के साथ ऑफिस में", known)
+	people, _ := chai["split_candidate_details"].(map[string]any)["participants"].([]any)
+	if len(people) != 1 || people[0].(map[string]any)["friend_name"] != "Rahul" {
+		t.Fatalf("people = %v, want only Rahul", people)
 	}
 }
