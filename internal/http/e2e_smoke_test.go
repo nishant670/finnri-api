@@ -346,6 +346,7 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized.POST("/accounts/:id/emi-plans", server.createCardEMIPlan)
 	authorized.GET("/refundables", server.listRefundables)
 	authorized.PATCH("/refundables/:id", server.updateRefundStatus)
+	authorized.POST("/refundables/:id/receive", server.receiveRefund)
 	return router
 }
 

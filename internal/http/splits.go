@@ -3879,12 +3879,18 @@ func createEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *e
 	}
 
 	entryID := entry.ID
+	// A refund shared with this split came off the bill's total; an edit
+	// keeps it off, so the bill still adds up to what the expense cost.
+	total := entry.Amount
+	if entry.RefundSplit != nil && entry.RefundSplit.Amount < total {
+		total -= entry.RefundSplit.Amount
+	}
 	bill := models.SplitBill{
 		UserID:      userID,
 		EntryID:     &entryID,
 		GroupID:     groupID,
 		Title:       entry.Title,
-		TotalAmount: entry.Amount,
+		TotalAmount: total,
 		Currency:    entry.Currency,
 		Date:        entry.Date,
 		Notes:       strings.TrimSpace(input.Notes),
@@ -3921,6 +3927,13 @@ func createEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *e
 
 func replaceEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *entrySplitInput) error {
 	if input == nil {
+		if entry.RefundSplit != nil {
+			// No split left for a shared refund to have cut.
+			if err := tx.Model(&models.Entry{}).Where("id = ?", entry.ID).
+				Update("refund_split", nil).Error; err != nil {
+				return err
+			}
+		}
 		return deleteEntrySplitBills(tx, userID, entry.ID)
 	}
 	return createEntrySplitBill(tx, userID, entry, input)

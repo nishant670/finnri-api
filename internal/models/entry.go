@@ -56,9 +56,20 @@ type Entry struct {
 	RefundExpectedOn *string    `gorm:"type:text" json:"refund_expected_on,omitempty"`
 	RefundReminderAt *time.Time `gorm:"index" json:"refund_reminder_at,omitempty"`
 	RefundStatus     *string    `gorm:"type:varchar(16);index" json:"refund_status,omitempty"`
-	IdempotencyKey   *string    `gorm:"type:varchar(128);uniqueIndex:idx_entries_user_idempotency" json:"-"`
-	AccountID        *uint      `gorm:"index" json:"account_id"`
-	Account          *Account   `json:"account,omitempty" gorm:"foreignKey:AccountID"`
+	// When the refund was marked received or written off.
+	RefundResolvedAt *time.Time `json:"refund_resolved_at,omitempty"`
+	// On a refundable expense: the income entry that recorded the money
+	// coming back. On that income entry: the expense it refunds. Plain ids on
+	// purpose — a GORM relation would add a NO ACTION key; the ON DELETE SET
+	// NULL keys come from runtime SQL (migrations/0087).
+	RefundEntryID   *uint `json:"refund_entry_id,omitempty"`
+	RefundOfEntryID *uint `json:"refund_of_entry_id,omitempty"`
+	// How a shared refund cut the friends' shares of the expense's split, so
+	// the screen can say so and an undo can put them back.
+	RefundSplit    *RefundSplitAdjustment `gorm:"type:jsonb" json:"refund_split,omitempty"`
+	IdempotencyKey *string                `gorm:"type:varchar(128);uniqueIndex:idx_entries_user_idempotency" json:"-"`
+	AccountID      *uint                  `gorm:"index" json:"account_id"`
+	Account        *Account               `json:"account,omitempty" gorm:"foreignKey:AccountID"`
 	// The occasion this expense was for, if any. No GORM relation on purpose:
 	// the events table and this foreign key come from runtime SQL, which runs
 	// after AutoMigrate. See migrations/0064_create_events.sql.
@@ -106,4 +117,40 @@ func (sa *StringArray) Scan(value interface{}) error {
 		return nil
 	}
 	return json.Unmarshal(data, sa)
+}
+
+// RefundSplitAdjustment records a received refund shared with the people an
+// expense was split with: each friend's share fell by their part of it.
+type RefundSplitAdjustment struct {
+	BillID uint                  `json:"bill_id"`
+	Amount Money                 `json:"amount"`
+	Shares []RefundSplitShareCut `json:"shares"`
+}
+
+type RefundSplitShareCut struct {
+	FriendID uint  `json:"friend_id"`
+	Before   Money `json:"before"`
+	After    Money `json:"after"`
+}
+
+func (adjustment RefundSplitAdjustment) Value() (driver.Value, error) {
+	return json.Marshal(adjustment)
+}
+
+func (adjustment *RefundSplitAdjustment) Scan(value interface{}) error {
+	var data []byte
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case []byte:
+		data = v
+	case string:
+		data = []byte(v)
+	default:
+		return fmt.Errorf("unsupported type for RefundSplitAdjustment: %T", value)
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return json.Unmarshal(data, adjustment)
 }
