@@ -186,7 +186,9 @@ var recurringLanguage = regexp.MustCompile(`(?i)\b(` +
 	`every\s+(day|week|month|year|quarter|\d+)|each\s+(day|week|month|year)|per\s+(day|week|month|year)|a\s+(month|year)|` +
 	`weekdays?|business\s+days?|market\s+days?|` +
 	`har\s+(din|roz|hafte|mahine|mahina|saal)|mahina|mahine|saalana|rozana` +
-	`)\b`)
+	`)\b` +
+	// Whisper writes Hinglish in Devanagari ("मंथली रेंट"); \b is ASCII-only.
+	`|मंथली|वीकली|डेली|सब्सक्रिप्शन|मेंबरशिप|मासिक|महीना|महीने|सालाना|रोज़ाना|रोजाना|ऑटो\s*डेबिट|ऑटोपे`)
 
 // dropUnstatedSubscription takes the subscription back off a text or voice
 // capture that never described a repeating payment. Receipts do not come
@@ -243,6 +245,13 @@ func withoutSavedNames(transcript string, entry map[string]any, known ai.KnownNa
 			text = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(name)).ReplaceAllString(text, " ")
 		}
 	}
+	groups := append([]string{}, known.Groups...)
+	if details, ok := entry["split_candidate_details"].(map[string]any); ok {
+		if group, ok := details["group_name"].(string); ok {
+			groups = append(groups, group)
+		}
+	}
+	text = withoutSpokenGroupNames(text, groups)
 	return dailyGroupPhrase.ReplaceAllString(text, " ")
 }
 
