@@ -41,6 +41,17 @@ type refundReceiveResponse struct {
 	RefundEntry models.Entry `json:"refund_entry"`
 }
 
+// refundNoteDate writes the expense's day as people read it ("19 Aug 2026"),
+// with the year: the note stays on the entry long after this year ends.
+func refundNoteDate(date string) string {
+	day := models.CalendarDay(strings.TrimSpace(date))
+	parsed, err := time.Parse(apiDateLayout, day)
+	if err != nil {
+		return day
+	}
+	return parsed.Format("2 Jan 2006")
+}
+
 func refundEntryTitle(expense models.Entry) string {
 	title := strings.TrimSpace(expense.Title)
 	if title == "" {
@@ -180,7 +191,7 @@ func (s *Server) receiveRefund(c *gin.Context) {
 		Amount: input.Amount, Currency: "INR", Source: models.EntrySourceManual,
 		Mode: mode, Category: "Refund",
 		Merchant: expense.Merchant, Tags: models.StringArray{},
-		Notes: fmt.Sprintf("Refund for “%s” of %s.", strings.TrimSpace(expense.Title), models.CalendarDay(expense.Date)),
+		Notes: fmt.Sprintf("Refund for “%s” of %s.", strings.TrimSpace(expense.Title), refundNoteDate(expense.Date)),
 		Date:  strings.TrimSpace(input.Date), Time: strings.TrimSpace(input.Time),
 		AccountID: accountID, RefundOfEntryID: &expense.ID,
 	}
