@@ -116,6 +116,7 @@ func (s *Server) readBatchItem(item map[string]any, transcript string, req batch
 	if source == "" {
 		source = transcript
 	}
+	markSpokenSplit(item, source, req.knownNames)
 	normalizeParsedDraft(item, source)
 	dropUnstatedSubscription(item, source, req.knownNames)
 	resolveParsedEvent(item, req.knownEvents)
