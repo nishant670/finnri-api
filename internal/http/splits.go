@@ -274,6 +274,7 @@ func (s *Server) createSplitFriend(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_friend"})
 		return
 	}
+	friend.ShowUPIID()
 	c.JSON(http.StatusCreated, friend)
 }
 
@@ -873,6 +874,9 @@ func (s *Server) listSplitFriends(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_friends"})
 		return
 	}
+	for index := range friends {
+		friends[index].ShowUPIID()
+	}
 	c.JSON(http.StatusOK, friends)
 }
 
@@ -913,6 +917,7 @@ func (s *Server) updateSplitFriend(c *gin.Context) {
 		}
 		_ = database.DB.First(&friend, friend.ID).Error
 	}
+	friend.ShowUPIID()
 	c.JSON(http.StatusOK, friend)
 }
 

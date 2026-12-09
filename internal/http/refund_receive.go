@@ -333,7 +333,8 @@ func shareRefundWithSplit(tx *gorm.DB, userID, expenseID uint, refund models.Mon
 
 // restoreRefundSplit gives each friend back what a shared refund took off
 // their share. It adds back the difference rather than writing the old
-// figure, so a split edited since keeps that edit.
+// figure, so a split edited since keeps that edit. A bill still split with
+// its group is then divided equally again.
 func restoreRefundSplit(tx *gorm.DB, userID, expenseID uint, adjustment *models.RefundSplitAdjustment) error {
 	if adjustment == nil {
 		return nil
@@ -349,8 +350,14 @@ func restoreRefundSplit(tx *gorm.DB, userID, expenseID uint, adjustment *models.
 			return err
 		}
 	}
-	return tx.Model(&models.SplitBill{}).Where("id = ?", bill.ID).
-		Update("total_amount", gorm.Expr("total_amount + ?", adjustment.Amount)).Error
+	if err := tx.Model(&models.SplitBill{}).Where("id = ?", bill.ID).
+		Update("total_amount", gorm.Expr("total_amount + ?", adjustment.Amount)).Error; err != nil {
+		return err
+	}
+	// Somebody may have joined the group since the refund: they were given an
+	// equal share of the smaller bill and have no cut to get back, so adding
+	// the differences back would leave the shares unequal.
+	return resplitIfSharedWithGroup(tx, bill.ID)
 }
 
 // errRefundChanged: the refund moved on (another undo, or a receive) between

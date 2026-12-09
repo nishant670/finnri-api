@@ -123,7 +123,11 @@ func resplitGroupSharedBills(tx *gorm.DB, groupID uint) error {
 			since = bill.CreatedAt
 		}
 	}
-	settled, err := groupSettledSince(tx, group, since)
+	billIDs := make([]uint, 0, len(bills))
+	for _, bill := range bills {
+		billIDs = append(billIDs, bill.ID)
+	}
+	settled, err := groupSettledSince(tx, group, billIDs, since)
 	if err != nil {
 		return err
 	}
@@ -142,18 +146,29 @@ func resplitGroupSharedBills(tx *gorm.DB, groupID uint) error {
 	return nil
 }
 
-// groupSettledSince says whether money has changed hands between the group's
-// owner and anybody on its roster since `since`.
+// groupSettledSince says whether money has changed hands, since `since`,
+// between the group's owner and anybody who holds a share of these bills.
 //
 // A settlement does not have to name the group. One recorded from a friend's
 // own page, or from a UPI payment made through the owner's share link, carries
 // no group at all, and still paid off shares this group's bills gave out. So
 // besides the group's own settlements this counts any settlement between the
-// owner and somebody on the roster, recorded from either side.
-func groupSettledSince(tx *gorm.DB, group models.SplitGroup, since time.Time) (bool, error) {
-	friendIDs, err := splitGroupShareFriendIDs(tx, group)
-	if err != nil {
-		return false, err
+// owner and a share holder, recorded from either side.
+//
+// It asks about share holders, not the roster: this runs as somebody is
+// added, so the roster already includes them, and they hold no share yet.
+// Reading the roster let an unrelated payment from an old friend (a dinner
+// settled the day before they were added) pass for money paid against these
+// bills, which froze them all with the newcomer owing nothing.
+func groupSettledSince(tx *gorm.DB, group models.SplitGroup, billIDs []uint, since time.Time) (bool, error) {
+	var friendIDs []uint
+	if len(billIDs) > 0 {
+		if err := tx.Model(&models.SplitParticipant{}).
+			Where("user_id = ? AND bill_id IN ?", group.UserID, billIDs).
+			Distinct().
+			Pluck("friend_id", &friendIDs).Error; err != nil {
+			return false, err
+		}
 	}
 	var memberUserIDs []uint
 	if len(friendIDs) > 0 {
@@ -179,6 +194,24 @@ func groupSettledSince(tx *gorm.DB, group models.SplitGroup, since time.Time) (b
 		return false, err
 	}
 	return settled > 0, nil
+}
+
+// resplitIfSharedWithGroup puts a split-with-group bill back to an equal split
+// of its total, for a caller that has just changed that total. Any other bill
+// is left alone.
+func resplitIfSharedWithGroup(tx *gorm.DB, billID uint) error {
+	var bill models.SplitBill
+	if err := tx.First(&bill, billID).Error; err != nil {
+		return err
+	}
+	if !bill.SplitWithGroup || bill.GroupID == nil {
+		return nil
+	}
+	var group models.SplitGroup
+	if err := tx.First(&group, *bill.GroupID).Error; err != nil {
+		return err
+	}
+	return writeGroupShares(tx, bill, group)
 }
 
 // freezeSharedSplitsForSettlement stops every split-with-group bill that the

@@ -2473,8 +2473,18 @@ func logging() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := timepkg.Now()
 		c.Next()
-		log.Printf("%s %s %d %s", c.Request.Method, c.Request.URL.Path, c.Writer.Status(), timepkg.Since(start))
+		log.Printf("%s %s %d %s", c.Request.Method, loggedPath(c), c.Writer.Status(), timepkg.Since(start))
 	}
+}
+
+// loggedPath is the request path as the access log may keep it. A share or
+// invite link's token is the only key to what it opens (names, amounts, a UPI
+// ID), so those routes are logged as their pattern, `/v1/split/share/:token`.
+func loggedPath(c *gin.Context) string {
+	if route := c.FullPath(); strings.Contains(route, ":token") {
+		return route
+	}
+	return c.Request.URL.Path
 }
 
 func loadLocationOrIndia(requested, fallback string) *timepkg.Location {
