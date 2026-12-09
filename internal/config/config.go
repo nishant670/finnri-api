@@ -396,6 +396,7 @@ func firstWeekSince(value string) time.Time {
 	}
 	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
 	if err != nil {
+		log.Printf("[WARN] FIRST_WEEK_SINCE %q is not RFC 3339 (e.g. 2026-12-15T00:00:00+05:30); the first-week ritual is off", value)
 		return time.Time{}
 	}
 	return parsed

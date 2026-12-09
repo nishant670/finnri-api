@@ -290,3 +290,64 @@ func TestFirstWeekStepsAreTheCheckList(t *testing.T) {
 		t.Fatalf("steps %v", models.FirstWeekSteps)
 	}
 }
+
+func TestNoLeakBeforeThreeEntriesOrFromOneCategory(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	logExpense(t, user.ID, "Food", "2026-12-02", "200")
+	logExpense(t, user.ID, "Food", "2026-12-02", "300")
+	logExpense(t, user.ID, "Food", "2026-12-03", "100")
+	facts, err := loadFirstWeekFacts(user, at(3, 20), ist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if facts.leak != nil {
+		t.Fatalf("one category, 100%% of spending, reported as a leak: %+v", facts.leak)
+	}
+}
+
+func TestFirstWeekEndpointHasNoLeakUnderThreeEntries(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t, func(_ *Server, cfg *config.Config) {
+		cfg.FirstWeekSince = time.Now().Add(-30 * 24 * time.Hour)
+	})
+	user, token := createPaidBillingTestUserSession(t)
+	database.DB.Model(&models.User{}).Where("id = ?", user.ID).Update("created_at", time.Now().Add(-2*24*time.Hour))
+	today := time.Now().In(ist).Format("2006-01-02")
+	logExpense(t, user.ID, "Food", today, "200")
+	logExpense(t, user.ID, "Transport", today, "100")
+
+	state := performJSONRequest[firstWeekResponse](t, router, http.MethodGet, "/v1/first-week?tz=Asia/Kolkata", token, nil, http.StatusOK)
+	if state.Step != models.FirstWeekDay3 || state.Leak != nil || state.Entries != 2 {
+		t.Fatalf("day 3 with 2 entries: %+v", state)
+	}
+}
+
+func TestBackdatedImportsDontCountAsLogging(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	for _, amount := range []string{"100", "200", "300", "400"} {
+		logExpense(t, user.ID, "Bills", "2026-11-15", amount) // last month's statement, imported on day 1
+	}
+	facts, err := loadFirstWeekFacts(user, at(1, 20), ist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if facts.entries != 0 {
+		t.Fatalf("a backdated import counted as %d entries logged", facts.entries)
+	}
+}
+
+func TestFirstWeekEventsAreAllowed(t *testing.T) {
+	for _, name := range []string{"first_week_step_shown", "first_week_step_tapped"} {
+		found := false
+		for _, allowed := range productEventNames {
+			if allowed == name {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s is not an allowed product event", name)
+		}
+	}
+}

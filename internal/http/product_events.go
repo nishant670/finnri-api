@@ -37,6 +37,9 @@ var productEventNames = []string{
 	"card_added",  // label: credit | debit | shortcut
 	"card_picked", // from the catalogue; never which card
 	"recurring_income_created",
+	// The first-week ritual (B3); the label is the step (day1, day3, day7).
+	"first_week_step_shown",
+	"first_week_step_tapped",
 }
 
 var productEventNameSet = func() map[string]bool {

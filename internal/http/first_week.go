@@ -111,19 +111,23 @@ func moneyFromFloat(value float64) models.Money {
 	return models.Money(math.Round(value * 100))
 }
 
-// countEntriesSince counts what the person saved since signing up (by when it
-// was saved, not its date: a backdated bill still counts as logging).
-func countEntriesSince(userID uint, since time.Time) int {
+// countFirstWeekEntries counts what the person logged since signing up,
+// dated on or after the signup day: the same rows "spent" and the leak read.
+// A statement imported on day 1 with last month's dates doesn't count as
+// logging (and would otherwise say "₹0 spent across 50 entries").
+func countFirstWeekEntries(userID uint, signup time.Time, firstDay string) int {
 	var count int64
-	database.DB.Model(&models.Entry{}).Where("user_id = ? AND created_at >= ?", userID, since).Count(&count)
+	database.DB.Model(&models.Entry{}).
+		Where("user_id = ? AND created_at >= ? AND date >= ?", userID, signup, firstDay).
+		Count(&count)
 	return int(count)
 }
 
 func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location) (firstWeekFacts, error) {
-	facts := firstWeekFacts{entries: countEntriesSince(user.ID, user.CreatedAt)}
 	c := user.CreatedAt.In(location)
 	n := now.In(location)
 	start := time.Date(c.Year(), c.Month(), c.Day(), 0, 0, 0, 0, location)
+	facts := firstWeekFacts{entries: countFirstWeekEntries(user.ID, user.CreatedAt, start.Format("2006-01-02"))}
 	end := time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, location)
 	dateRange := dashboardRange{
 		Start: start, End: end,
@@ -143,8 +147,11 @@ func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location
 
 	var candidates []firstWeekLeak
 	if len(dashboard.TopCategories) > 0 {
+		facts.topCategory = dashboard.TopCategories[0].Category
+	}
+	// One category is 100% of the spending, which finds nothing.
+	if len(dashboard.TopCategories) > 1 {
 		top := dashboard.TopCategories[0]
-		facts.topCategory = top.Category
 		candidates = append(candidates, firstWeekLeak{
 			Kind:       firstWeekLeakCategory,
 			Text:       fmt.Sprintf("%s is %d%% of your spending", top.Category, int(math.Round(top.Percentage))),
@@ -153,25 +160,32 @@ func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location
 			Category:   top.Category,
 		})
 	}
-	for _, candidate := range dashboard.RecurringCandidates {
+	// The biggest repeat payment, not the first one listed.
+	var biggest *DashboardRecurringCandidate
+	for i := range dashboard.RecurringCandidates {
+		candidate := &dashboard.RecurringCandidates[i]
+		if biggest == nil || candidate.AverageAmount > biggest.AverageAmount {
+			biggest = candidate
+		}
+	}
+	if biggest != nil {
+		candidate := *biggest
 		name := strings.TrimSpace(candidate.Merchant)
 		if name == "" {
 			name = strings.TrimSpace(candidate.Label)
-		}
-		if name == "" || candidate.AverageAmount <= 0 {
-			continue
 		}
 		every := strings.TrimSpace(candidate.IntervalGuess)
 		if every == "" {
 			every = "regular"
 		}
-		candidates = append(candidates, firstWeekLeak{
-			Kind:     firstWeekLeakSubscription,
-			Text:     fmt.Sprintf("%s looks like a %s %s payment", name, rupeesForCopy(moneyFromFloat(candidate.AverageAmount)), every),
-			Amount:   candidate.AverageAmount,
-			Category: candidate.Category,
-		})
-		break
+		if name != "" && candidate.AverageAmount > 0 {
+			candidates = append(candidates, firstWeekLeak{
+				Kind:     firstWeekLeakSubscription,
+				Text:     fmt.Sprintf("%s looks like a %s %s payment", name, rupeesForCopy(moneyFromFloat(candidate.AverageAmount)), every),
+				Amount:   candidate.AverageAmount,
+				Category: candidate.Category,
+			})
+		}
 	}
 	if owed, text, err := firstWeekOwed(user.ID); err == nil && owed > 0 {
 		candidates = append(candidates, firstWeekLeak{Kind: firstWeekLeakOwed, Text: text, Amount: owed.Float64()})
@@ -247,7 +261,13 @@ func (s *Server) getFirstWeek(c *gin.Context) {
 	response.Active = true
 	response.Day = day
 	response.Entries = facts.entries
-	response.Leak = facts.leak
+	// Under 3 entries there is no leak to show yet (W2): the card nudges, the
+	// same as the day 3 push.
+	if facts.entries >= firstWeekLogTarget {
+		response.Leak = facts.leak
+	} else {
+		facts.leak = nil
+	}
 	switch {
 	case day >= 7:
 		response.Step = models.FirstWeekDay7
@@ -415,13 +435,25 @@ func sendFirstWeekStep(user models.User, now time.Time, location *time.Location)
 		day1.Kind != firstWeekKindSkipped
 	kind, title, body, action := firstWeekMessage(step, facts, day1Sent)
 
+	notificationType := firstWeekNotificationPrefix + step
+	// The claim and the notification commit together: a failure or a restart
+	// between them can't leave a step claimed but never sent. The push goes
+	// after the commit; a push that fails never undoes the notification.
 	err = database.DB.Transaction(func(tx *gorm.DB) error {
 		row := models.FirstWeekStep{UserID: user.ID, Step: step, Kind: kind, Title: title, Body: body}
 		if err := tx.Create(&row).Error; err != nil {
-			// The unique (user_id, step) index: another tick got there first.
-			return errFirstWeekClaimed
+			if isUniqueViolation(err) {
+				// The unique (user_id, step) index: another tick got there first.
+				return errFirstWeekClaimed
+			}
+			return err
 		}
-		return nil
+		if kind == firstWeekKindSkipped {
+			return nil
+		}
+		return tx.Create(&models.Notification{
+			UserID: user.ID, Type: notificationType, Title: title, Body: body, ActionURL: action,
+		}).Error
 	})
 	if errors.Is(err, errFirstWeekClaimed) {
 		return false, nil
@@ -429,8 +461,6 @@ func sendFirstWeekStep(user models.User, now time.Time, location *time.Location)
 	if err != nil || kind == firstWeekKindSkipped {
 		return false, err
 	}
-	if err := createNotification(user.ID, firstWeekNotificationPrefix+step, title, body, action); err != nil {
-		return false, err
-	}
+	go sendUserPush(database.DB, user.ID, title, body, map[string]any{"action_url": action, "type": notificationType})
 	return true, nil
 }
