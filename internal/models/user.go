@@ -33,7 +33,10 @@ type User struct {
 	ProfileImage      string `json:"profile_image"`
 	// UPIID is where friends pay this person back (B5): a share link's
 	// "Pay by UPI" button carries it. Optional; empty when not set.
-	UPIID               string     `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"upi_id"`
+	UPIID string `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"upi_id"`
+	// FirstWeekOff turns off the first-week cards and pushes (B3), from the
+	// switch in Profile. False until the person turns it off.
+	FirstWeekOff        bool       `gorm:"not null;default:false" json:"first_week_off"`
 	FailedLoginAttempts int        `gorm:"default:0" json:"-"`
 	LoginLockedUntil    *time.Time `gorm:"index" json:"-"`
 	ConvertedAt         *time.Time `gorm:"index" json:"converted_at,omitempty"`

@@ -243,6 +243,8 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized := router.Group("/v1")
 	authorized.Use(AuthMiddleware())
 	authorized.PUT("/user/upi-id", server.updateUserUPIID)
+	authorized.PUT("/user/first-week", server.updateFirstWeekSetting)
+	authorized.GET("/first-week", server.getFirstWeek)
 	authorized.POST("/parse", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), server.handleParse)
 	authorized.GET("/quick-prompts", server.listQuickPrompts)
 	authorized.POST("/quick-prompts", server.saveQuickPrompt)
@@ -406,6 +408,7 @@ func useSmokeDatabase(t *testing.T) {
 		&models.CreditRequest{},
 		&models.SplitShareLink{},
 		&models.SplitPaymentClaim{},
+		&models.FirstWeekStep{},
 		&models.AIUsageLimitEvent{},
 		&models.AIModelPricing{},
 		&models.AIAbuseBlock{},
