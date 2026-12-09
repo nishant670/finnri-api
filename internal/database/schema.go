@@ -1284,6 +1284,8 @@ func runtimeSchemaStatements() []string {
 			DROP CONSTRAINT IF EXISTS split_payment_claims_amount_check`,
 		`ALTER TABLE split_payment_claims
 			ADD CONSTRAINT split_payment_claims_amount_check CHECK (amount > 0)`,
+		// See migrations/0091_add_split_bill_split_with_group.sql.
+		`ALTER TABLE split_bills ADD COLUMN IF NOT EXISTS split_with_group BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,

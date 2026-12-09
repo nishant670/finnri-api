@@ -314,20 +314,27 @@ type SplitBill struct {
 	Time       string `gorm:"not null;default:''" json:"time"`
 	Attachment string `gorm:"not null;default:''" json:"attachment"`
 
-	ID              uint               `gorm:"primaryKey" json:"id"`
-	UserID          uint               `gorm:"index;not null" json:"user_id"`
-	EntryID         *uint              `gorm:"index" json:"entry_id"`
-	Entry           *Entry             `json:"entry,omitempty" gorm:"foreignKey:EntryID;constraint:OnDelete:SET NULL"`
-	GroupID         *uint              `gorm:"index" json:"group_id"`
-	Group           *SplitGroup        `json:"group,omitempty" gorm:"foreignKey:GroupID;constraint:OnDelete:SET NULL"`
-	Title           string             `gorm:"not null" json:"title"`
-	TotalAmount     Money              `gorm:"type:numeric(19,2);not null" json:"total_amount"`
-	Currency        string             `gorm:"type:char(3);not null;default:INR" json:"currency"`
-	Date            string             `gorm:"not null" json:"date"`
-	Notes           string             `json:"notes"`
-	Participants    []SplitParticipant `json:"participants,omitempty" gorm:"foreignKey:BillID"`
-	ViewerCanEdit   bool               `gorm:"-" json:"viewer_can_edit,omitempty"`
-	ViewerCanDelete bool               `gorm:"-" json:"viewer_can_delete,omitempty"`
+	ID           uint               `gorm:"primaryKey" json:"id"`
+	UserID       uint               `gorm:"index;not null" json:"user_id"`
+	EntryID      *uint              `gorm:"index" json:"entry_id"`
+	Entry        *Entry             `json:"entry,omitempty" gorm:"foreignKey:EntryID;constraint:OnDelete:SET NULL"`
+	GroupID      *uint              `gorm:"index" json:"group_id"`
+	Group        *SplitGroup        `json:"group,omitempty" gorm:"foreignKey:GroupID;constraint:OnDelete:SET NULL"`
+	Title        string             `gorm:"not null" json:"title"`
+	TotalAmount  Money              `gorm:"type:numeric(19,2);not null" json:"total_amount"`
+	Currency     string             `gorm:"type:char(3);not null;default:INR" json:"currency"`
+	Date         string             `gorm:"not null" json:"date"`
+	Notes        string             `json:"notes"`
+	Participants []SplitParticipant `json:"participants,omitempty" gorm:"foreignKey:BillID"`
+	// SplitWithGroup marks an expense split equally with everybody in its
+	// group, whoever that turns out to be. It is how an owner records costs in
+	// a group nobody has joined yet: the bill starts with no shares, and each
+	// time somebody is added the shares are worked out again across the whole
+	// roster. Editing the split by hand, or anybody settling up in the group,
+	// fixes the shares where they stand.
+	SplitWithGroup  bool `gorm:"not null;default:false" json:"split_with_group"`
+	ViewerCanEdit   bool `gorm:"-" json:"viewer_can_edit,omitempty"`
+	ViewerCanDelete bool `gorm:"-" json:"viewer_can_delete,omitempty"`
 	// This bill restated for whoever is reading it. Response-only.
 	//
 	// `Participants` is unreadable by anybody but the person who wrote it: the

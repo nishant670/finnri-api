@@ -407,11 +407,17 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		// The arriving member needs a row of their own for everybody already in
 		// the group, and everybody already in needs one for them. Without it
 		// they can name nobody but themselves — see SplitGroupMemberLink.
-		return syncSplitGroupMemberLinks(tx, group.ID)
+		if err := syncSplitGroupMemberLinks(tx, group.ID); err != nil {
+			return err
+		}
+		// Expenses the owner recorded as "split with everyone" take them in.
+		return resplitGroupSharedBills(tx, group.ID)
 	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_accept_split_group_invite"})
 		return
 	}
+	// Taking the new member in can have given them shares past the limit.
+	checkSplitGroupBalanceAlerts(database.DB, group.ID)
 
 	// Accepting is reading: the invite prompt, the notifications screen and a
 	// deep link all land here, and none of them should leave the invitation
@@ -1199,7 +1205,15 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 				addedFriendIDs = append(addedFriendIDs, friendID)
 			}
 		}
-		return syncSplitGroupMemberLinks(tx, group.ID)
+		if err := syncSplitGroupMemberLinks(tx, group.ID); err != nil {
+			return err
+		}
+		// Only an arrival re-divides. Taking somebody off leaves the shares
+		// alone; the next arrival divides over the roster as it is then.
+		if len(addedFriendIDs) > 0 {
+			return resplitGroupSharedBills(tx, group.ID)
+		}
+		return nil
 	}); err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_group_not_found"})
@@ -1828,6 +1842,8 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 			}
 			copyEntryDetailsToSplitBill(&bill, entry)
 		}
+		// Shares named by hand replace "split with everyone who joins".
+		bill.SplitWithGroup = false
 		if err := tx.Save(&bill).Error; err != nil {
 			return err
 		}
@@ -2023,7 +2039,13 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	if counterpartyID != nil {
 		settlement.Status = models.SplitSettlementPending
 	}
-	if err := database.DB.Create(&settlement).Error; err != nil {
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&settlement).Error; err != nil {
+			return err
+		}
+		// Shares paid against stop following the group's roster.
+		return freezeSharedSplitsForSettlement(tx, settlement)
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
 		return
 	}
@@ -3660,6 +3682,24 @@ func validateEntrySplitReferences(userID uint, input *entrySplitInput) (gin.H, e
 		}
 	}
 
+	if input.SplitWithGroup {
+		// Splitting with whoever joins is the owner's call, because the shares
+		// it writes are debts in the owner's own namespace. The participants
+		// are worked out from the roster when the bill is written.
+		input.Participants = nil
+		if len(fields) > 0 || input.GroupID == nil {
+			return fields, nil
+		}
+		var group models.SplitGroup
+		if err := database.DB.First(&group, *input.GroupID).Error; err != nil {
+			return nil, err
+		}
+		if group.UserID != userID {
+			fields["split.split_with_group"] = "only the group's owner can split an expense with everyone who joins"
+		}
+		return fields, nil
+	}
+
 	for index := range input.Participants {
 		if input.Participants[index].FriendID == nil {
 			continue
@@ -3884,11 +3924,19 @@ func createEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *e
 			return err
 		}
 		if group.UserID == userID {
-			if _, err := createSplitGroupMembers(tx, userID, *groupID, friendIDs); err != nil {
+			added, err := createSplitGroupMembers(tx, userID, *groupID, friendIDs)
+			if err != nil {
 				return err
 			}
 			if err := syncSplitGroupMemberLinks(tx, *groupID); err != nil {
 				return err
+			}
+			// Somebody named here for the first time is now in the group, so
+			// its split-with-everyone expenses take them in too.
+			if len(added) > 0 {
+				if err := resplitGroupSharedBills(tx, *groupID); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -3909,6 +3957,8 @@ func createEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *e
 		Currency:    entry.Currency,
 		Date:        entry.Date,
 		Notes:       strings.TrimSpace(input.Notes),
+		// Validation only lets the group's owner ask for this.
+		SplitWithGroup: input.SplitWithGroup && groupID != nil,
 	}
 	copyEntryDetailsToSplitBill(&bill, entry)
 	if bill.Title == "" {
@@ -3934,8 +3984,18 @@ func createEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *e
 	} else {
 		return err
 	}
+	if bill.SplitWithGroup {
+		var group models.SplitGroup
+		if err := tx.First(&group, *bill.GroupID).Error; err != nil {
+			return err
+		}
+		return writeGroupShares(tx, bill, group)
+	}
 	for index := range participants {
 		participants[index].BillID = bill.ID
+	}
+	if len(participants) == 0 {
+		return nil
 	}
 	return tx.Create(&participants).Error
 }

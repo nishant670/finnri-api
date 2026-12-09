@@ -590,6 +590,11 @@ func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 		if err := tx.Create(&settlement).Error; err != nil {
 			return err
 		}
+		// It carries no group, but it paid off shares in the groups the two
+		// share; those stop following their rosters.
+		if err := freezeSharedSplitsForSettlement(tx, settlement); err != nil {
+			return err
+		}
 		// Guarded on status, so a double tap cannot record twice.
 		result := tx.Model(&models.SplitPaymentClaim{}).
 			Where("id = ? AND status = ?", claim.ID, models.SplitPaymentClaimPending).
