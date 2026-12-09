@@ -1700,7 +1700,8 @@ func (s *Server) updateEntry(c *gin.Context) {
 			for _, participant := range input.Split.Value.Participants {
 				totalShares += participant.ShareAmount
 			}
-			if totalShares > splitLimit {
+			// Split with the group: the server works out the shares.
+			if !input.Split.Value.SplitWithGroup && totalShares > splitLimit {
 				if splitLimit < amount {
 					splitFields["split.participants"] = "shares must not exceed the bill after the refund"
 				} else {

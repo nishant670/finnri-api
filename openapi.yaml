@@ -4310,7 +4310,7 @@ components:
             - type: "null"
     EntryLinkedSplitInput:
       type: object
-      required: [participants]
+      description: Send participants, or split_with_group with a group_id.
       additionalProperties: false
       properties:
         group_id:
@@ -4320,6 +4320,13 @@ components:
           type: string
         notes:
           type: string
+        split_with_group:
+          type: boolean
+          description: >-
+            Split equally with everyone in the group, now and as people join.
+            Group owner only; needs group_id. Participants are ignored and
+            worked out from the group's members, so a group nobody has joined
+            yet takes an expense with no shares.
         participants:
           type: array
           minItems: 1
@@ -6325,6 +6332,9 @@ components:
           format: date
         notes:
           type: string
+        split_with_group:
+          type: boolean
+          description: Split equally with everyone in the group; the shares are worked out again each time somebody is added, until the bill is edited by hand or somebody in the group settles up.
         participants:
           type: array
           items:
