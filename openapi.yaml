@@ -508,6 +508,33 @@ paths:
                 $ref: "#/components/schemas/TrackRecurringCandidatesResponse"
         "422":
           description: Invalid date range
+  /v1/first-week:
+    get:
+      summary: The first-week ritual's state for Home (B3)
+      description: >-
+        active, day (1-8), step (day1 log 3, day3 the leak, day7 the recap, or empty),
+        entries since signup and the target (3), the leak (kind owed, subscription or
+        category; text; amount), the recap on day 7+ (entries, spent, kept or null with
+        no earned income, leak, top category), and off. Inactive for accounts made
+        before FIRST_WEEK_SINCE or with the ritual switched off.
+      parameters:
+        - {in: query, name: tz, schema: {type: string}}
+      responses:
+        "200": {description: The state}
+  /v1/user/first-week:
+    put:
+      summary: Turn the first-week cards and pushes off or back on
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                off: {type: boolean}
+      responses:
+        "200": {description: The saved setting}
+        "400": {description: Missing off}
   /v1/user/upi-id:
     put:
       summary: Set or clear the user's own UPI ID, used in share links' Pay button (B5)
