@@ -2707,18 +2707,24 @@ func (s *Server) markCardPaidOff(c *gin.Context) {
 			c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "cannot be the card being paid"}})
 			return
 		}
-		if ok, err := userOwnsAccount(userID, *input.FromAccountID); err != nil {
+		// One read: it proves the account is the user's and gives its type, which
+		// decides the payment entry's mode.
+		var source models.Account
+		if err := database.DB.Select("type").
+			Where("id = ? AND user_id = ?", *input.FromAccountID, userID).
+			First(&source).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "account not found"}})
+				return
+			}
 			c.JSON(500, gin.H{"error": "failed_mark_card_paid_off"})
-			return
-		} else if !ok {
-			c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "account not found"}})
 			return
 		}
 		paidOn := strings.TrimSpace(input.PaidOn)
 		if paidOn == "" {
 			paidOn = truncateDate(timepkg.Now()).Format(apiDateLayout)
 		}
-		entry := newCardPaymentEntry(userID, input.FromAccountID, input.Amount, "INR", paidOn, input.Note)
+		entry := newCardPaymentEntry(userID, input.FromAccountID, accountTypeMode(source.Type), input.Amount, "INR", paidOn, input.Note)
 		paymentEntry = &entry
 	}
 

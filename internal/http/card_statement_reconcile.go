@@ -285,6 +285,7 @@ func syncUnitemizedEntry(statement *models.CardStatement, amount models.Money) e
 		Tag:      unitemizedTag,
 		Notes:    "Billed on your statement but not itemised in Finnri yet.",
 		Date:     statement.CycleEnd,
+		Mode:     cardMode,
 		// Deliberately on the card, so the cycle's own totals see it.
 		AccountID: &statement.AccountID,
 		UserID:    statement.UserID,

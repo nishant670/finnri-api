@@ -441,7 +441,7 @@ func (s *Server) recordCardStatementPayment(c *gin.Context) {
 			})
 			return
 		}
-		entry := newCardPaymentEntry(userID, input.FromAccountID, input.Amount, statement.Currency, paidOn, input.Note)
+		entry := newCardPaymentEntry(userID, input.FromAccountID, accountTypeMode(source.Type), input.Amount, statement.Currency, paidOn, input.Note)
 		if err := database.DB.Create(&entry).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_payment"})
 			return
@@ -471,7 +471,7 @@ func (s *Server) recordCardStatementPayment(c *gin.Context) {
 // spends are already in the ledger one by one, and counting the bill that
 // sums them would count them twice. Every spending rollup leaves it out (see
 // notCardPaymentClause); it is there so that account's balance stays right.
-func newCardPaymentEntry(userID uint, fromAccountID *uint, amount models.Money, currency, paidOn, note string) models.Entry {
+func newCardPaymentEntry(userID uint, fromAccountID *uint, mode string, amount models.Money, currency, paidOn, note string) models.Entry {
 	return models.Entry{
 		Title:       "Credit card payment",
 		Type:        "expense",
@@ -483,6 +483,7 @@ func newCardPaymentEntry(userID uint, fromAccountID *uint, amount models.Money, 
 		PurposeType: cardPaymentPurposeType,
 		Notes:       note,
 		Date:        paidOn,
+		Mode:        mode,
 		AccountID:   fromAccountID,
 		UserID:      userID,
 	}
