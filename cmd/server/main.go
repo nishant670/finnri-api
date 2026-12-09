@@ -41,6 +41,7 @@ func main() {
 	httpserver.StartEMIPayerAutomation(cfg)
 	httpserver.StartCardStatementAutomation(cfg)
 	httpserver.StartMonthlyReviewJob(cfg)
+	httpserver.StartFirstWeekJob(cfg)
 	r := httpserver.NewServer(cfg)
 	// No WriteTimeout: AI reads and uploads are bounded by their own
 	// per-request deadlines, and a blanket one would cut the slow ones short.

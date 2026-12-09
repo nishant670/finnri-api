@@ -24,6 +24,9 @@ const (
 	pushChannelReminders = "reminders"
 	pushChannelSplits    = "splits"
 	pushChannelUpdates   = "updates"
+	// First-week tips (B3): their own channel, so Android's notification
+	// settings can turn them off without touching anything else.
+	pushChannelTips = "tips"
 )
 
 // pushChannelFor picks the category from the notification type a push carries.
@@ -32,6 +35,8 @@ func pushChannelFor(data map[string]any) string {
 	switch {
 	case strings.HasPrefix(notificationType, "split."):
 		return pushChannelSplits
+	case strings.HasPrefix(notificationType, firstWeekNotificationPrefix):
+		return pushChannelTips
 	case notificationType == subscriptionAutopayNotificationType:
 		return pushChannelAutopay
 	case strings.HasPrefix(notificationType, "budget."),

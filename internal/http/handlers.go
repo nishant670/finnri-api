@@ -274,6 +274,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/quick-prompts/:id", s.deleteQuickPrompt)
 		authorized.PUT("/user", s.updateProfile)
 		authorized.PUT("/user/upi-id", s.updateUserUPIID)
+		authorized.PUT("/user/first-week", s.updateFirstWeekSetting)
+		authorized.GET("/first-week", s.getFirstWeek)
 		authorized.DELETE("/user", s.deleteUser)
 		authorized.POST("/auth/logout", s.authLogout)
 		authorized.POST("/auth/sessions/revoke-all", s.authRevokeAllSessions)
@@ -483,6 +485,8 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/user") ||
 		strings.HasPrefix(path, "/v1/insights") ||
 		strings.HasPrefix(path, "/v1/dashboard") ||
+		// The first-week state Home reads (B3).
+		strings.HasPrefix(path, "/v1/first-week") ||
 		// The dashboard hands the app recurring candidates, so the endpoints
 		// that answer for them belong to the same session-authenticated
 		// surface. Without this the static bearer gates them and every
@@ -2300,6 +2304,7 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			model any
 			name  string
 		}{
+			{&models.FirstWeekStep{}, "first week steps"},
 			{&models.SplitPaymentClaim{}, "split payment claims"},
 			{&models.SplitShareLink{}, "split share links"},
 			{&models.SplitSettlement{}, "split settlements"},
