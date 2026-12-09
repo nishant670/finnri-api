@@ -145,7 +145,15 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 		return
 	}
 	link := models.SplitShareLink{UserID: userID, FriendID: resolved, Token: token, ExpiresAt: now.Add(splitShareLinkLifetime)}
-	if err := database.DB.Create(&link).Error; err != nil {
+	// One live link per friend: an older one (under a week left) is turned off,
+	// so a friend can't hold two links and claim the same money on each.
+	err = database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := revokeSplitShareLinks(tx, userID, resolved, now); err != nil {
+			return err
+		}
+		return tx.Create(&link).Error
+	})
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"})
 		return
 	}
@@ -178,6 +186,39 @@ func (s *Server) revokeSplitShareLink(c *gin.Context) {
 }
 
 // --- the public page ---------------------------------------------------------
+
+const (
+	// "I've paid" taps a friend can send per day. Each one notifies the owner,
+	// so claim → dismiss → claim must not become a way to spam them.
+	splitShareClaimsPerDay = 3
+	// Per link, not per address: the web page reaches the API through
+	// finnri.app's own server, so every visitor shares its address. A token is
+	// 192 random bits, so limiting each one is what stops a single link being
+	// hammered, and guessing other tokens is not a thing to rate-limit.
+	splitShareTokenRPS   = 2
+	splitShareTokenBurst = 10
+)
+
+// splitShareTokenRateLimit limits requests per share token.
+func splitShareTokenRateLimit() gin.HandlerFunc {
+	limiter := newMemoryRateLimiter(splitShareTokenRPS, splitShareTokenBurst)
+	return func(c *gin.Context) {
+		ok, retryAfter := limiter.allow("split-share:" + c.Param("token"))
+		if !ok {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "rate_limited"})
+			return
+		}
+		c.Next()
+	}
+}
+
+// splitShareHeaders: nothing about a balance is cached or indexed, whatever
+// the answer.
+func splitShareHeaders(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Robots-Tag", "noindex, nofollow")
+}
 
 type splitShareItem struct {
 	Title     string       `json:"title"`
@@ -212,31 +253,58 @@ func firstName(name string) string {
 	return strings.Fields(name)[0]
 }
 
-// loadSplitShareLink finds a link that still works. It answers the request
-// itself when it does not: 404 for a token that never existed, 410 for one
-// revoked, expired or pointing at a friend since removed.
-func loadSplitShareLink(c *gin.Context) (models.SplitShareLink, models.SplitFriend, bool) {
-	var link models.SplitShareLink
+// splitShareView is a link that can still be read, with the friend it points
+// at today (after any merge) and what that friend owes now.
+type splitShareView struct {
+	link   models.SplitShareLink
+	friend models.SplitFriend
+	owed   models.Money
+}
+
+// loadSplitShareLink answers the request itself when the link can't be read:
+// 404 for a token that never existed; 410 for one past its expiry, whose
+// friend is gone, or that was turned off while money is still owed. A link
+// turned off because the balance was settled still reads, as "settled".
+func loadSplitShareLink(c *gin.Context) (splitShareView, bool) {
+	var view splitShareView
 	token := strings.TrimSpace(c.Param("token"))
 	if token == "" || len(token) > 64 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "share_link_not_found"})
-		return link, models.SplitFriend{}, false
+		return view, false
 	}
-	if err := database.DB.Where("token = ?", token).First(&link).Error; err != nil {
+	if err := database.DB.Where("token = ?", token).First(&view.link).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "share_link_not_found"})
 		} else {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
 		}
-		return link, models.SplitFriend{}, false
+		return view, false
 	}
-	var friend models.SplitFriend
-	err := database.DB.Where("id = ? AND user_id = ?", link.FriendID, link.UserID).First(&friend).Error
-	if link.RevokedAt != nil || !time.Now().Before(link.ExpiresAt) || err != nil || friend.Archived {
+	gone := func() (splitShareView, bool) {
 		c.JSON(http.StatusGone, gin.H{"error": "share_link_expired"})
-		return link, models.SplitFriend{}, false
+		return view, false
 	}
-	return link, friend, true
+	if !time.Now().Before(view.link.ExpiresAt) {
+		return gone()
+	}
+	// A friend merged into another since the link was sent: follow the merge,
+	// so the link keeps working for the same person.
+	friendID, err := resolveMergedSplitFriendID(database.DB, view.link.UserID, view.link.FriendID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
+		return view, false
+	}
+	if err := database.DB.Where("id = ? AND user_id = ?", friendID, view.link.UserID).First(&view.friend).Error; err != nil || view.friend.Archived {
+		return gone()
+	}
+	if view.owed, err = friendOwesOwner(database.DB, view.link.UserID, view.friend.ID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
+		return view, false
+	}
+	if view.link.RevokedAt != nil && view.owed > 0 {
+		return gone()
+	}
+	return view, true
 }
 
 // friendOwesOwner is what the friend owes the link's owner right now, from
@@ -286,58 +354,61 @@ func recentSplitShareItems(db *gorm.DB, ownerID, friendID uint) ([]splitShareIte
 	return items, nil
 }
 
+func pendingSplitPaymentClaim(db *gorm.DB, ownerID, friendID uint) (models.SplitPaymentClaim, bool) {
+	var claim models.SplitPaymentClaim
+	err := db.Where("user_id = ? AND friend_id = ? AND status = ?", ownerID, friendID, models.SplitPaymentClaimPending).
+		First(&claim).Error
+	return claim, err == nil
+}
+
 func (s *Server) getSplitSharePage(c *gin.Context) {
-	link, friend, ok := loadSplitShareLink(c)
+	splitShareHeaders(c)
+	view, ok := loadSplitShareLink(c)
 	if !ok {
 		return
 	}
 	var owner models.User
-	if err := database.DB.First(&owner, link.UserID).Error; err != nil {
+	if err := database.DB.First(&owner, view.link.UserID).Error; err != nil {
 		c.JSON(http.StatusGone, gin.H{"error": "share_link_expired"})
-		return
-	}
-	owed, err := friendOwesOwner(database.DB, link.UserID, friend.ID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
 		return
 	}
 	response := splitSharePageResponse{
 		State:      splitShareStateOpen,
 		OwnerName:  firstName(owner.Username),
-		FriendName: firstName(friend.Name),
-		Amount:     owed,
+		FriendName: firstName(view.friend.Name),
+		Amount:     view.owed,
 		Currency:   "INR",
 		Items:      []splitShareItem{},
-		ExpiresAt:  link.ExpiresAt,
+		ExpiresAt:  view.link.ExpiresAt,
 	}
-	if owed <= 0 {
-		// Settled: the page says so, and the link stops working from here on.
-		_ = revokeSplitShareLinks(database.DB, link.UserID, friend.ID, time.Now())
+	if view.owed <= 0 {
+		// Settled: the page says so (and keeps saying so), with nothing to pay
+		// and no list. The link can't be used to pay or claim again.
+		if view.link.RevokedAt == nil {
+			_ = revokeSplitShareLinks(database.DB, view.link.UserID, view.link.FriendID, time.Now())
+		}
 		response.State = splitShareStateSettled
 		response.Amount = 0
 		c.JSON(http.StatusOK, response)
 		return
 	}
 	response.UPIID = owner.UPIID
-	if response.Items, err = recentSplitShareItems(database.DB, link.UserID, friend.ID); err != nil {
+	var err error
+	if response.Items, err = recentSplitShareItems(database.DB, view.link.UserID, view.friend.ID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
 		return
 	}
-	var pending int64
-	database.DB.Model(&models.SplitPaymentClaim{}).
-		Where("share_link_id = ? AND status = ?", link.ID, models.SplitPaymentClaimPending).
-		Count(&pending)
-	response.ClaimPending = pending > 0
-	c.Header("Cache-Control", "no-store")
-	c.Header("X-Robots-Tag", "noindex")
+	_, response.ClaimPending = pendingSplitPaymentClaim(database.DB, view.link.UserID, view.friend.ID)
 	c.JSON(http.StatusOK, response)
 }
 
 // claimSplitSharePayment is "I've paid" on the page. It writes a pending
 // claim for the owner to record or dismiss; nothing moves until they do.
-// A second tap while one is waiting answers with the same claim.
+// One claim waits per friend (across all their links); a second tap answers
+// with it, and at most three a day reach the owner.
 func (s *Server) claimSplitSharePayment(c *gin.Context) {
-	link, friend, ok := loadSplitShareLink(c)
+	splitShareHeaders(c)
+	view, ok := loadSplitShareLink(c)
 	if !ok {
 		return
 	}
@@ -350,18 +421,13 @@ func (s *Server) claimSplitSharePayment(c *gin.Context) {
 			return
 		}
 	}
-	owed, err := friendOwesOwner(database.DB, link.UserID, friend.ID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
-		return
-	}
-	if owed <= 0 {
+	if view.owed <= 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "share_already_settled"})
 		return
 	}
-	amount := owed
+	amount := view.owed
 	if payload.Amount != nil {
-		if *payload.Amount <= 0 || *payload.Amount > owed {
+		if *payload.Amount <= 0 || *payload.Amount > view.owed {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{
 				"error":  "invalid_amount",
 				"fields": gin.H{"amount": "must be more than 0 and at most what is owed"},
@@ -371,25 +437,29 @@ func (s *Server) claimSplitSharePayment(c *gin.Context) {
 		amount = *payload.Amount
 	}
 
-	var existing models.SplitPaymentClaim
-	if err := database.DB.Where("share_link_id = ? AND status = ?", link.ID, models.SplitPaymentClaimPending).
-		First(&existing).Error; err == nil {
+	if existing, found := pendingSplitPaymentClaim(database.DB, view.link.UserID, view.friend.ID); found {
 		c.JSON(http.StatusOK, gin.H{"status": existing.Status, "amount": existing.Amount})
+		return
+	}
+	var today int64
+	database.DB.Model(&models.SplitPaymentClaim{}).
+		Where("user_id = ? AND friend_id = ? AND created_at > ?", view.link.UserID, view.friend.ID, time.Now().Add(-24*time.Hour)).
+		Count(&today)
+	if today >= splitShareClaimsPerDay {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too_many_claims"})
 		return
 	}
 
 	claim := models.SplitPaymentClaim{
-		UserID:      link.UserID,
-		FriendID:    friend.ID,
-		ShareLinkID: link.ID,
+		UserID:      view.link.UserID,
+		FriendID:    view.friend.ID,
+		ShareLinkID: view.link.ID,
 		Amount:      amount,
 		Status:      models.SplitPaymentClaimPending,
 	}
 	if err := database.DB.Create(&claim).Error; err != nil {
 		// The partial unique index: a second tap raced the first.
-		var raced models.SplitPaymentClaim
-		if lookupErr := database.DB.Where("share_link_id = ? AND status = ?", link.ID, models.SplitPaymentClaimPending).
-			First(&raced).Error; lookupErr == nil {
+		if raced, found := pendingSplitPaymentClaim(database.DB, view.link.UserID, view.friend.ID); found {
 			c.JSON(http.StatusOK, gin.H{"status": raced.Status, "amount": raced.Amount})
 			return
 		}
@@ -397,10 +467,10 @@ func (s *Server) claimSplitSharePayment(c *gin.Context) {
 		return
 	}
 	_ = createNotification(
-		link.UserID,
+		view.link.UserID,
 		splitPaymentClaimNotification,
-		fmt.Sprintf("%s says they paid you", friend.Name),
-		fmt.Sprintf("%s says they paid you %s by UPI. Record it once you see the money.", friend.Name, rupeesForCopy(amount)),
+		fmt.Sprintf("%s says they paid you", view.friend.Name),
+		fmt.Sprintf("%s says they paid you %s by UPI. Record it once you see the money.", view.friend.Name, rupeesForCopy(amount)),
 		"/split/payment-claims",
 	)
 	c.JSON(http.StatusCreated, gin.H{"status": claim.Status, "amount": claim.Amount})
@@ -416,20 +486,14 @@ func (s *Server) listSplitPaymentClaims(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_payment_claims"})
 		return
 	}
-	friendIDs := make([]uint, 0, len(claims))
-	for _, claim := range claims {
-		friendIDs = append(friendIDs, claim.FriendID)
-	}
-	friends := map[uint]models.SplitFriend{}
-	if len(friendIDs) > 0 {
-		var rows []models.SplitFriend
-		database.DB.Where("id IN ? AND user_id = ?", friendIDs, userID).Find(&rows)
-		for _, friend := range rows {
-			friends[friend.ID] = friend
-		}
-	}
 	for i := range claims {
-		if friend, ok := friends[claims[i].FriendID]; ok {
+		// Named as the friend is today, after any merge.
+		friendID, err := resolveMergedSplitFriendID(database.DB, userID, claims[i].FriendID)
+		if err != nil {
+			continue
+		}
+		var friend models.SplitFriend
+		if database.DB.Where("id = ? AND user_id = ?", friendID, userID).First(&friend).Error == nil {
 			claims[i].Friend = &friend
 		}
 	}
@@ -461,24 +525,51 @@ func decideSplitPaymentClaim(c *gin.Context) (models.SplitPaymentClaim, bool) {
 	return claim, true
 }
 
+var (
+	errPaymentClaimDecided    = errors.New("payment claim already decided")
+	errPaymentClaimNothingDue = errors.New("nothing is owed any more")
+)
+
 // recordSplitPaymentClaim turns a claim into a settlement: friend paid user,
-// by UPI, confirmed (the friend said so themselves).
+// by UPI, confirmed (the friend said so themselves). It never records more
+// than is owed at that moment: a payment logged by hand since the claim, or a
+// merge, can have made the claim bigger than the balance.
 func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 	claim, ok := decideSplitPaymentClaim(c)
 	if !ok {
 		return
 	}
+	friendID, err := resolveMergedSplitFriendID(database.DB, claim.UserID, claim.FriendID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		return
+	}
+	if owns, err := userOwnsActiveSplitFriend(claim.UserID, friendID); err != nil || !owns {
+		c.JSON(http.StatusConflict, gin.H{"error": "payment_claim_friend_gone"})
+		return
+	}
 	now := time.Now()
 	var settlement models.SplitSettlement
-	err := database.DB.Transaction(func(tx *gorm.DB) error {
-		counterpartyID, err := splitSettlementCounterparty(tx, claim.UserID, claim.FriendID)
+	err = database.DB.Transaction(func(tx *gorm.DB) error {
+		owed, err := friendOwesOwner(tx, claim.UserID, friendID)
+		if err != nil {
+			return err
+		}
+		if owed <= 0 {
+			return errPaymentClaimNothingDue
+		}
+		amount := claim.Amount
+		if amount > owed {
+			amount = owed
+		}
+		counterpartyID, err := splitSettlementCounterparty(tx, claim.UserID, friendID)
 		if err != nil {
 			return err
 		}
 		settlement = models.SplitSettlement{
 			UserID:             claim.UserID,
-			FriendID:           claim.FriendID,
-			Amount:             claim.Amount,
+			FriendID:           friendID,
+			Amount:             amount,
 			Direction:          settlementDirectionFriendPaidUser,
 			Date:               todayIn("Asia/Kolkata"),
 			Notes:              "Paid by UPI (said on the Finnri link)",
@@ -506,22 +597,27 @@ func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 		}
 		return nil
 	})
-	if errors.Is(err, errPaymentClaimDecided) {
+	switch {
+	case errors.Is(err, errPaymentClaimDecided):
 		c.JSON(http.StatusConflict, gin.H{"error": "payment_claim_already_decided"})
 		return
-	}
-	if err != nil {
+	case errors.Is(err, errPaymentClaimNothingDue):
+		// Paid some other way since: the claim has nothing left to record.
+		database.DB.Model(&models.SplitPaymentClaim{}).
+			Where("id = ? AND status = ?", claim.ID, models.SplitPaymentClaimPending).
+			Updates(map[string]any{"status": models.SplitPaymentClaimDismissed, "responded_at": now})
+		c.JSON(http.StatusConflict, gin.H{"error": "payment_claim_nothing_owed"})
+		return
+	case err != nil:
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_payment_claim"})
 		return
 	}
-	if owed, err := friendOwesOwner(database.DB, claim.UserID, claim.FriendID); err == nil && owed <= 0 {
-		_ = revokeSplitShareLinks(database.DB, claim.UserID, claim.FriendID, now)
+	if owed, err := friendOwesOwner(database.DB, claim.UserID, friendID); err == nil && owed <= 0 {
+		_ = revokeSplitShareLinks(database.DB, claim.UserID, friendID, now)
 	}
 	_ = database.DB.Preload("Friend").First(&settlement, settlement.ID).Error
 	c.JSON(http.StatusCreated, settlement)
 }
-
-var errPaymentClaimDecided = errors.New("payment claim already decided")
 
 func (s *Server) dismissSplitPaymentClaim(c *gin.Context) {
 	claim, ok := decideSplitPaymentClaim(c)

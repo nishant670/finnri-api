@@ -180,8 +180,19 @@ func TestShareLinkStopsWorking(t *testing.T) {
 	if page.State != splitShareStateSettled || page.UPIID != "" || len(page.Items) != 0 {
 		t.Fatalf("settled page: %+v", page)
 	}
+	// It keeps saying "settled" (not "expired") to a friend who opens it again,
+	// and it can no longer take a claim.
+	again := performJSONRequest[splitSharePageResponse](t, f.router, http.MethodGet, "/v1/split/share/"+link.Token, "", nil, http.StatusOK)
+	if again.State != splitShareStateSettled {
+		t.Fatalf("settled link on a second visit: %+v", again)
+	}
+	if response := performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", nil); response.Code != http.StatusConflict {
+		t.Fatalf("claim on a settled link: %d", response.Code)
+	}
+	// New money owed later doesn't bring the old, turned-off link back.
+	f.bill(t, "Popcorn", "2026-12-06", "100.00")
 	if response := performRawRequest(t, f.router, http.MethodGet, "/v1/split/share/"+link.Token, "", nil); response.Code != http.StatusGone {
-		t.Fatalf("settled link still works: %d", response.Code)
+		t.Fatalf("turned-off link with money owed again: %d", response.Code)
 	}
 }
 
@@ -249,9 +260,9 @@ func TestIvePaidClaimIsRecordedOnlyByTheOwner(t *testing.T) {
 	if owed != 0 {
 		t.Fatalf("still owed %s", owed)
 	}
-	// Settled in full, so the link is off.
-	if response := performRawRequest(t, f.router, http.MethodGet, "/v1/split/share/"+link.Token, "", nil); response.Code != http.StatusGone {
-		t.Fatalf("link after full payment: %d", response.Code)
+	// Settled in full: the link now only says so.
+	if page := performJSONRequest[splitSharePageResponse](t, f.router, http.MethodGet, "/v1/split/share/"+link.Token, "", nil, http.StatusOK); page.State != splitShareStateSettled {
+		t.Fatalf("link after full payment: %+v", page)
 	}
 }
 
@@ -289,5 +300,123 @@ func TestPaymentClaimStatusesAreTheCheckList(t *testing.T) {
 	}
 	if !strings.HasPrefix(splitPaymentClaimNotification, "split.") || len(splitPaymentClaimNotification) > 40 {
 		t.Fatalf("notification type %q must be a split type", splitPaymentClaimNotification)
+	}
+}
+
+func TestANewLinkTurnsTheOldOneOff(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Rent share", "2026-12-01", "1500.00")
+	old := f.link(t)
+	// Under a week left: Remind mints a new link and the old one stops.
+	database.DB.Model(&models.SplitShareLink{}).Where("token = ?", old.Token).Update("expires_at", time.Now().Add(3*24*time.Hour))
+	fresh := f.link(t)
+	if fresh.Token == old.Token {
+		t.Fatal("expected a new link")
+	}
+	if response := performRawRequest(t, f.router, http.MethodGet, "/v1/split/share/"+old.Token, "", nil); response.Code != http.StatusGone {
+		t.Fatalf("old link still open: %d", response.Code)
+	}
+}
+
+func TestOnlyOneClaimWaitsPerFriend(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Rent share", "2026-12-01", "1500.00")
+	first := f.link(t)
+	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+first.Token+"/paid", "", nil)
+	// Even through a second link (made after the first was turned off by hand
+	// and a new one sent), the friend has one waiting claim.
+	performRawRequest(t, f.router, http.MethodDelete, "/v1/split/friends/"+uintString(f.friend.ID)+"/share-link", f.token, nil)
+	second := f.link(t)
+	if response := performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+second.Token+"/paid", "", nil); response.Code != http.StatusOK {
+		t.Fatalf("second claim through a new link: %d", response.Code)
+	}
+	var pending int64
+	database.DB.Model(&models.SplitPaymentClaim{}).Where("status = ?", models.SplitPaymentClaimPending).Count(&pending)
+	if pending != 1 {
+		t.Fatalf("%d pending claims for one friend", pending)
+	}
+}
+
+func TestRecordingNeverPaysMoreThanIsOwed(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Rent share", "2026-12-01", "1500.00")
+	link := f.link(t)
+	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", nil)
+	// The owner logs ₹1,000 by hand before seeing the claim.
+	performJSONRequest[models.SplitSettlement](t, f.router, http.MethodPost, "/v1/split/settlements", f.token,
+		map[string]any{"friend_id": f.friend.ID, "amount": "1000.00", "direction": settlementDirectionFriendPaidUser, "date": "2026-12-05"},
+		http.StatusCreated)
+	claims := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK)
+	settlement := performJSONRequest[models.SplitSettlement](t, f.router, http.MethodPost,
+		"/v1/split/payment-claims/"+uintString(claims[0].ID)+"/record", f.token, nil, http.StatusCreated)
+	if settlement.Amount != rupees(500) {
+		t.Fatalf("recorded %s, want only the ₹500 still owed", settlement.Amount)
+	}
+	if owed, _ := friendOwesOwner(database.DB, f.user.ID, f.friend.ID); owed != 0 {
+		t.Fatalf("balance %s, want 0 (never negative)", owed)
+	}
+}
+
+func TestRecordingWhenNothingIsOwedIsRefused(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Snacks", "2026-12-01", "200.00")
+	link := f.link(t)
+	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", nil)
+	performJSONRequest[models.SplitSettlement](t, f.router, http.MethodPost, "/v1/split/settlements", f.token,
+		map[string]any{"friend_id": f.friend.ID, "amount": "200.00", "direction": settlementDirectionFriendPaidUser, "date": "2026-12-05"},
+		http.StatusCreated)
+	claims := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK)
+	if response := performRawRequest(t, f.router, http.MethodPost, "/v1/split/payment-claims/"+uintString(claims[0].ID)+"/record", f.token, nil); response.Code != http.StatusConflict {
+		t.Fatalf("recorded with nothing owed: %d", response.Code)
+	}
+	if left := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK); len(left) != 0 {
+		t.Fatal("the stale claim is still waiting")
+	}
+}
+
+func TestLinkAndClaimFollowAFriendMerge(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Rent share", "2026-12-01", "1500.00")
+	link := f.link(t)
+	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", strings.NewReader(`{"amount":"500.00"}`))
+	twin := performJSONRequest[models.SplitFriend](t, f.router, http.MethodPost, "/v1/split/friends", f.token,
+		map[string]any{"name": "Rahul S"}, http.StatusCreated)
+	performRawRequest(t, f.router, http.MethodPost,
+		"/v1/split/friends/"+uintString(f.friend.ID)+"/merge-into/"+uintString(twin.ID), f.token, nil)
+
+	page := performJSONRequest[splitSharePageResponse](t, f.router, http.MethodGet, "/v1/split/share/"+link.Token, "", nil, http.StatusOK)
+	if page.State != splitShareStateOpen || page.Amount != rupees(1500) {
+		t.Fatalf("link after merge: %+v", page)
+	}
+	claims := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK)
+	if len(claims) != 1 || claims[0].Friend == nil || claims[0].Friend.ID != twin.ID {
+		t.Fatalf("claim after merge: %+v", claims)
+	}
+	performJSONRequest[models.SplitSettlement](t, f.router, http.MethodPost,
+		"/v1/split/payment-claims/"+uintString(claims[0].ID)+"/record", f.token, nil, http.StatusCreated)
+	if owed, _ := friendOwesOwner(database.DB, f.user.ID, twin.ID); owed != rupees(1000) {
+		t.Fatalf("surviving friend owes %s, want ₹1,000", owed)
+	}
+}
+
+func TestClaimsAreCappedPerDay(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Rent share", "2026-12-01", "1500.00")
+	link := f.link(t)
+	for i := 0; i < splitShareClaimsPerDay; i++ {
+		performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", nil)
+		claims := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK)
+		performRawRequest(t, f.router, http.MethodPost, "/v1/split/payment-claims/"+uintString(claims[0].ID)+"/dismiss", f.token, nil)
+	}
+	if response := performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", nil); response.Code != http.StatusTooManyRequests {
+		t.Fatalf("claim past the daily cap: %d", response.Code)
+	}
+}
+
+func TestShareAnswersAreNeverCached(t *testing.T) {
+	f := newShareFixture(t)
+	response := performRawRequest(t, f.router, http.MethodGet, "/v1/split/share/nope", "", nil)
+	if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("X-Robots-Tag") == "" {
+		t.Fatalf("404 headers: %v", response.Header())
 	}
 }

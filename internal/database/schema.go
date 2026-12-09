@@ -1273,8 +1273,8 @@ func runtimeSchemaStatements() []string {
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_split_payment_claims_user_status ON split_payment_claims (user_id, status)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_payment_claims_one_pending
-			ON split_payment_claims (share_link_id) WHERE status = 'pending'`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_payment_claims_one_pending_friend
+			ON split_payment_claims (user_id, friend_id) WHERE status = 'pending'`,
 		`ALTER TABLE split_payment_claims
 			DROP CONSTRAINT IF EXISTS split_payment_claims_status_check`,
 		`ALTER TABLE split_payment_claims

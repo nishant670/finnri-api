@@ -151,7 +151,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	// /settle page for someone without an account: it exposes one balance
 	// between two people, the recent shared expenses behind it and the
 	// owner's UPI ID for the Pay button, and stops working once settled.
-	splitShareLimit := rateLimit(cfg, "split-share")
+	splitShareLimit := splitShareTokenRateLimit()
 	r.GET("/v1/split/share/:token", jsonRequestLimits(cfg), splitShareLimit, s.getSplitSharePage)
 	r.POST("/v1/split/share/:token/paid", jsonRequestLimits(cfg), splitShareLimit, s.claimSplitSharePayment)
 
