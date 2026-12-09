@@ -29,6 +29,12 @@ type DashboardPeriod struct {
 type DashboardSummary struct {
 	TotalSpent  float64 `json:"total_spent"`
 	TotalIncome float64 `json:"total_income"`
+	// TotalEarned is TotalIncome without money that came back rather than
+	// money earned: refunds received (category Refund) and credit lines
+	// imported from a card statement (cashback, reversals). "Kept so far"
+	// reads it to tell "no income logged" from "income logged", so a ₹300
+	// cashback in a month with no salary no longer reads as income.
+	TotalEarned float64 `json:"total_earned"`
 	// TotalInvested is what went into investments in the window (SIPs and
 	// anything tagged Investment). Not in TotalSpent; MoneyOut is both.
 	TotalInvested    float64 `json:"total_invested"`
@@ -447,8 +453,21 @@ func largestExpenseFrom(entry models.Entry) *DashboardLargestExpense {
 type dashboardSummaryRow struct {
 	TotalSpent       float64
 	TotalIncome      float64
+	TotalEarned      float64
 	TransactionCount int
 	ExpenseCount     int
+}
+
+// earnedIncomeCondition is the SQL twin of isEarnedIncome.
+const earnedIncomeCondition = "LOWER(type) = 'income' AND LOWER(TRIM(COALESCE(category, ''))) <> 'refund'" +
+	" AND COALESCE(source, '') <> '" + models.EntrySourceStatement + "'"
+
+// isEarnedIncome reports whether an entry is income the user earned, as
+// opposed to a refund received or a card-statement credit line.
+func isEarnedIncome(entry models.Entry) bool {
+	return strings.EqualFold(entry.Type, "income") &&
+		!strings.EqualFold(strings.TrimSpace(entry.Category), "refund") &&
+		entry.Source != models.EntrySourceStatement
 }
 
 func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, error) {
@@ -456,6 +475,7 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	err := database.DB.Model(&models.Entry{}).
 		Select(`COALESCE(SUM(CASE WHEN LOWER(type) = 'expense' THEN amount ELSE 0 END), 0) AS total_spent,
 			COALESCE(SUM(CASE WHEN LOWER(type) = 'income' THEN amount ELSE 0 END), 0) AS total_income,
+			COALESCE(SUM(CASE WHEN `+earnedIncomeCondition+` THEN amount ELSE 0 END), 0) AS total_earned,
 			COUNT(*) AS transaction_count,
 			COUNT(CASE WHEN LOWER(type) = 'expense' THEN 1 END) AS expense_count`).
 		Where("user_id = ? AND date >= ? AND date <= ?"+spendingRollupClause+"", userID, start, end).
@@ -480,6 +500,7 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	return DashboardSummary{
 		TotalSpent:               row.TotalSpent,
 		TotalIncome:              row.TotalIncome,
+		TotalEarned:              row.TotalEarned,
 		TotalInvested:            invested.Total,
 		MoneyOut:                 row.TotalSpent + invested.Total,
 		TransactionCount:         row.TransactionCount,
@@ -808,6 +829,9 @@ func buildDashboard(entries []models.Entry, dateRange dashboardRange) DashboardR
 		amount := entry.Amount.Float64()
 		if strings.EqualFold(entry.Type, "income") {
 			response.Summary.TotalIncome += amount
+			if isEarnedIncome(entry) {
+				response.Summary.TotalEarned += amount
+			}
 			continue
 		}
 		if !strings.EqualFold(entry.Type, "expense") {
