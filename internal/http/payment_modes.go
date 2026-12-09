@@ -1,6 +1,10 @@
 package http
 
-import "strings"
+import (
+	"strings"
+
+	"finnri/internal/models"
+)
 
 // Canonical payment modes. The single source of truth for what may be saved on
 // an entry and what may be filtered on.
@@ -71,20 +75,20 @@ func modeMessage() string {
 // level reporting. "other" cannot be inferred honestly and must include an
 // explicit canonical mode in the request.
 func paymentModeForAccountType(accountType string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(accountType)) {
-	case "cash":
-		return "Cash", true
-	case "bank", "debit_card":
-		return "Bank Account", true
-	case "upi":
-		return "UPI", true
-	case "credit_card":
-		return "Credit Card", true
-	case "wallet":
-		return "Wallets", true
-	default:
-		return "", false
-	}
+	mode, ok := models.AccountTypePaymentModes[strings.ToLower(strings.TrimSpace(accountType))]
+	return mode, ok
+}
+
+// cardMode is the mode of every entry the server writes onto a credit card
+// itself: EMI instalments, statement lines and the unitemized remainder.
+const cardMode = "Credit Card"
+
+// accountTypeMode is paymentModeForAccountType for entries the server writes
+// itself, where there is no request to send an explicit mode: an account whose
+// type says nothing ("other") stays blank rather than guessing.
+func accountTypeMode(accountType string) string {
+	mode, _ := paymentModeForAccountType(accountType)
+	return mode
 }
 
 func resolveEntryMode(mode, accountType string) (string, bool) {

@@ -3,6 +3,8 @@ package database
 import (
 	"strings"
 	"testing"
+
+	"finnri/internal/models"
 )
 
 func TestRuntimeSchemaIncludesDataIntegrityConstraints(t *testing.T) {
@@ -181,5 +183,28 @@ func TestPaymentForeignKeysLetTheUserGo(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("runtime schema must include %q", want)
 		}
+	}
+}
+
+// Server-written entries on an account take the account's mode (0088): every
+// type the HTTP layer maps is in the backfill, and it runs once.
+func TestRuntimeSchemaBackfillsServerEntryModes(t *testing.T) {
+	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	wants := []string{
+		"UPDATE entries SET mode = CASE accounts.type",
+		"COALESCE(entries.mode, '') = ''",
+		"WHERE name = '0088_backfill_server_entry_modes'",
+		"INSERT INTO schema_repairs (name) VALUES ('0088_backfill_server_entry_modes')",
+	}
+	for accountType, mode := range models.AccountTypePaymentModes {
+		wants = append(wants, "WHEN '"+accountType+"' THEN '"+mode+"'")
+	}
+	for _, want := range wants {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("runtime schema is missing %q", want)
+		}
+	}
+	if strings.Contains(backfillServerEntryModesStatement(), "'other'") {
+		t.Fatal("an \"other\" account implies no mode and must not be backfilled")
 	}
 }

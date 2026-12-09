@@ -1,6 +1,7 @@
 package database
 
 import (
+	"sort"
 	"strings"
 
 	"finnri/internal/models"
@@ -177,6 +178,35 @@ func sqlList(values []string) string {
 		quoted[index] = "'" + value + "'"
 	}
 	return "(" + strings.Join(quoted, ", ") + ")"
+}
+
+// backfillServerEntryModesStatement is migration 0088, built from
+// models.AccountTypePaymentModes so the backfill and the HTTP layer agree.
+func backfillServerEntryModesStatement() string {
+	types := make([]string, 0, len(models.AccountTypePaymentModes))
+	for accountType := range models.AccountTypePaymentModes {
+		types = append(types, accountType)
+	}
+	sort.Strings(types)
+	var cases strings.Builder
+	for _, accountType := range types {
+		cases.WriteString("\n\t\t\t\t\tWHEN '" + accountType + "' THEN '" +
+			models.AccountTypePaymentModes[accountType] + "'")
+	}
+	return `DO $$
+		BEGIN
+			IF EXISTS (SELECT 1 FROM schema_repairs WHERE name = '0088_backfill_server_entry_modes') THEN
+				RETURN;
+			END IF;
+			UPDATE entries SET mode = CASE accounts.type` + cases.String() + `
+				END
+				FROM accounts
+				WHERE entries.account_id = accounts.id
+					AND COALESCE(entries.mode, '') = ''
+					AND accounts.type IN ` + sqlList(types) + `;
+			INSERT INTO schema_repairs (name) VALUES ('0088_backfill_server_entry_modes');
+		END
+		$$`
 }
 
 func EnsureRuntimeSchema() error {
@@ -2070,6 +2100,12 @@ func runtimeSchemaStatements() []string {
 				AND o.status IN ('confirmed', 'reverted')
 				AND (notifications.id = o.notification_id
 					OR notifications.action_url = '/subscription-occurrences/' || o.id)`,
+		// See migrations/0088_backfill_server_entry_modes.sql. Entries the server
+		// wrote onto an account (card EMIs, statement lines, card-bill payments)
+		// had no mode; they take the one their account implies. Once only: a
+		// builder that forgets the mode again should show up, not be quietly
+		// filled on the next deploy.
+		backfillServerEntryModesStatement(),
 		// See migrations/0079_tag_test_users.sql. Accounts that are not real
 		// customers stay usable but drop out of the admin console's numbers.
 		`ALTER TABLE users
