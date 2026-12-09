@@ -19,6 +19,9 @@ type SplitFriend struct {
 	Phone           string `json:"phone"`
 	PhoneNormalized string `gorm:"type:varchar(10);index" json:"phone_normalized,omitempty"`
 	Archived        bool   `gorm:"not null;default:false" json:"archived"`
+	// UPIID is the friend's UPI ID, when the user saved one, so "Settle up"
+	// can open the user's UPI app to pay them (B5). Optional.
+	UPIID string `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"upi_id"`
 	// Set when the person behind this friend row has their own Finnri account.
 	// A friend row belongs to whoever wrote it, so this is the only link that
 	// lets a shared group say "this member is you" to the right viewer.

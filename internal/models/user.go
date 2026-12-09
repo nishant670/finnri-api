@@ -25,12 +25,15 @@ type User struct {
 	// that guest's records at any later time, and it was stored here in the
 	// clear. Empty for accounts, and for guests whose app has not sent a
 	// secret yet.
-	GuestSecretHash     string     `gorm:"type:char(64);not null;default:'';index" json:"-"`
-	PinHash             string     `json:"-"`                                       // Bcrypt hash, hidden from JSON
-	BiometricsEnabled   bool       `gorm:"default:false" json:"biometrics_enabled"` // User preference
-	IsGuest             bool       `gorm:"default:false" json:"is_guest"`
-	Username            string     `gorm:"uniqueIndex" json:"username"` // Unique username
-	ProfileImage        string     `json:"profile_image"`
+	GuestSecretHash   string `gorm:"type:char(64);not null;default:'';index" json:"-"`
+	PinHash           string `json:"-"`                                       // Bcrypt hash, hidden from JSON
+	BiometricsEnabled bool   `gorm:"default:false" json:"biometrics_enabled"` // User preference
+	IsGuest           bool   `gorm:"default:false" json:"is_guest"`
+	Username          string `gorm:"uniqueIndex" json:"username"` // Unique username
+	ProfileImage      string `json:"profile_image"`
+	// UPIID is where friends pay this person back (B5): a share link's
+	// "Pay by UPI" button carries it. Optional; empty when not set.
+	UPIID               string     `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"upi_id"`
 	FailedLoginAttempts int        `gorm:"default:0" json:"-"`
 	LoginLockedUntil    *time.Time `gorm:"index" json:"-"`
 	ConvertedAt         *time.Time `gorm:"index" json:"converted_at,omitempty"`

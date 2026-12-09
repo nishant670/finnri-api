@@ -41,6 +41,40 @@ paths:
       responses:
         "200": {description: Minimal public invite details}
         "404": {description: Invite is invalid, expired, or no longer active}
+  /v1/split/share/{token}:
+    get:
+      summary: A friend's private link to what they owe (B5), read without authentication
+      description: >-
+        Public, rate-limited, noindex. Returns state (open or settled), the owner's and
+        friend's first names, the amount owed, currency, the owner's UPI ID for the Pay
+        button (open only), up to 20 recent shared expenses between the two, whether an
+        "I've paid" claim is waiting, and the expiry. A settled balance revokes the link.
+      parameters:
+        - {in: path, name: token, required: true, schema: {type: string}}
+      responses:
+        "200": {description: The page's fields}
+        "404": {description: No such link}
+        "410": {description: Link revoked, expired, or its friend removed}
+  /v1/split/share/{token}/paid:
+    post:
+      summary: The friend says they paid ("I've paid"), creating a claim for the owner to record or dismiss
+      parameters:
+        - {in: path, name: token, required: true, schema: {type: string}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount: {type: string, description: Rupees paid; defaults to what is owed}
+      responses:
+        "200": {description: A claim was already waiting; returns it}
+        "201": {description: Claim created and the owner notified}
+        "404": {description: No such link}
+        "409": {description: Already settled}
+        "410": {description: Link revoked or expired}
+        "422": {description: Amount not above 0 or above what is owed}
   /v1/app/releases:
     get:
       summary: Published release notes newer than a build, for the update card and What's new
@@ -472,6 +506,20 @@ paths:
                 $ref: "#/components/schemas/TrackRecurringCandidatesResponse"
         "422":
           description: Invalid date range
+  /v1/user/upi-id:
+    put:
+      summary: Set or clear the user's own UPI ID, used in share links' Pay button (B5)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                upi_id: {type: string, description: name@bank, or empty to clear}
+      responses:
+        "200": {description: The saved UPI ID}
+        "422": {description: Not shaped like a UPI ID}
   /v1/user:
     delete:
       summary: Permanently delete the authenticated user and owned data
@@ -2151,6 +2199,42 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/SplitFriend"
+  /v1/split/friends/{id}/share-link:
+    parameters:
+      - {in: path, name: id, required: true, schema: {type: integer}}
+    post:
+      summary: Get a private link to this friend's balance (reuses one with a week or more left)
+      responses:
+        "200": {description: An existing link (token, expires_at)}
+        "201": {description: A new 30-day link (token, expires_at)}
+        "404": {description: Friend not found}
+    delete:
+      summary: Turn off every live link to this friend's balance
+      responses:
+        "204": {description: Revoked}
+  /v1/split/payment-claims:
+    get:
+      summary: Waiting "I've paid" claims from share links, with their friend
+      responses:
+        "200": {description: Pending claims, newest first}
+  /v1/split/payment-claims/{id}/record:
+    post:
+      summary: Record a claim as a confirmed UPI settlement (friend paid you)
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: integer}}
+      responses:
+        "201": {description: The settlement written}
+        "404": {description: Claim not found}
+        "409": {description: Already recorded or dismissed}
+  /v1/split/payment-claims/{id}/dismiss:
+    post:
+      summary: Dismiss a claim; nothing is recorded
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: integer}}
+      responses:
+        "204": {description: Dismissed}
+        "404": {description: Claim not found}
+        "409": {description: Already recorded or dismissed}
   /v1/split/friends/{id}:
     parameters:
       - in: path

@@ -147,6 +147,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	// name, inviter display name, member count and expiry.
 	r.GET("/v1/split/invites/:token/preview", jsonRequestLimits(cfg), rateLimit(cfg, "split-invite-preview"), s.previewSplitGroupInvite)
 
+	// A friend's private link to what they owe (B5). Read by finnri.app's
+	// /settle page for someone without an account: it exposes one balance
+	// between two people, the recent shared expenses behind it and the
+	// owner's UPI ID for the Pay button, and stops working once settled.
+	splitShareLimit := rateLimit(cfg, "split-share")
+	r.GET("/v1/split/share/:token", jsonRequestLimits(cfg), splitShareLimit, s.getSplitSharePage)
+	r.POST("/v1/split/share/:token/paid", jsonRequestLimits(cfg), splitShareLimit, s.claimSplitSharePayment)
+
 	// Release notes for the update card and "What's new". Public: the app
 	// checks for updates before sign-in, and guests update too.
 	appPublic := r.Group("/v1/app")
@@ -261,6 +269,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.PUT("/quick-prompts/:id", s.updateQuickPrompt)
 		authorized.DELETE("/quick-prompts/:id", s.deleteQuickPrompt)
 		authorized.PUT("/user", s.updateProfile)
+		authorized.PUT("/user/upi-id", s.updateUserUPIID)
 		authorized.DELETE("/user", s.deleteUser)
 		authorized.POST("/auth/logout", s.authLogout)
 		authorized.POST("/auth/sessions/revoke-all", s.authRevokeAllSessions)
@@ -391,6 +400,11 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			split.PUT("/friends/:id", s.updateSplitFriend)
 			split.POST("/friends/:id/merge-into/:target", s.mergeSplitFriend)
 			split.DELETE("/friends/:id", s.archiveSplitFriend)
+			split.POST("/friends/:id/share-link", s.createSplitShareLink)
+			split.DELETE("/friends/:id/share-link", s.revokeSplitShareLink)
+			split.GET("/payment-claims", s.listSplitPaymentClaims)
+			split.POST("/payment-claims/:id/record", s.recordSplitPaymentClaim)
+			split.POST("/payment-claims/:id/dismiss", s.dismissSplitPaymentClaim)
 			split.POST("/groups", s.createSplitGroup)
 			split.GET("/groups", s.listSplitGroups)
 			split.PUT("/groups/:id", s.updateSplitGroup)
@@ -2281,6 +2295,8 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			model any
 			name  string
 		}{
+			{&models.SplitPaymentClaim{}, "split payment claims"},
+			{&models.SplitShareLink{}, "split share links"},
 			{&models.SplitSettlement{}, "split settlements"},
 			{&models.SplitParticipant{}, "split participants"},
 			{&models.SplitBill{}, "split bills"},
