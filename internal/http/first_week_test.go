@@ -171,7 +171,8 @@ func TestDay3PicksTheBiggestLeak(t *testing.T) {
 	if len(rows) != 1 || rows[0].Type != "first_week.day3" || rows[0].ActionURL != firstWeekActionWeek {
 		t.Fatalf("day 3: %+v", rows)
 	}
-	if rows[0].Body != "Based on what you logged: Rahul owes you ₹2,500." {
+	// The lock screen never names the friend; the in-app card does.
+	if rows[0].Body != "Based on what you logged: A friend owes you ₹2,500." {
 		t.Fatalf("day 3 body %q", rows[0].Body)
 	}
 }
@@ -327,14 +328,51 @@ func TestBackdatedImportsDontCountAsLogging(t *testing.T) {
 	useSmokeDatabase(t)
 	user := newFirstWeekUser(t)
 	for _, amount := range []string{"100", "200", "300", "400"} {
-		logExpense(t, user.ID, "Bills", "2026-11-15", amount) // last month's statement, imported on day 1
+		// Last month's statement, imported on day 1.
+		entry := models.Entry{UserID: user.ID, Title: "Bills", Type: "expense", Amount: testMoney(amount),
+			Currency: "INR", Source: models.EntrySourceStatement, Mode: "Credit Card", Category: "Bills", Date: "2026-11-15"}
+		if err := database.DB.Create(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
 	}
 	facts, err := loadFirstWeekFacts(user, at(1, 20), ist)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if facts.entries != 0 {
-		t.Fatalf("a backdated import counted as %d entries logged", facts.entries)
+		t.Fatalf("a statement import counted as %d entries logged", facts.entries)
+	}
+}
+
+func TestLastNightsDinnerCountsAsLogging(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	// Signed up at 10 am on 1 Dec; logs three things from 30 Nov.
+	logExpense(t, user.ID, "Food", "2026-11-30", "400")
+	logExpense(t, user.ID, "Transport", "2026-11-30", "150")
+	logExpense(t, user.ID, "Food", "2026-11-30", "250")
+	facts, err := loadFirstWeekFacts(user, at(1, 20), ist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if facts.entries != 3 || facts.spent != 800 {
+		t.Fatalf("backdated manual entries: %d entries, spent %v", facts.entries, facts.spent)
+	}
+	runFirstWeekOnce(firstWeekConfig(), at(1, 20), ist)
+	if rows := firstWeekNotifications(t, user.ID); len(rows) != 0 {
+		t.Fatalf("told to log 3 after logging 3: %+v", rows)
+	}
+}
+
+func TestDay3StaysQuietWhenThreeAreLoggedButNothingStandsOut(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	for _, amount := range []string{"100", "200", "300"} {
+		logExpense(t, user.ID, "Food", "2026-12-02", amount)
+	}
+	runFirstWeekOnce(firstWeekConfig(), at(3, 20), ist)
+	if rows := firstWeekNotifications(t, user.ID); len(rows) != 0 {
+		t.Fatalf("a 'log 3' nudge after 3 were logged: %+v", rows)
 	}
 }
 

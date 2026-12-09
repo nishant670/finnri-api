@@ -65,8 +65,10 @@ func firstWeekEligible(cfg *config.Config, user models.User) bool {
 }
 
 type firstWeekLeak struct {
-	Kind       string  `json:"kind"`
-	Text       string  `json:"text"`
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+	// PushText is Text for a lock screen: never a friend's name.
+	PushText   string  `json:"-"`
 	Amount     float64 `json:"amount"`
 	Percentage float64 `json:"percentage,omitempty"`
 	Category   string  `json:"category,omitempty"`
@@ -111,23 +113,38 @@ func moneyFromFloat(value float64) models.Money {
 	return models.Money(math.Round(value * 100))
 }
 
-// countFirstWeekEntries counts what the person logged since signing up,
-// dated on or after the signup day: the same rows "spent" and the leak read.
-// A statement imported on day 1 with last month's dates doesn't count as
-// logging (and would otherwise say "₹0 spent across 50 entries").
-func countFirstWeekEntries(userID uint, signup time.Time, firstDay string) int {
-	var count int64
+// firstWeekLogged is what the person logged themselves since signing up, by
+// when it was saved: last night's dinner logged on day 1 counts. A statement
+// import doesn't (it would otherwise tick "Log 3" with fifty old rows).
+// earliest is the oldest date among those rows, so "spent" can include them.
+func firstWeekLogged(userID uint, signup time.Time) (count int, earliest string) {
+	type row struct {
+		Count    int64
+		Earliest *string
+	}
+	var r row
 	database.DB.Model(&models.Entry{}).
-		Where("user_id = ? AND created_at >= ? AND date >= ?", userID, signup, firstDay).
-		Count(&count)
-	return int(count)
+		Select("COUNT(*) AS count, MIN(date) AS earliest").
+		Where("user_id = ? AND created_at >= ? AND source <> ?", userID, signup, models.EntrySourceStatement).
+		Scan(&r)
+	if r.Earliest != nil {
+		earliest = *r.Earliest
+	}
+	return int(r.Count), earliest
 }
 
 func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location) (firstWeekFacts, error) {
 	c := user.CreatedAt.In(location)
 	n := now.In(location)
 	start := time.Date(c.Year(), c.Month(), c.Day(), 0, 0, 0, 0, location)
-	facts := firstWeekFacts{entries: countFirstWeekEntries(user.ID, user.CreatedAt, start.Format("2006-01-02"))}
+	count, earliest := firstWeekLogged(user.ID, user.CreatedAt)
+	facts := firstWeekFacts{entries: count}
+	// "Spent" covers what they logged, including a few backdated days, but
+	// never reaches back more than a week before signing up.
+	if day, err := time.ParseInLocation("2006-01-02", firstDateOnly(earliest), location); err == nil &&
+		day.Before(start) && !day.Before(start.AddDate(0, 0, -7)) {
+		start = day
+	}
 	end := time.Date(n.Year(), n.Month(), n.Day(), 0, 0, 0, 0, location)
 	dateRange := dashboardRange{
 		Start: start, End: end,
@@ -188,7 +205,11 @@ func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location
 		}
 	}
 	if owed, text, err := firstWeekOwed(user.ID); err == nil && owed > 0 {
-		candidates = append(candidates, firstWeekLeak{Kind: firstWeekLeakOwed, Text: text, Amount: owed.Float64()})
+		pushText := fmt.Sprintf("Friends owe you %s", rupeesForCopy(owed))
+		if !strings.HasPrefix(text, "Friends") {
+			pushText = fmt.Sprintf("A friend owes you %s", rupeesForCopy(owed))
+		}
+		candidates = append(candidates, firstWeekLeak{Kind: firstWeekLeakOwed, Text: text, PushText: pushText, Amount: owed.Float64()})
 	}
 	// W2: whichever holds the most rupees.
 	for i := range candidates {
@@ -222,6 +243,14 @@ func firstWeekOwed(userID uint) (models.Money, string, error) {
 		return total, fmt.Sprintf("%s owes you %s", names[0], rupeesForCopy(total)), nil
 	}
 	return total, fmt.Sprintf("Friends owe you %s", rupeesForCopy(total)), nil
+}
+
+// firstDateOnly keeps the YYYY-MM-DD of a date column read as text.
+func firstDateOnly(value string) string {
+	if len(value) >= 10 {
+		return value[:10]
+	}
+	return value
 }
 
 func firstWeekKept(facts firstWeekFacts) *float64 {
@@ -386,12 +415,21 @@ func firstWeekMessage(step string, facts firstWeekFacts, day1Sent bool) (kind, t
 		if facts.entries == 0 && day1Sent {
 			return firstWeekKindSkipped, "", "", ""
 		}
-		if facts.entries < firstWeekLogTarget || facts.leak == nil {
+		if facts.entries < firstWeekLogTarget {
 			return firstWeekKindNudge, "Your first leak is almost ready",
 				"Log 3 things you spent and Finnri shows where your money goes.", firstWeekActionLog
 		}
+		if facts.leak == nil {
+			// Logged enough, but nothing stands out (one category, say):
+			// nothing to say, and "log 3" would be wrong.
+			return firstWeekKindSkipped, "", "", ""
+		}
+		text := facts.leak.PushText
+		if text == "" {
+			text = facts.leak.Text
+		}
 		return facts.leak.Kind, "Your first leak is ready",
-			"Based on what you logged: " + facts.leak.Text + ".", firstWeekActionWeek
+			"Based on what you logged: " + text + ".", firstWeekActionWeek
 	case models.FirstWeekDay7:
 		if facts.entries == 0 {
 			return firstWeekKindSkipped, "", "", ""
