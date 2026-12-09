@@ -151,9 +151,13 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	// /settle page for someone without an account: it exposes one balance
 	// between two people, the recent shared expenses behind it and the
 	// owner's UPI ID for the Pay button, and stops working once settled.
+	// Two limits: per link (one link can't be hammered), and a coarse one per
+	// address that stops unknown tokens being sprayed at the database. It is
+	// generous because the web page's visitors share the web server's address.
 	splitShareLimit := splitShareTokenRateLimit()
-	r.GET("/v1/split/share/:token", jsonRequestLimits(cfg), splitShareLimit, s.getSplitSharePage)
-	r.POST("/v1/split/share/:token/paid", jsonRequestLimits(cfg), splitShareLimit, s.claimSplitSharePayment)
+	splitShareAddressLimit := rateLimitAt(splitShareAddressRPS, splitShareAddressBurst, "split-share")
+	r.GET("/v1/split/share/:token", jsonRequestLimits(cfg), splitShareAddressLimit, splitShareLimit, s.getSplitSharePage)
+	r.POST("/v1/split/share/:token/paid", jsonRequestLimits(cfg), splitShareAddressLimit, splitShareLimit, s.claimSplitSharePayment)
 
 	// Release notes for the update card and "What's new". Public: the app
 	// checks for updates before sign-in, and guests update too.

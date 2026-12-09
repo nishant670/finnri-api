@@ -420,3 +420,58 @@ func TestShareAnswersAreNeverCached(t *testing.T) {
 		t.Fatalf("404 headers: %v", response.Header())
 	}
 }
+
+func TestAMergeKeepsOneClaimAndOneLink(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Rent share", "2026-12-01", "1500.00")
+	twin := performJSONRequest[models.SplitFriend](t, f.router, http.MethodPost, "/v1/split/friends", f.token,
+		map[string]any{"name": "Rahul S", "upi_id": "rahul@ybl"}, http.StatusCreated)
+	linkA := f.link(t)
+	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+linkA.Token+"/paid", "", nil)
+	// The twin has its own link and its own waiting claim (another bill).
+	performJSONRequest[models.SplitBill](t, f.router, http.MethodPost, "/v1/split/bills", f.token,
+		map[string]any{"title": "Cab", "total_amount": "400.00", "currency": "INR", "date": "2026-12-02",
+			"participants": []map[string]any{{"friend_id": twin.ID, "share_amount": "200.00", "direction": splitDirectionFriendOwesUser}}},
+		http.StatusCreated)
+	linkB := performJSONRequest[splitShareLinkResponse](t, f.router, http.MethodPost,
+		"/v1/split/friends/"+uintString(twin.ID)+"/share-link", f.token, nil, http.StatusCreated)
+	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+linkB.Token+"/paid", "", nil)
+
+	if response := performRawRequest(t, f.router, http.MethodPost,
+		"/v1/split/friends/"+uintString(f.friend.ID)+"/merge-into/"+uintString(twin.ID), f.token, nil); response.Code >= 300 {
+		t.Fatalf("merge: %d %s", response.Code, response.Body.String())
+	}
+	var pending int64
+	database.DB.Model(&models.SplitPaymentClaim{}).Where("status = ?", models.SplitPaymentClaimPending).Count(&pending)
+	if pending != 1 {
+		t.Fatalf("%d waiting claims after the merge, want 1", pending)
+	}
+	var live int64
+	database.DB.Model(&models.SplitShareLink{}).Where("friend_id = ? AND revoked_at IS NULL", twin.ID).Count(&live)
+	if live != 1 {
+		t.Fatalf("%d live links after the merge, want 1", live)
+	}
+	// The friend reopening either link sees the waiting claim, so can't claim again.
+	for _, token := range []string{linkA.Token, linkB.Token} {
+		response := performRawRequest(t, f.router, http.MethodGet, "/v1/split/share/"+token, "", nil)
+		if response.Code == http.StatusOK && !strings.Contains(response.Body.String(), `"claim_pending":true`) {
+			t.Fatalf("link %s after merge doesn't show the waiting claim: %s", token, response.Body.String())
+		}
+	}
+}
+
+func TestAClaimForARemovedFriendStopsWaiting(t *testing.T) {
+	f := newShareFixture(t)
+	f.bill(t, "Snacks", "2026-12-01", "200.00")
+	link := f.link(t)
+	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", nil)
+	claims := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK)
+	database.DB.Model(&models.SplitFriend{}).Where("id = ?", f.friend.ID).Update("archived", true)
+	if response := performRawRequest(t, f.router, http.MethodPost,
+		"/v1/split/payment-claims/"+uintString(claims[0].ID)+"/record", f.token, nil); response.Code != http.StatusConflict {
+		t.Fatalf("record for a removed friend: %d", response.Code)
+	}
+	if left := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK); len(left) != 0 {
+		t.Fatal("the claim keeps coming back")
+	}
+}

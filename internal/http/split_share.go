@@ -197,6 +197,10 @@ const (
 	// hammered, and guessing other tokens is not a thing to rate-limit.
 	splitShareTokenRPS   = 2
 	splitShareTokenBurst = 10
+	// Per address, on top: high enough for everyone reaching the page through
+	// finnri.app's server, low enough to stop token spraying.
+	splitShareAddressRPS   = 30
+	splitShareAddressBurst = 120
 )
 
 // splitShareTokenRateLimit limits requests per share token.
@@ -385,7 +389,7 @@ func (s *Server) getSplitSharePage(c *gin.Context) {
 		// Settled: the page says so (and keeps saying so), with nothing to pay
 		// and no list. The link can't be used to pay or claim again.
 		if view.link.RevokedAt == nil {
-			_ = revokeSplitShareLinks(database.DB, view.link.UserID, view.link.FriendID, time.Now())
+			_ = revokeSplitShareLinks(database.DB, view.link.UserID, view.friend.ID, time.Now())
 		}
 		response.State = splitShareStateSettled
 		response.Amount = 0
@@ -545,6 +549,11 @@ func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 		return
 	}
 	if owns, err := userOwnsActiveSplitFriend(claim.UserID, friendID); err != nil || !owns {
+		// The friend was removed: nothing to record against, so the claim
+		// stops waiting instead of coming back on every refresh.
+		database.DB.Model(&models.SplitPaymentClaim{}).
+			Where("id = ? AND status = ?", claim.ID, models.SplitPaymentClaimPending).
+			Updates(map[string]any{"status": models.SplitPaymentClaimDismissed, "responded_at": time.Now()})
 		c.JSON(http.StatusConflict, gin.H{"error": "payment_claim_friend_gone"})
 		return
 	}
@@ -637,4 +646,42 @@ func (s *Server) dismissSplitPaymentClaim(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+// mergeSplitShareRows moves a merged-away friend's share links and claims to
+// the friend that absorbed them (B5). The friend keeps one live link (the
+// newest) and at most one waiting claim: a second waiting claim for the same
+// money is dismissed, not added, so it can't be recorded twice.
+func mergeSplitShareRows(tx *gorm.DB, ownerID, loserID, survivorID uint) error {
+	if err := tx.Model(&models.SplitShareLink{}).
+		Where("user_id = ? AND friend_id = ?", ownerID, loserID).
+		Update("friend_id", survivorID).Error; err != nil {
+		return err
+	}
+	var live []models.SplitShareLink
+	if err := tx.Where("user_id = ? AND friend_id = ? AND revoked_at IS NULL", ownerID, survivorID).
+		Order("expires_at desc").Find(&live).Error; err != nil {
+		return err
+	}
+	if len(live) > 1 {
+		stale := make([]uint, 0, len(live)-1)
+		for _, link := range live[1:] {
+			stale = append(stale, link.ID)
+		}
+		if err := tx.Model(&models.SplitShareLink{}).Where("id IN ?", stale).Update("revoked_at", time.Now()).Error; err != nil {
+			return err
+		}
+	}
+
+	now := time.Now()
+	if _, survivorWaiting := pendingSplitPaymentClaim(tx, ownerID, survivorID); survivorWaiting {
+		if err := tx.Model(&models.SplitPaymentClaim{}).
+			Where("user_id = ? AND friend_id = ? AND status = ?", ownerID, loserID, models.SplitPaymentClaimPending).
+			Updates(map[string]any{"status": models.SplitPaymentClaimDismissed, "responded_at": now}).Error; err != nil {
+			return err
+		}
+	}
+	return tx.Model(&models.SplitPaymentClaim{}).
+		Where("user_id = ? AND friend_id = ?", ownerID, loserID).
+		Update("friend_id", survivorID).Error
 }
