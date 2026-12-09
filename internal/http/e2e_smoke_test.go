@@ -169,6 +169,8 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	billingPublic.GET("/checkout/:order_id", server.getBillingCheckoutOrder)
 	billingPublic.POST("/webhook", server.handleBillingWebhook)
 	router.GET("/v1/split/invites/:token/preview", server.previewSplitGroupInvite)
+	router.GET("/v1/split/share/:token", server.getSplitSharePage)
+	router.POST("/v1/split/share/:token/paid", server.claimSplitSharePayment)
 	appPublic := router.Group("/v1/app")
 	appPublic.Use(jsonRequestLimits(cfg))
 	appPublic.GET("/releases", server.listAppReleases)
@@ -240,6 +242,7 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 
 	authorized := router.Group("/v1")
 	authorized.Use(AuthMiddleware())
+	authorized.PUT("/user/upi-id", server.updateUserUPIID)
 	authorized.POST("/parse", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), server.handleParse)
 	authorized.GET("/quick-prompts", server.listQuickPrompts)
 	authorized.POST("/quick-prompts", server.saveQuickPrompt)
@@ -320,6 +323,11 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	split.PUT("/friends/:id", server.updateSplitFriend)
 	split.POST("/friends/:id/merge-into/:target", server.mergeSplitFriend)
 	split.DELETE("/friends/:id", server.archiveSplitFriend)
+	split.POST("/friends/:id/share-link", server.createSplitShareLink)
+	split.DELETE("/friends/:id/share-link", server.revokeSplitShareLink)
+	split.GET("/payment-claims", server.listSplitPaymentClaims)
+	split.POST("/payment-claims/:id/record", server.recordSplitPaymentClaim)
+	split.POST("/payment-claims/:id/dismiss", server.dismissSplitPaymentClaim)
 	split.POST("/groups", server.createSplitGroup)
 	split.GET("/groups", server.listSplitGroups)
 	split.PUT("/groups/:id", server.updateSplitGroup)
@@ -396,6 +404,8 @@ func useSmokeDatabase(t *testing.T) {
 		&models.GuestUsageKey{},
 		&models.LifetimeQuoteRequest{},
 		&models.CreditRequest{},
+		&models.SplitShareLink{},
+		&models.SplitPaymentClaim{},
 		&models.AIUsageLimitEvent{},
 		&models.AIModelPricing{},
 		&models.AIAbuseBlock{},

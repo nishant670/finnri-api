@@ -35,6 +35,9 @@ type splitFriendInput struct {
 	Name  string `json:"name"`
 	Email string `json:"email"`
 	Phone string `json:"phone"`
+	// UPIID is optional and a pointer: an update from a build that does not
+	// send it keeps the saved one instead of clearing it (B5).
+	UPIID *string `json:"upi_id"`
 }
 
 type splitParticipantInput struct {
@@ -2462,22 +2465,34 @@ func (input splitFriendInput) validate() map[string]string {
 	if strings.TrimSpace(input.Phone) != "" && identity.NormalizePhone(input.Phone) == "" {
 		fields["phone"] = "must contain at least 10 digits"
 	}
+	if input.UPIID != nil {
+		if _, ok := normalizeUPIID(*input.UPIID); !ok {
+			fields["upi_id"] = "must look like name@bank"
+		}
+	}
 	return fields
 }
 
 func (input splitFriendInput) toModel(userID uint) models.SplitFriend {
-	return models.SplitFriend{
+	friend := models.SplitFriend{
 		UserID: userID,
 		Name:   strings.TrimSpace(input.Name),
 		Email:  strings.TrimSpace(input.Email),
 		Phone:  strings.TrimSpace(input.Phone),
 	}
+	if input.UPIID != nil {
+		friend.UPIID, _ = normalizeUPIID(*input.UPIID)
+	}
+	return friend
 }
 
 func (input splitFriendInput) apply(friend *models.SplitFriend) {
 	friend.Name = strings.TrimSpace(input.Name)
 	friend.Email = strings.TrimSpace(input.Email)
 	friend.Phone = strings.TrimSpace(input.Phone)
+	if input.UPIID != nil {
+		friend.UPIID, _ = normalizeUPIID(*input.UPIID)
+	}
 }
 
 var splitGroupKinds = map[string]bool{"trip": true, "home": true, "couple": true, "other": true}
