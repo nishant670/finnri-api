@@ -21,13 +21,27 @@ type SplitFriend struct {
 	Archived        bool   `gorm:"not null;default:false" json:"archived"`
 	// UPIID is the friend's UPI ID, when the user saved one, so "Settle up"
 	// can open the user's UPI app to pay them (B5). Optional.
-	UPIID string `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"upi_id"`
+	//
+	// It is never written to JSON from here. Friend rows are loaded into group
+	// rosters, bills and activity that every member of a shared group reads,
+	// and a UPI ID (often phone@bank) is for the person who saved it alone.
+	// The friend endpoints, which only ever answer a row's owner, call
+	// ShowUPIID.
+	UPIID string `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"-"`
+	// OwnerUPIID is UPIID on a response to the row's owner; empty otherwise.
+	OwnerUPIID string `gorm:"-" json:"upi_id,omitempty"`
 	// Set when the person behind this friend row has their own Finnri account.
 	// A friend row belongs to whoever wrote it, so this is the only link that
 	// lets a shared group say "this member is you" to the right viewer.
 	LinkedUserID *uint     `gorm:"index" json:"linked_user_id,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// ShowUPIID puts the saved UPI ID on the JSON form. Call it only where the
+// reader owns the row.
+func (friend *SplitFriend) ShowUPIID() {
+	friend.OwnerUPIID = friend.UPIID
 }
 
 func (friend *SplitFriend) BeforeSave(_ *gorm.DB) error {

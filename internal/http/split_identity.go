@@ -290,6 +290,7 @@ func (s *Server) mergeSplitFriend(c *gin.Context) {
 		}
 		return
 	}
+	survivor.ShowUPIID()
 	c.JSON(http.StatusOK, gin.H{
 		"friend":  survivor,
 		"message": fmt.Sprintf("Merged into %s", fallbackSplitFriendName(survivor)),

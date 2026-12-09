@@ -335,3 +335,130 @@ func TestSettlementOutsideTheGroupStopsTheResplit(t *testing.T) {
 		})
 	}
 }
+
+// The newcomer is on the roster by the time the re-split asks whether money
+// has changed hands, but holds no share of these bills yet. A payment they
+// made for something else must not read as one made against them.
+func TestAnEarlierPaymentFromANewcomerDoesNotFreezeTheSplit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+
+	_, token := createPaidBillingTestUserSession(t)
+	accounts := performJSONRequest[[]models.Account](t, router, http.MethodGet, "/v1/accounts", token, nil, http.StatusOK)
+	group := performJSONRequest[models.SplitGroup](
+		t, router, http.MethodPost, "/v1/split/groups", token,
+		map[string]any{"name": "Goa", "kind": "trip", "friend_ids": []uint{}}, http.StatusCreated,
+	)
+	entry := performJSONRequest[models.Entry](
+		t, router, http.MethodPost, "/v1/entries", token,
+		map[string]any{
+			"title": "Villa", "type": "expense", "amount": "3000.00", "currency": "INR",
+			"source": "manual", "mode": "Cash", "category": "Travel", "date": "2026-09-05",
+			"account_id": accounts[0].ID,
+			"split":      map[string]any{"group_id": group.ID, "split_with_group": true},
+		}, http.StatusCreated,
+	)
+
+	// An old friend pays back a dinner that has nothing to do with the trip.
+	riya := performJSONRequest[models.SplitFriend](
+		t, router, http.MethodPost, "/v1/split/friends", token, map[string]any{"name": "Riya"}, http.StatusCreated,
+	)
+	performJSONRequest[models.SplitBill](t, router, http.MethodPost, "/v1/split/bills", token,
+		map[string]any{
+			"title": "Dinner", "total_amount": "1000.00", "currency": "INR", "date": "2026-09-06",
+			"participants": []map[string]any{{
+				"friend_id": riya.ID, "share_amount": "500.00", "direction": splitDirectionFriendOwesUser,
+			}},
+		}, http.StatusCreated)
+	performJSONRequest[models.SplitSettlement](
+		t, router, http.MethodPost, "/v1/split/settlements", token,
+		map[string]any{
+			"friend_id": riya.ID, "amount": "500.00",
+			"direction": settlementDirectionFriendPaidUser, "date": "2026-09-07",
+		}, http.StatusCreated,
+	)
+
+	// Then she is added to the trip.
+	performJSONRequest[models.SplitGroup](
+		t, router, http.MethodPut, fmt.Sprintf("/v1/split/groups/%d", group.ID), token,
+		map[string]any{"name": "Goa", "kind": "trip", "friend_ids": []uint{riya.ID}}, http.StatusOK,
+	)
+	bill := performJSONRequest[*models.SplitBill](
+		t, router, http.MethodGet, fmt.Sprintf("/v1/split/bills/by-entry/%d", entry.ID), token, nil, http.StatusOK,
+	)
+	if !bill.SplitWithGroup {
+		t.Fatalf("a payment for something else froze the trip's split")
+	}
+	if len(bill.Participants) != 1 || bill.Participants[0].FriendID != riya.ID ||
+		bill.Participants[0].ShareAmount.String() != "1500.00" {
+		t.Fatalf("Riya should carry half of 3000, got %#v", bill.Participants)
+	}
+}
+
+// Undoing a shared refund adds back what each friend was cut. Somebody who
+// joined after the refund was never cut, so the bill is divided equally again
+// rather than left with the old member carrying more.
+func TestUndoingARefundAfterSomebodyJoinedKeepsSharesEqual(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+
+	user, token := createPaidBillingTestUserSession(t)
+	cash := models.Account{UserID: user.ID, Type: "cash", Name: "Cash"}
+	if err := database.DB.Create(&cash).Error; err != nil {
+		t.Fatal(err)
+	}
+	group := performJSONRequest[models.SplitGroup](
+		t, router, http.MethodPost, "/v1/split/groups", token,
+		map[string]any{"name": "Flat", "kind": "home", "friend_ids": []uint{}}, http.StatusCreated,
+	)
+	entry := performJSONRequest[models.Entry](
+		t, router, http.MethodPost, "/v1/entries", token,
+		map[string]any{
+			"title": "Deposit", "type": "expense", "amount": "900", "mode": "Cash",
+			"category": "Bills", "tag": "Refundable", "date": "2026-08-19", "account_id": cash.ID,
+			"refundable_amount": "300", "refund_expected_on": "2026-11-19",
+			"split": map[string]any{"group_id": group.ID, "split_with_group": true},
+		}, http.StatusCreated,
+	)
+	addFriend := func(name string) models.SplitFriend {
+		return performJSONRequest[models.SplitFriend](
+			t, router, http.MethodPost, "/v1/split/friends", token, map[string]any{"name": name}, http.StatusCreated,
+		)
+	}
+	setRoster := func(friendIDs ...uint) {
+		performJSONRequest[models.SplitGroup](
+			t, router, http.MethodPut, fmt.Sprintf("/v1/split/groups/%d", group.ID), token,
+			map[string]any{"name": "Flat", "kind": "home", "friend_ids": friendIDs}, http.StatusOK,
+		)
+	}
+	shares := func() (string, map[uint]string) {
+		bill := performJSONRequest[*models.SplitBill](
+			t, router, http.MethodGet, fmt.Sprintf("/v1/split/bills/by-entry/%d", entry.ID), token, nil, http.StatusOK,
+		)
+		byFriend := map[uint]string{}
+		for _, participant := range bill.Participants {
+			byFriend[participant.FriendID] = participant.ShareAmount.String()
+		}
+		return bill.TotalAmount.String(), byFriend
+	}
+
+	asha := addFriend("Asha")
+	setRoster(asha.ID)
+	performJSONRequest[refundReceiveResponse](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/refundables/%d/receive", entry.ID), token,
+		map[string]any{"amount": "300", "date": "2026-12-09", "share_with_split": true}, http.StatusOK)
+	bina := addFriend("Bina")
+	setRoster(asha.ID, bina.ID)
+	if total, got := shares(); total != "600.00" || got[asha.ID] != "200.00" || got[bina.ID] != "200.00" {
+		t.Fatalf("after the refund and a second join: total %s, shares %#v; want 600.00 in thirds", total, got)
+	}
+
+	performJSONRequest[models.Entry](t, router, http.MethodPatch,
+		fmt.Sprintf("/v1/refundables/%d", entry.ID), token,
+		map[string]any{"status": refundStatusPending}, http.StatusOK)
+	if total, got := shares(); total != "900.00" || got[asha.ID] != "300.00" || got[bina.ID] != "300.00" {
+		t.Fatalf("after the undo: total %s, shares %#v; want 900.00 in thirds", total, got)
+	}
+}

@@ -5968,6 +5968,13 @@ components:
           type: string
         phone:
           type: string
+        upi_id:
+          type: string
+          description: >-
+            The friend's UPI ID as the caller saved it. Present only on the
+            friend endpoints (list, create, update, merge), which answer the
+            row's owner. Friend rows inside groups, bills and activity never
+            carry it.
         archived:
           type: boolean
         created_at:

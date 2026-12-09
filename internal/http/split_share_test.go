@@ -1,7 +1,9 @@
 package http
 
 import (
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -80,14 +82,14 @@ func TestFriendUPIIDSurvivesAnUpdateThatDoesNotSendIt(t *testing.T) {
 	path := "/v1/split/friends/" + uintString(f.friend.ID)
 	updated := performJSONRequest[models.SplitFriend](t, f.router, http.MethodPut, path, f.token,
 		map[string]any{"name": "Rahul Sharma", "upi_id": "rahul@ybl"}, http.StatusOK)
-	if updated.UPIID != "rahul@ybl" {
-		t.Fatalf("friend UPI ID %q", updated.UPIID)
+	if updated.OwnerUPIID != "rahul@ybl" {
+		t.Fatalf("friend UPI ID %q", updated.OwnerUPIID)
 	}
 	// An older build sends no upi_id: the saved one stays.
 	kept := performJSONRequest[models.SplitFriend](t, f.router, http.MethodPut, path, f.token,
 		map[string]any{"name": "Rahul S"}, http.StatusOK)
-	if kept.UPIID != "rahul@ybl" {
-		t.Fatalf("an update without upi_id cleared it: %q", kept.UPIID)
+	if kept.OwnerUPIID != "rahul@ybl" {
+		t.Fatalf("an update without upi_id cleared it: %q", kept.OwnerUPIID)
 	}
 	if response := performRawRequest(t, f.router, http.MethodPut, path, f.token,
 		strings.NewReader(`{"name":"Rahul","upi_id":"rahul"}`)); response.Code != http.StatusUnprocessableEntity {
@@ -473,5 +475,85 @@ func TestAClaimForARemovedFriendStopsWaiting(t *testing.T) {
 	}
 	if left := performJSONRequest[[]models.SplitPaymentClaim](t, f.router, http.MethodGet, "/v1/split/payment-claims", f.token, nil, http.StatusOK); len(left) != 0 {
 		t.Fatal("the claim keeps coming back")
+	}
+}
+
+// A friend's UPI ID is for the person who saved it. Friend rows ride along in
+// group rosters, bills and activity that every member of a shared group reads.
+func TestAFriendsUPIIDStaysWithWhoeverSavedIt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+
+	_, ownerToken := createPaidBillingTestUserSession(t)
+	rahul := performJSONRequest[models.SplitFriend](t, router, http.MethodPost, "/v1/split/friends", ownerToken,
+		map[string]any{"name": "Rahul", "upi_id": "rahul@ybl"}, http.StatusCreated)
+	if rahul.OwnerUPIID != "rahul@ybl" {
+		t.Fatalf("the owner should get back the UPI ID they saved, got %q", rahul.OwnerUPIID)
+	}
+	group := performJSONRequest[models.SplitGroup](t, router, http.MethodPost, "/v1/split/groups", ownerToken,
+		map[string]any{"name": "Flat", "kind": "home", "friend_ids": []uint{rahul.ID}}, http.StatusCreated)
+	performJSONRequest[models.SplitBill](t, router, http.MethodPost, "/v1/split/bills", ownerToken,
+		map[string]any{
+			"title": "Rent", "total_amount": "3000.00", "currency": "INR", "date": "2026-12-01", "group_id": group.ID,
+			"participants": []map[string]any{{
+				"friend_id": rahul.ID, "share_amount": "1500.00", "direction": splitDirectionFriendOwesUser,
+			}},
+		}, http.StatusCreated)
+	link := performJSONRequest[splitGroupInviteResponse](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/split/groups/%d/invite-link", group.ID), ownerToken, nil, http.StatusOK)
+
+	// The owner still reads it everywhere they manage friends.
+	if body := performRawRequest(t, router, http.MethodGet, "/v1/split/friends", ownerToken, nil).Body.String(); !strings.Contains(body, "rahul@ybl") {
+		t.Fatalf("the owner's friend list lost the UPI ID: %s", body)
+	}
+
+	// Somebody else in the group never does.
+	_, memberToken := createPaidBillingTestUserSession(t)
+	reads := map[string]*httptest.ResponseRecorder{
+		"accepting the invite": performRawRequest(t, router, http.MethodPost, "/v1/split/invites/"+link.Token+"/accept", memberToken, nil),
+		"groups":               performRawRequest(t, router, http.MethodGet, "/v1/split/groups", memberToken, nil),
+		"bills":                performRawRequest(t, router, http.MethodGet, "/v1/split/bills", memberToken, nil),
+		"activity":             performRawRequest(t, router, http.MethodGet, "/v1/split/activity", memberToken, nil),
+	}
+	for name, response := range reads {
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", name, response.Code, response.Body.String())
+		}
+		if !strings.Contains(response.Body.String(), "Rahul") {
+			t.Fatalf("%s should still name Rahul: %s", name, response.Body.String())
+		}
+		if strings.Contains(response.Body.String(), "rahul@ybl") {
+			t.Fatalf("%s showed a member the UPI ID the owner saved for Rahul: %s", name, response.Body.String())
+		}
+	}
+}
+
+// The token in a share or invite link is its only key, so the access log
+// keeps the route, not the path.
+func TestAccessLogKeepsLinkTokensOut(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	var logged []string
+	router.Use(func(c *gin.Context) {
+		c.Next()
+		logged = append(logged, loggedPath(c))
+	})
+	ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	router.GET("/v1/split/share/:token", ok)
+	router.POST("/v1/split/invites/:token/accept", ok)
+	router.GET("/v1/entries/:id", ok)
+
+	for _, request := range [][2]string{
+		{http.MethodGet, "/v1/split/share/s3cr3t-share"},
+		{http.MethodPost, "/v1/split/invites/s3cr3t-invite/accept"},
+		{http.MethodGet, "/v1/entries/42"},
+		{http.MethodGet, "/v1/nothing/here"},
+	} {
+		router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(request[0], request[1], nil))
+	}
+	want := []string{"/v1/split/share/:token", "/v1/split/invites/:token/accept", "/v1/entries/42", "/v1/nothing/here"}
+	if strings.Join(logged, " ") != strings.Join(want, " ") {
+		t.Fatalf("logged %v, want %v", logged, want)
 	}
 }
