@@ -75,6 +75,13 @@ type Subscription struct {
 	// from here with the EMIs confirmed since.
 	OutstandingAmount *Money `gorm:"type:numeric(19,2)" json:"outstanding_amount"`
 	OutstandingOn     string `gorm:"type:varchar(10);not null;default:''" json:"outstanding_on"`
+	// InstalmentsPaid when the lender's figure was entered, so every EMI
+	// counted after it (by hand, logged or not, or by autopay) comes off it.
+	OutstandingPaidBase int `gorm:"not null;default:0" json:"-"`
+	// Investments: payments marked paid without being written to the
+	// transactions. They are confirmed too, so "invested so far" counts them.
+	UnloggedPaid     Money `gorm:"type:numeric(19,2);not null;default:0" json:"-"`
+	UnloggedPayments int   `gorm:"not null;default:0" json:"-"`
 
 	// Filled by the API from confirmed payments, never stored.
 	ConfirmedPayments []ConfirmedPayment `gorm:"-" json:"-"`

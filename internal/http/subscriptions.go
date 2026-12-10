@@ -315,6 +315,11 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 	// too — from the account the user names for this payment, else the item's
 	// own — and filed against the due date it settled, so autopay cannot add
 	// that date again.
+	// An investment paid without writing a transaction is still money put in.
+	if !input.LogTransaction && subscription.Kind == recurringKindInvestment {
+		subscription.UnloggedPaid += subscription.Amount
+		subscription.UnloggedPayments++
+	}
 	var loggedEntry *models.Entry
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if input.LogTransaction {

@@ -105,11 +105,6 @@ func computeRecurringSchedule(subscription models.Subscription, today time.Time)
 		}
 
 		if subscription.Principal > 0 && subscription.OutstandingAmount == nil {
-			interest := subscription.Amount*models.Money(total) - subscription.Principal
-			if interest < 0 {
-				interest = 0
-			}
-			schedule.TotalInterest = &interest
 			if subscription.BillingInterval == subscriptionIntervalMonthly {
 				outstanding := outstandingPrincipal(subscription.Principal, subscription.AnnualRatePct, subscription.Amount, paid)
 				if schedule.Completed {
@@ -129,11 +124,15 @@ func computeRecurringSchedule(subscription models.Subscription, today time.Time)
 	}
 
 	if subscription.Kind == recurringKindLoan && subscription.OutstandingAmount != nil {
-		// What the lender showed, less the EMIs confirmed since that day.
-		paidSince := len(confirmedAfter(subscription.ConfirmedPayments, subscription.OutstandingOn))
-		if subscription.OutstandingOn == "" {
-			paidSince = 0
+		// What the lender showed, less the EMIs counted since: by the
+		// instalment count (mark paid, logged or not, and autopay all move
+		// it), or for a loan with no count by the payments confirmed after
+		// that day.
+		paidSince := subscription.InstalmentsPaid - subscription.OutstandingPaidBase
+		if subscription.OutstandingOn != "" {
+			paidSince = max(paidSince, len(confirmedAfter(subscription.ConfirmedPayments, subscription.OutstandingOn)))
 		}
+		paidSince = max(paidSince, 0)
 		outstanding := *subscription.OutstandingAmount
 		if subscription.BillingInterval == subscriptionIntervalMonthly {
 			outstanding = outstandingPrincipal(outstanding, subscription.AnnualRatePct, subscription.Amount, paidSince)
@@ -153,11 +152,11 @@ func computeRecurringSchedule(subscription models.Subscription, today time.Time)
 		// A payment due on or before the "already invested" date is inside
 		// that figure already.
 		since := confirmedAfter(subscription.ConfirmedPayments, subscription.InvestedBeforeOn)
-		invested := subscription.InvestedBefore
+		invested := subscription.InvestedBefore + subscription.UnloggedPaid
 		for _, payment := range since {
 			invested += payment.Amount
 		}
-		schedule.PaymentsConfirmed = len(subscription.ConfirmedPayments)
+		schedule.PaymentsConfirmed = len(subscription.ConfirmedPayments) + subscription.UnloggedPayments
 		if invested > 0 {
 			schedule.InvestedSoFar = &invested
 		}

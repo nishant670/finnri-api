@@ -154,8 +154,10 @@ func TestLoanOutstandingStartsFromWhatTheLenderShows(t *testing.T) {
 	outstanding := rupees(400000)
 	loan := models.Subscription{
 		Kind: recurringKindLoan, Amount: rupees(12000), BillingInterval: subscriptionIntervalMonthly,
-		NextDueDate: "2027-01-05", TotalInstalments: 48, InstalmentsPaid: 6,
-		Principal: rupees(500000), AnnualRatePct: 12,
+		NextDueDate: "2027-01-05", TotalInstalments: 48, InstalmentsPaid: 8,
+		// The figure was typed when 6 EMIs were counted; 2 have been since.
+		OutstandingPaidBase: 6,
+		Principal:           rupees(500000), AnnualRatePct: 12,
 		OutstandingAmount: &outstanding, OutstandingOn: "2026-11-01",
 		ConfirmedPayments: []models.ConfirmedPayment{
 			{DueDate: "2026-10-05", Amount: rupees(12000)}, // before the figure: already in it
@@ -175,7 +177,7 @@ func TestLoanOutstandingStartsFromWhatTheLenderShows(t *testing.T) {
 	// Without the lender's figure it is worked out as before.
 	loan.OutstandingAmount = nil
 	worked := computeRecurringSchedule(loan, mustDate(t, "2026-12-11"))
-	if worked.OutstandingSource != "worked_out" || *worked.OutstandingPrincipal != outstandingPrincipal(rupees(500000), 12, rupees(12000), 6) {
+	if worked.OutstandingSource != "worked_out" || *worked.OutstandingPrincipal != outstandingPrincipal(rupees(500000), 12, rupees(12000), 8) {
 		t.Fatalf("worked out = %+v", worked)
 	}
 }

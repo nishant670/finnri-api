@@ -393,6 +393,22 @@ func (input subscriptionInput) applyRecurringDetails(subscription *models.Subscr
 	if input.OutstandingOn != nil {
 		subscription.OutstandingOn = strings.TrimSpace(*input.OutstandingOn)
 	}
+	// A figure with no date is a figure as of today: without one, payments
+	// already inside it would be counted again (investments) or none would
+	// ever come off it (loans).
+	today := time.Now().In(indiaLocation()).Format(apiDateLayout)
+	if subscription.InvestedBefore > 0 && subscription.InvestedBeforeOn == "" {
+		subscription.InvestedBeforeOn = today
+	}
+	if subscription.OutstandingAmount != nil {
+		if subscription.OutstandingOn == "" {
+			subscription.OutstandingOn = today
+		}
+		// EMIs counted from here on come off the lender's figure.
+		if input.OutstandingAmount.Set || input.OutstandingOn != nil {
+			subscription.OutstandingPaidBase = subscription.InstalmentsPaid
+		}
+	}
 }
 
 func normalizeRecurringKind(value string) string {
