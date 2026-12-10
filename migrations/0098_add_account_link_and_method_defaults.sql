@@ -1,6 +1,7 @@
 -- Linked ways to pay, and one default per payment method.
 --
--- Numbered 0093: 0092 is taken by the savings-goals work in progress.
+-- Numbered 0098: 0092–0097 landed on testing first (savings goals, money check,
+-- budget pledges, entries index, money write claims, product installs).
 --
 -- linked_account_id: the bank account a debit card or UPI account pays from.
 -- Before this every account was its own pot. A user's ICICI bank account and

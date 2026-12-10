@@ -70,7 +70,7 @@ type Account struct {
 	// its own, its entries still carry its own id (so "which card did I use"
 	// survives), and the bank account's running balance counts them. Nil for
 	// every account that stands alone. See
-	// migrations/0093_add_account_link_and_method_defaults.sql.
+	// migrations/0098_add_account_link_and_method_defaults.sql.
 	LinkedAccountID *uint `json:"linked_account_id"`
 	// IsDefault marks the account a payment method picks first. One per
 	// method (AccountDefaultGroup), not one per user: making a bank account

@@ -676,7 +676,7 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_card_network_check`,
 		`ALTER TABLE accounts ADD CONSTRAINT accounts_card_network_check
 			CHECK (card_network IN ` + sqlList(append([]string{""}, models.CardNetworks...)) + `)`,
-		// See migrations/0093_add_account_link_and_method_defaults.sql.
+		// See migrations/0098_add_account_link_and_method_defaults.sql.
 		// AutoMigrate adds the column from the model; the foreign key is made
 		// here so deleting a bank account unlinks its debit card and UPI
 		// instead of being blocked by GORM's NO ACTION.

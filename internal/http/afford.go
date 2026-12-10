@@ -401,7 +401,7 @@ func loadAffordData(userID uint, now time.Time, withCash bool) (affordLoaded, er
 			if normalizeAccountType(account.Type) == "credit_card" || hints.mealCards[account.ID] {
 				continue
 			}
-			summary := summariseAccount(account, totals[account.ID], cardStatementContext{}, today)
+			summary := summariseAccount(account, totals[account.ID], linkedWaysFor(account.ID, accounts, totals), cardStatementContext{}, today)
 			if summary.RunningBalance == nil {
 				continue
 			}
