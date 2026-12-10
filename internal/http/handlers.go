@@ -65,6 +65,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		log.Fatalf("invalid TRUSTED_PROXIES: %v", err)
 	}
+	r.Use(requestID())
 	r.Use(gin.Recovery())
 	// Sentry sits inside Recovery: it records and repanics, then the existing
 	// recovery layer owns the safe 500 response. With no DSN it is not mounted.
@@ -75,7 +76,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	// trial grant, and the admin audit log all read what this settles.
 	r.Use(resolveClientIP(cfg))
 	r.Use(cors(cfg))
-	r.Use(logging())
+	r.Use(logging(), reportUnhandledResponses())
 
 	if cfg.AuthBearer != "" {
 		r.Use(func(c *gin.Context) {
@@ -2505,6 +2506,7 @@ func cors(cfg *config.Config) gin.HandlerFunc {
 				c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
 				c.Writer.Header().Set("Vary", "Origin")
 				c.Writer.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-Finnri-Batch")
+				c.Writer.Header().Set("Access-Control-Expose-Headers", requestIDHeader)
 				c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			} else if c.Request.Method == http.MethodOptions {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cors_origin_not_allowed"})
@@ -2535,7 +2537,8 @@ func logging() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := timepkg.Now()
 		c.Next()
-		log.Printf("%s %s %d %s", c.Request.Method, loggedPath(c), c.Writer.Status(), timepkg.Since(start))
+		log.Printf("%s %s %d %s request_id=%s user_id=%d", c.Request.Method, loggedPath(c),
+			c.Writer.Status(), timepkg.Since(start), c.Writer.Header().Get(requestIDHeader), c.GetUint("userID"))
 	}
 }
 
