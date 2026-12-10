@@ -58,6 +58,8 @@ var productEventNames = []string{
 	"afford_start_moved",
 	"afford_last_option_opened",
 	"afford_committed",
+	"notification_permission",
+	"screen_opened",
 }
 
 var productEventNameSet = func() map[string]bool {
@@ -120,6 +122,7 @@ func (s *Server) recordProductEvents(c *gin.Context) {
 	var input struct {
 		Platform   string `json:"platform"`
 		AppVersion string `json:"app_version"`
+		InstallID  string `json:"install_id"`
 		Events     []struct {
 			Name  string `json:"name"`
 			Label string `json:"label"`
@@ -146,10 +149,11 @@ func (s *Server) recordProductEvents(c *gin.Context) {
 
 	now := time.Now().UTC()
 	rows := make([]models.ProductEvent, 0, len(input.Events))
+	var signedInAt *time.Time
 	for _, event := range input.Events {
 		name := strings.TrimSpace(event.Name)
 		label := strings.TrimSpace(event.Label)
-		if !productEventNameSet[name] || (label != "" && !validProductEventToken(label, maxProductEventLabelSize)) {
+		if !productEventNameSet[name] || !validProductEventLabel(name, label) {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339, strings.TrimSpace(event.At))
@@ -163,17 +167,44 @@ func (s *Server) recordProductEvents(c *gin.Context) {
 		if now.Sub(at) > maxProductEventAge {
 			continue
 		}
+		if name == "auth_completed" && installIDPattern.MatchString(input.InstallID) &&
+			(signedInAt == nil || at.Before(*signedInAt)) {
+			signedInAt = &at
+		}
 		rows = append(rows, models.ProductEvent{
 			UserID: userID, Name: name, Label: label, Platform: platform, AppVersion: appVersion, OccurredAt: at,
 		})
 	}
 	if len(rows) > 0 {
-		if err := database.DB.Create(&rows).Error; err != nil {
+		if err := database.DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(&rows).Error; err != nil {
+				return err
+			}
+			if signedInAt != nil {
+				return upsertProductInstall(tx, models.ProductInstall{ID: input.InstallID, SignedInAt: signedInAt})
+			}
+			return nil
+		}); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_events"})
 			return
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"accepted": len(rows), "dropped": len(input.Events) - len(rows)})
+}
+
+func validProductEventLabel(name, label string) bool {
+	switch name {
+	case "screen_opened":
+		switch label {
+		case "home", "transactions", "money", "insights", "splits", "profile", "notifications", "billing", "goals", "money_check", "cards", "afford":
+			return true
+		}
+		return false
+	case "notification_permission":
+		return label == "granted" || label == "can_ask" || label == "blocked"
+	default:
+		return label == "" || validProductEventToken(label, maxProductEventLabelSize)
+	}
 }
 
 // GET /v1/admin/analytics/product-funnel
@@ -254,7 +285,12 @@ func (s *Server) getAdminProductFunnel(c *gin.Context) {
 		step["labels"] = labels
 		steps = append(steps, step)
 	}
-	c.JSON(http.StatusOK, gin.H{"start": start, "end": end, "people": people, "steps": steps})
+	installs, err := loadInstallFunnel(start, end)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"start": start, "end": end, "people": people, "steps": steps, "installs": installs})
 }
 
 // purgeOldProductEvents is the retention rule: usage history older than about

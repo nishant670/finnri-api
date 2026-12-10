@@ -142,6 +142,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		billingPublic.POST("/webhook", webhookRateLimit(cfg), s.handleBillingWebhook)
 	}
 
+	r.POST("/v1/analytics/install-events", requestLimits(installEventMaxBytes, cfg.ReqTimeoutSec),
+		rateLimitAt(installEventLimitRPS, installEventLimitBurst, "install-events"), s.recordInstallEvent)
+
 	// A recipient must be able to understand an invite before creating or
 	// signing into an account. This preview deliberately exposes only the group
 	// name, inviter display name, member count and expiry.
