@@ -84,6 +84,10 @@ func runMaintenanceOnce(cfg *config.Config) (maintenanceResult, error) {
 	if _, err := purgeOldProductEvents(time.Now().UTC()); err != nil {
 		return maintenanceResult{}, fmt.Errorf("purge old product events: %w", err)
 	}
+	if err := database.DB.Where("created_at < ?", time.Now().UTC().Add(-productEventRetention)).
+		Delete(&models.ProductInstall{}).Error; err != nil {
+		return maintenanceResult{}, fmt.Errorf("purge old product installs: %w", err)
+	}
 	if err := rollupAdminDailyMetrics(time.Now().UTC().AddDate(0, 0, -1)); err != nil {
 		return maintenanceResult{}, fmt.Errorf("roll up admin metrics: %w", err)
 	}

@@ -431,6 +431,7 @@ func useSmokeDatabase(t *testing.T) {
 		&models.Notification{},
 		&models.Feedback{},
 		&models.ProductEvent{},
+		&models.ProductInstall{},
 		&models.Budget{},
 		&models.BudgetAlert{},
 		&models.MonthlyReview{},
