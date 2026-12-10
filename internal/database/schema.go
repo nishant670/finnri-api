@@ -1889,6 +1889,14 @@ func runtimeSchemaStatements() []string {
 		// "received" on a friend's EMI sent again finds the first settlement.
 		`ALTER TABLE split_settlements
 			ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)`,
+		`CREATE TABLE IF NOT EXISTS money_write_claims (
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    operation VARCHAR(32) NOT NULL,
+    key VARCHAR(128) NOT NULL,
+    digest CHAR(64) NOT NULL,
+    resource_id BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, operation, key)
+)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_settlements_user_idempotency
 			ON split_settlements (user_id, idempotency_key)
 			WHERE idempotency_key IS NOT NULL`,

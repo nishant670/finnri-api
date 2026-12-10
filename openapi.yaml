@@ -2800,6 +2800,12 @@ paths:
   /v1/split/bills:
     post:
       summary: Create a split bill with friend shares
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Reuse the same key when retrying the same write.
+          schema: { type: string, maxLength: 128 }
       requestBody:
         required: true
         content:
@@ -2807,6 +2813,15 @@ paths:
             schema:
               $ref: "#/components/schemas/SplitBillInput"
       responses:
+        "200":
+          description: Earlier write for this key.
+          headers:
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SplitBill"
         "201":
           description: Split bill created
           content:
@@ -2816,7 +2831,8 @@ paths:
         "409":
           description: >
             split_group_holds_emi — the group belongs to a friend's EMI, which
-            holds that EMI's months and nothing else. Carries a message to show.
+            holds that EMI's months and nothing else. A reused key with a
+            different request or deleted bill also returns a conflict.
         "422":
           description: Invalid bill payload or friend ownership
     get:
@@ -2876,6 +2892,12 @@ paths:
   /v1/split/settlements:
     post:
       summary: Record a split settlement
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Reuse the same key when retrying the same write.
+          schema: { type: string, maxLength: 128 }
       requestBody:
         required: true
         content:
@@ -2883,12 +2905,23 @@ paths:
             schema:
               $ref: "#/components/schemas/SplitSettlementInput"
       responses:
+        "200":
+          description: Earlier write for this key.
+          headers:
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SplitSettlement"
         "201":
           description: Settlement created
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SplitSettlement"
+        "409":
+          description: The idempotency key belongs to a different settlement.
         "422":
           description: Invalid settlement payload or friend ownership
     get:
@@ -3160,6 +3193,12 @@ paths:
         money. Partial payments are repeated calls. When from_account_id is
         given, one expense entry is written on that bank account carrying
         purpose_type "card_payment", which dashboard totals exclude.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Reuse the same key when retrying the same write.
+          schema: { type: string, maxLength: 128 }
       requestBody:
         required: true
         content:
@@ -3167,6 +3206,15 @@ paths:
             schema:
               $ref: "#/components/schemas/CardStatementPaymentInput"
       responses:
+        "200":
+          description: Earlier write for this key.
+          headers:
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardStatement"
         "201":
           description: Payment recorded
           content:
@@ -3176,7 +3224,7 @@ paths:
         "404":
           description: Statement not found
         "409":
-          description: Statement has no amount yet
+          description: Statement has no amount yet, or the idempotency key was reused or its payment deleted.
         "422":
           description: Invalid payment fields
   /v1/statements/{id}/payments/{paymentId}:

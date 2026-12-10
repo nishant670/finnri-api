@@ -2394,6 +2394,7 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{&models.AccountRule{}, "account rules"},
 			{&models.Entry{}, "entries"},
 			{&models.EntryKeyClaim{}, "entry key claims"},
+			{&models.MoneyWriteClaim{}, "money write claims"},
 			{&models.Event{}, "events"},
 			{&models.Goal{}, "goals"},
 			{&models.MoneyCheckDecision{}, "money check decisions"},
