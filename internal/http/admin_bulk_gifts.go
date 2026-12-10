@@ -165,7 +165,7 @@ func (s *Server) createAdminBulkGift(c *gin.Context) {
 		if err := database.DB.Where("code = ?", strings.TrimSpace(input.PlanCode)).First(&plan).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 			fields["plan_code"] = "is not a known plan"
 		} else if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"}, "failed_load_billing_plan", err)
 			return
 		} else if period, ok = subscriptionPeriodFor(plan.BillingInterval); !ok {
 			fields["plan_code"] = "has no fixed period to gift"
@@ -195,7 +195,7 @@ func (s *Server) createAdminBulkGift(c *gin.Context) {
 	users := map[uint]models.User{}
 	var found []models.User
 	if err := database.DB.Where("id IN ?", ids).Find(&found).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_users"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_users"}, "failed_load_users", err)
 		return
 	}
 	for _, user := range found {

@@ -72,7 +72,7 @@ func (s *Server) diffCardStatement(c *gin.Context) {
 
 	diff, err := buildStatementDiff(statement, input.Lines)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_cycle_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_cycle_entries"}, "failed_load_cycle_entries", err)
 		return
 	}
 	c.JSON(http.StatusOK, diff)
@@ -128,14 +128,14 @@ func (s *Server) importCardStatementLines(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_import_statement_lines"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_import_statement_lines"}, "failed_import_statement_lines", err)
 		return
 	}
 
 	// Importing shrinks the unaccounted bucket, which is the whole point.
 	reconciliation, err := reconcileStatement(statement)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_reconcile_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_reconcile_statement"}, "failed_reconcile_statement", err)
 		return
 	}
 
@@ -392,7 +392,7 @@ func (s *Server) uploadCardStatementPDF(c *gin.Context) {
 
 	diff, err := buildStatementDiff(statement, read.lines)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_cycle_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_cycle_entries"}, "failed_load_cycle_entries", err)
 		return
 	}
 	diff.Source = "pdf"

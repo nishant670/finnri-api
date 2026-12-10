@@ -77,7 +77,7 @@ func (s *Server) createFeedback(c *gin.Context) {
 	}
 
 	if err := database.DB.Create(&feedback).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_feedback"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_feedback"}, "failed_create_feedback", err)
 		return
 	}
 	c.JSON(http.StatusCreated, feedback)

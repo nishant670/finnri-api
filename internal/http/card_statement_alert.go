@@ -120,7 +120,7 @@ func (s *Server) importCardStatementAlert(c *gin.Context) {
 	responseBytes := len(raw)
 	credits, err := s.finalizeParseSuccess(creditService, usage.ID, subject, action.Code, utf8.RuneCountInString(input.Text), responseBytes, 0, alertUsage)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return
 	}
 
@@ -133,7 +133,7 @@ func (s *Server) importCardStatementAlert(c *gin.Context) {
 	dbErr := database.DB.Where("user_id = ? AND account_id = ? AND statement_date = ?", userID, accountID, parsed.StatementDate).First(&statement).Error
 	created := dbErr == gorm.ErrRecordNotFound
 	if dbErr != nil && dbErr != gorm.ErrRecordNotFound {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_lookup_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_lookup_statement"}, "failed_lookup_statement", nil)
 		return
 	}
 	manualPreserved := !created && statement.Source == "manual" && statement.Status != statementStatusDraft
@@ -153,7 +153,7 @@ func (s *Server) importCardStatementAlert(c *gin.Context) {
 		}
 		statement.Status = deriveStatementStatus(statement.Status, statement.TotalDue, statement.PaidAmount)
 		if err := database.DB.Save(&statement).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 			return
 		}
 	}

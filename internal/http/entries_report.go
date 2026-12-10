@@ -100,7 +100,7 @@ func (s *Server) getTransactionSummaryReport(c *gin.Context) {
 
 	report, err := buildTransactionSummaryReport(query)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_transaction_report"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_transaction_report"}, "failed_load_transaction_report", err)
 		return
 	}
 	c.JSON(http.StatusOK, report)

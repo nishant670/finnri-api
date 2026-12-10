@@ -285,7 +285,7 @@ func loadOwnedGoal(c *gin.Context, userID uint) (models.Goal, bool) {
 		return goal, false
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return goal, false
 	}
 	return goal, true
@@ -301,7 +301,7 @@ func (s *Server) listGoals(c *gin.Context) {
 	}
 	var goals []models.Goal
 	if err := query.Order("created_at desc, id desc").Find(&goals).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_goals"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_goals"}, "failed_list_goals", err)
 		return
 	}
 	sort.SliceStable(goals, func(i, j int) bool {
@@ -312,7 +312,7 @@ func (s *Server) listGoals(c *gin.Context) {
 	})
 	views, err := goalViews(database.DB, userID, goals, goalToday())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_goals"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_goals"}, "failed_list_goals", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"goals": views})
@@ -362,12 +362,12 @@ func (s *Server) createGoal(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_goal"}, "failed_create_goal", err)
 		return
 	}
 	view, err := goalView(database.DB, userID, goal)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	c.JSON(http.StatusCreated, view)
@@ -384,18 +384,18 @@ func (s *Server) getGoal(c *gin.Context) {
 	today := goalToday()
 	view, err := goalView(database.DB, userID, goal)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	months, err := loadGoalMonths(database.DB, userID, goal.ID, today)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	var subscriptions []models.Subscription
 	if err := database.DB.Where("user_id = ? AND goal_id = ?", userID, goal.ID).
 		Order("id").Find(&subscriptions).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	investments := make([]GoalLinkedInvestment, len(subscriptions))
@@ -408,12 +408,12 @@ func (s *Server) getGoal(c *gin.Context) {
 	now := pledgeNow()
 	pledges, err := loadGoalPledges(database.DB, userID, goal.ID, now)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	leaks, err := buildGoalLeaks(userID, goal.ID, now)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	c.JSON(http.StatusOK, GoalDetailResponse{
@@ -477,16 +477,16 @@ func (s *Server) updateGoal(c *gin.Context) {
 	if err := database.DB.Model(&goal).
 		Select("name", "emoji", "kind", "target_amount", "target_date", "monthly_amount", "starting_amount", "updated_at").
 		Updates(&goal).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_goal"}, "failed_update_goal", err)
 		return
 	}
 	if err := database.DB.First(&goal, goal.ID).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	view, err := goalView(database.DB, userID, goal)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	c.JSON(http.StatusOK, view)
@@ -562,12 +562,12 @@ func (s *Server) patchGoal(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_goal"}, "failed_update_goal", err)
 		return
 	}
 	view, err := goalView(database.DB, userID, goal)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_goal"}, "failed_load_goal", err)
 		return
 	}
 	c.JSON(http.StatusOK, view)
@@ -625,7 +625,7 @@ func (s *Server) deleteGoal(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_goal"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_goal"}, "failed_delete_goal", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"unlinked": unlinked})

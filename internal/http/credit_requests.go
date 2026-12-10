@@ -118,7 +118,7 @@ func (s *Server) listCreditRequests(c *gin.Context) {
 	}
 	requests, canRequest, nextAt, err := creditRequestState(user.ID, time.Now().UTC())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"}, "failed_list_credit_requests", err)
 		return
 	}
 	c.JSON(http.StatusOK, creditRequestsPayload(requests, canRequest, nextAt))
@@ -161,7 +161,7 @@ func (s *Server) createCreditRequest(c *gin.Context) {
 	now := time.Now().UTC()
 	_, canRequest, nextAt, err := creditRequestState(user.ID, now)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_credit_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_credit_request"}, "failed_create_credit_request", err)
 		return
 	}
 	if !canRequest {
@@ -182,7 +182,7 @@ func (s *Server) createCreditRequest(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "credit_request_pending"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_credit_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_credit_request"}, "failed_create_credit_request", err)
 		return
 	}
 	c.JSON(http.StatusCreated, request)
@@ -209,7 +209,7 @@ func (s *Server) cancelCreditRequest(c *gin.Context) {
 		Where("id = ? AND status = ?", request.ID, models.CreditRequestPending).
 		Updates(map[string]any{"status": models.CreditRequestCancelled, "updated_at": time.Now().UTC()})
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_cancel_credit_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_cancel_credit_request"}, "failed_cancel_credit_request", nil)
 		return
 	}
 	if result.RowsAffected == 0 {
@@ -250,7 +250,7 @@ func (s *Server) listAdminCreditRequests(c *gin.Context) {
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"}, "failed_list_credit_requests", err)
 		return
 	}
 	var rows []models.CreditRequest
@@ -260,7 +260,7 @@ func (s *Server) listAdminCreditRequests(c *gin.Context) {
 		order = "created_at ASC, id ASC"
 	}
 	if err := query.Preload("User").Order(order).Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"}, "failed_list_credit_requests", err)
 		return
 	}
 
@@ -274,7 +274,7 @@ func (s *Server) listAdminCreditRequests(c *gin.Context) {
 		if err := database.DB.Select("id, user_id, status, credits_granted, created_at").
 			Where("user_id IN ? AND status IN ?", uniqueIDs(userIDs), []string{models.CreditRequestApproved, models.CreditRequestDeclined}).
 			Find(&decided).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_credit_requests"}, "failed_list_credit_requests", err)
 			return
 		}
 	}
@@ -326,7 +326,7 @@ func loadCreditRequestForAdmin(c *gin.Context) (models.CreditRequest, bool) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "credit_request_not_found"})
 		return request, false
 	} else if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_credit_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_credit_request"}, "failed_load_credit_request", err)
 		return request, false
 	}
 	return request, true
@@ -411,7 +411,7 @@ func (s *Server) approveAdminCreditRequest(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_approve_credit_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_approve_credit_request"}, "failed_approve_credit_request", err)
 		return
 	}
 
@@ -438,7 +438,7 @@ func (s *Server) declineAdminCreditRequest(c *gin.Context) {
 			"decided_by_admin_id": adminIDPointer(c), "decided_at": now, "updated_at": now,
 		})
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_decline_credit_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_decline_credit_request"}, "failed_decline_credit_request", nil)
 		return
 	}
 	if result.RowsAffected == 0 {

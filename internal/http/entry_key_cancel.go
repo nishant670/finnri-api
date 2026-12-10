@@ -94,7 +94,7 @@ func (s *Server) cancelEntryKey(c *gin.Context) {
 			Update("cancelled", true).Error
 	})
 	if err != nil {
-		c.JSON(500, gin.H{"error": "entry_key_cancel_failed"})
+		fail(c, 500, gin.H{"error": "entry_key_cancel_failed"}, "entry_key_cancel_failed", err)
 		return
 	}
 	if saved != nil {

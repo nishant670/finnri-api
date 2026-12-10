@@ -477,6 +477,7 @@ func useSmokeDatabase(t *testing.T) {
 		&models.Payment{},
 		&models.PaymentRefund{},
 		&models.PaymentWebhookEvent{},
+		&models.Upload{},
 	); err != nil {
 		t.Fatalf("failed to migrate smoke database: %v", err)
 	}

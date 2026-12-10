@@ -112,7 +112,7 @@ func rejectIfReceiptBatchFull(c *gin.Context, subject billing.CreditSubject, bat
 	}
 	over, err := receiptBatchOverCap(subject, batchID, false)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "receipt_batch_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "receipt_batch_lookup_failed"}, "receipt_batch_lookup_failed", err)
 		return true
 	}
 	if over {
@@ -131,14 +131,14 @@ func claimReceiptBatchSlot(c *gin.Context, credits *billing.CreditService, subje
 	if err := database.DB.Model(&models.AIUsageEvent{}).Where("id = ?", eventID).Update("batch_id", batchID).Error; err != nil {
 		log.Printf("receipt batch tag failed for usage event %d: %v", eventID, err)
 		_, _ = credits.CancelReservation(eventID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "receipt_batch_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "receipt_batch_lookup_failed"}, "receipt_batch_lookup_failed", err)
 		return false
 	}
 	over, err := receiptBatchOverCap(subject, batchID, true)
 	if err != nil || over {
 		_, _ = credits.CancelReservation(eventID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "receipt_batch_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "receipt_batch_lookup_failed"}, "receipt_batch_lookup_failed", err)
 		} else {
 			writeReceiptBatchFull(c)
 		}

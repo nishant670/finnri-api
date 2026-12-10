@@ -63,7 +63,7 @@ func (s *Server) exportEntriesCSV(c *gin.Context) {
 
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_count_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_entries"}, "failed_count_entries", err)
 		return
 	}
 	if total > maxEntryExportRows {
@@ -79,7 +79,7 @@ func (s *Server) exportEntriesCSV(c *gin.Context) {
 		Preload("Account").
 		Order("date desc, created_at desc").
 		Find(&entries).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_export_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_export_entries"}, "failed_export_entries", err)
 		return
 	}
 
@@ -101,12 +101,12 @@ func (s *Server) exportEntriesCSV(c *gin.Context) {
 
 	eventNames, err := eventNamesForEntries(userID, entries)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_export_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_export_entries"}, "failed_export_entries", err)
 		return
 	}
 	body, err := entriesCSV(entries, eventNames)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_export_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_export_entries"}, "failed_export_entries", err)
 		return
 	}
 

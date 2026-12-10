@@ -939,7 +939,7 @@ func refuseBillInEMIGroup(c *gin.Context, groupID *uint) bool {
 	}
 	holds, err := splitGroupHoldsEMI(database.DB, *groupID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"}, "split_group_lookup_failed", err)
 		return true
 	}
 	if holds {

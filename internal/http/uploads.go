@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -122,7 +123,7 @@ func (s *Server) handleUpload(c *gin.Context) {
 	name, err := randomUploadName(extension)
 	if err != nil {
 		log.Printf("failed_save_upload stage=name err=%v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed to save file"}, "failed to save file", err)
 		return
 	}
 
@@ -131,14 +132,39 @@ func (s *Server) handleUpload(c *gin.Context) {
 	// all — and the error alone cannot tell them apart.
 	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
 		log.Printf("failed_save_upload stage=mkdir path=%s err=%v", uploadDir, err)
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed to save file"}, "failed to save file", err)
+		return
+	}
+
+	upload := models.Upload{Name: name, SizeBytes: file.Size, CreatedAt: time.Now().UTC()}
+	if userID := c.GetUint("userID"); userID != 0 {
+		upload.UserID = &userID
+	}
+	switch err := reserveUpload(s.cfg, &upload); {
+	case errors.Is(err, errUploadStorageFull):
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+			"error":   errUploadStorageFull.Error(),
+			"message": "Your attachment space is full. Delete some old attachments, or save without this one.",
+		})
+		return
+	case errors.Is(err, errUploadDailyLimit):
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":   errUploadDailyLimit.Error(),
+			"message": "You have reached today's attachment limit. Try again tomorrow, or save without this one.",
+		})
+		return
+	case err != nil:
+		log.Printf("failed_save_upload stage=record err=%v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
 		return
 	}
 
 	path := filepath.Join(uploadDir, name)
 	if err := c.SaveUploadedFile(file, path); err != nil {
+		_ = os.Remove(path)
+		forgetUpload(name)
 		log.Printf("failed_save_upload stage=write path=%s err=%v", path, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed to save file"}, "failed to save file", err)
 		return
 	}
 

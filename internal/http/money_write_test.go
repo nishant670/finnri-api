@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -224,16 +224,21 @@ func TestWebhookCreditGrantFailureRollsBackCapture(t *testing.T) {
 	body := captureBody(order.OrderID, "pay_retry", 14900)
 	var logs bytes.Buffer
 	func() {
-		previous := log.Writer()
-		log.SetOutput(&logs)
-		defer log.SetOutput(previous)
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		defer slog.SetDefault(previous)
 		if response := postWebhook(t, router, body, "evt_retry"); response.Code != 500 {
 			t.Fatalf("expected failed grant, got %d %s", response.Code, response.Body)
 		}
 	}()
-	const message = "[ERROR] webhook processing failed event=evt_retry type=payment.captured:"
-	if strings.Count(logs.String(), message) != 1 || !strings.Contains(logs.String(), "test grant insert failure") {
-		t.Fatalf("expected one processing failure log with event ID and cause, got %q", logs.String())
+	output := logs.String()
+	if strings.Count(output, `"operation":"webhook_processing_failed"`) != 1 ||
+		!strings.Contains(output, `"route":"/v1/billing/webhook"`) ||
+		!strings.Contains(output, `"error_kind":"*errors.errorString"`) {
+		t.Fatalf("expected one webhook processing failure with a safe error kind, got %q", output)
+	}
+	if strings.Contains(output, "evt_retry") || strings.Contains(output, "test grant insert failure") {
+		t.Fatal("webhook failure log contains the event ID or raw cause")
 	}
 	if payment := loadPayment(t, order.OrderID); payment.Status != models.PaymentStatusCreated {
 		t.Fatal("capture survived a rolled back credit grant")

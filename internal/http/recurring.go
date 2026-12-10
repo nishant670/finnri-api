@@ -202,12 +202,12 @@ func (s *Server) listRecurring(c *gin.Context) {
 	var subscriptions []models.Subscription
 	if err := database.DB.Preload("Account").Where("user_id = ?", userID).
 		Order("next_due_date asc, name asc").Find(&subscriptions).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_recurring"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_recurring"}, "failed_list_recurring", err)
 		return
 	}
 	cardEMIs, err := loadRecurringCardEMIs(userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_card_emis"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_card_emis"}, "failed_list_card_emis", err)
 		return
 	}
 	items := buildSubscriptionResponses(subscriptions, now)

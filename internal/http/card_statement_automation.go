@@ -10,6 +10,7 @@ import (
 
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 /*
@@ -49,7 +50,7 @@ const itemizeReminderDelayDays = 2
 func startCardStatementAutomation(jobs *backgroundJobs) {
 	jobs.start("card_statement_automation", time.Minute, func() {
 		if err := syncAllCardStatements(time.Now()); err != nil {
-			log.Printf("card statement automation failed: %v", err)
+			monitoring.ReportFailure("card_statement_automation", err)
 		}
 	})
 }

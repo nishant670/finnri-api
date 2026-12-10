@@ -298,7 +298,7 @@ func (s *Server) readStatementPDFText(c *gin.Context, text string, anchor time.T
 	applyStatementDateChecks(&summary, text, lines)
 	credits, err := s.finalizeParseSuccess(creditService, usageEvent.ID, subject, action.Code, len(text), responseBytes, 0, usage)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return pdfStatementText{}, false
 	}
 	return pdfStatementText{summary: summary, lines: dedupeStatementLines(0, lines), credits: credits}, true
@@ -397,7 +397,7 @@ func (s *Server) readStatementScreenshots(c *gin.Context) (statementReadResponse
 	}
 	credits, err := s.finalizeParseSuccess(creditService, usageEvent.ID, subject, action.Code, 0, responseBytes, 0, usage)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return statementReadResponse{}, false
 	}
 	anchorLineYears(lines, statementAnchor(summary, s.statementToday()))

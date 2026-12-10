@@ -65,6 +65,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
 		log.Fatalf("invalid TRUSTED_PROXIES: %v", err)
 	}
+	r.Use(requestID())
 	r.Use(gin.Recovery())
 	// Sentry sits inside Recovery: it records and repanics, then the existing
 	// recovery layer owns the safe 500 response. With no DSN it is not mounted.
@@ -75,7 +76,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	// trial grant, and the admin audit log all read what this settles.
 	r.Use(resolveClientIP(cfg))
 	r.Use(cors(cfg))
-	r.Use(logging())
+	r.Use(logging(), reportUnhandledResponses())
 
 	if cfg.AuthBearer != "" {
 		r.Use(func(c *gin.Context) {
@@ -818,7 +819,7 @@ func (s *Server) handleParse(c *gin.Context) {
 			ResponseBytes:    &responseBytes,
 			AudioBytes:       optionalInt64(audioSize),
 		})
-		c.JSON(500, gin.H{"error": "invalid_parse_response"})
+		fail(c, 500, gin.H{"error": "invalid_parse_response"}, "invalid_parse_response", err)
 		return
 	}
 
@@ -944,7 +945,7 @@ func (s *Server) handleParse(c *gin.Context) {
 			InputChars:       &inputChars,
 			AudioBytes:       optionalInt64(audioSize),
 		})
-		c.JSON(500, gin.H{"error": "serialization_failed"})
+		fail(c, 500, gin.H{"error": "serialization_failed"}, "serialization_failed", err)
 		return
 	}
 
@@ -964,7 +965,7 @@ func (s *Server) handleParse(c *gin.Context) {
 			ResponseBytes:    &responseBytes,
 			AudioBytes:       optionalInt64(audioSize),
 		})
-		c.JSON(500, gin.H{"error": "validation_failed"})
+		fail(c, 500, gin.H{"error": "validation_failed"}, "validation_failed", err)
 		return
 	}
 	if !res.Valid() {
@@ -1018,7 +1019,7 @@ func (s *Server) handleParse(c *gin.Context) {
 		parseUsage,
 	)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "credit_finalization_failed"})
+		fail(c, 500, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return
 	}
 	for key, value := range credits {
@@ -1235,7 +1236,7 @@ func writeCreditReservationError(c *gin.Context, allowance billing.AllowanceResu
 		return
 	}
 	if !errors.Is(err, billing.ErrAllowanceDenied) {
-		c.JSON(500, gin.H{"error": "credit_reservation_failed"})
+		fail(c, 500, gin.H{"error": "credit_reservation_failed"}, "credit_reservation_failed", nil)
 		return
 	}
 
@@ -1320,7 +1321,7 @@ func (s *Server) saveEntry(c *gin.Context) {
 			if err == gorm.ErrRecordNotFound {
 				c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"account_id": "must belong to the current user"}})
 			} else {
-				c.JSON(500, gin.H{"error": "account_lookup_failed"})
+				fail(c, 500, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 			}
 			return
 		}
@@ -1336,7 +1337,7 @@ func (s *Server) saveEntry(c *gin.Context) {
 		input.Mode = resolvedMode
 	}
 	if fields, err := validateEntrySplitReferences(userID, input.Split); err != nil {
-		c.JSON(500, gin.H{"error": "split_lookup_failed"})
+		fail(c, 500, gin.H{"error": "split_lookup_failed"}, "split_lookup_failed", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
@@ -1351,7 +1352,7 @@ func (s *Server) saveEntry(c *gin.Context) {
 	input.PurposeType = serverOwnedPurposeType("", input.PurposeType)
 	if input.EventID != nil {
 		if message, err := entryEventProblem(userID, *input.EventID, input.Type, input.PurposeType); err != nil {
-			c.JSON(500, gin.H{"error": "event_lookup_failed"})
+			fail(c, 500, gin.H{"error": "event_lookup_failed"}, "event_lookup_failed", err)
 			return
 		} else if message != "" {
 			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"event_id": message}})
@@ -1360,7 +1361,7 @@ func (s *Server) saveEntry(c *gin.Context) {
 	}
 	if input.GoalID != nil {
 		if message, err := entryGoalProblem(userID, *input.GoalID, input.Type, input.PurposeType, input.Tag); err != nil {
-			c.JSON(500, gin.H{"error": "goal_lookup_failed"})
+			fail(c, 500, gin.H{"error": "goal_lookup_failed"}, "goal_lookup_failed", err)
 			return
 		} else if message != "" {
 			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"goal_id": message}})
@@ -1386,7 +1387,7 @@ func (s *Server) saveEntry(c *gin.Context) {
 			c.JSON(200, existing)
 			return
 		} else if err != gorm.ErrRecordNotFound {
-			c.JSON(500, gin.H{"error": "idempotency_lookup_failed"})
+			fail(c, 500, gin.H{"error": "idempotency_lookup_failed"}, "idempotency_lookup_failed", nil)
 			return
 		}
 	}
@@ -1446,7 +1447,7 @@ func (s *Server) saveEntry(c *gin.Context) {
 				return
 			}
 		}
-		c.JSON(500, gin.H{"error": "failed_create_entry"})
+		fail(c, 500, gin.H{"error": "failed_create_entry"}, "failed_create_entry", err)
 		return
 	}
 	_ = database.DB.Preload("Account").First(&entry, entry.ID).Error
@@ -1488,7 +1489,7 @@ func (s *Server) listEntries(c *gin.Context) {
 	listQuery := query.Session(&gorm.Session{})
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_count_entries"})
+		fail(c, 500, gin.H{"error": "failed_count_entries"}, "failed_count_entries", err)
 		return
 	}
 
@@ -1497,13 +1498,13 @@ func (s *Server) listEntries(c *gin.Context) {
 		Limit(pageSize).
 		Offset((page - 1) * pageSize).
 		Find(&entries).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_entries"})
+		fail(c, 500, gin.H{"error": "failed_list_entries"}, "failed_list_entries", err)
 		return
 	}
 
 	categoryCounts, err := entryCategoryCounts(userID, c)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_count_entries"})
+		fail(c, 500, gin.H{"error": "failed_count_entries"}, "failed_count_entries", err)
 		return
 	}
 
@@ -1653,7 +1654,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 			if err == gorm.ErrRecordNotFound {
 				c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"account_id": "must belong to the current user"}})
 			} else {
-				c.JSON(500, gin.H{"error": "account_lookup_failed"})
+				fail(c, 500, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 			}
 			return
 		}
@@ -1712,7 +1713,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 		var refunded models.Entry
 		if err := ownedEntries(database.DB, userID).Where("id = ? AND refund_entry_id = ?", *entry.RefundOfEntryID, entry.ID).
 			Limit(1).Find(&refunded).Error; err != nil {
-			c.JSON(500, gin.H{"error": "failed_update_entry"})
+			fail(c, 500, gin.H{"error": "failed_update_entry"}, "failed_update_entry", err)
 			return
 		}
 		if refunded.RefundSplit != nil {
@@ -1752,7 +1753,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 			return
 		}
 		if fields, err := validateEntrySplitReferences(userID, input.Split.Value); err != nil {
-			c.JSON(500, gin.H{"error": "split_lookup_failed"})
+			fail(c, 500, gin.H{"error": "split_lookup_failed"}, "split_lookup_failed", err)
 			return
 		} else if len(fields) > 0 {
 			c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
@@ -1777,7 +1778,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 		eventID = input.EventID.Value
 		if eventID != nil {
 			if message, err := entryEventProblem(userID, *eventID, entryType, purposeType); err != nil {
-				c.JSON(500, gin.H{"error": "event_lookup_failed"})
+				fail(c, 500, gin.H{"error": "event_lookup_failed"}, "event_lookup_failed", err)
 				return
 			} else if message != "" {
 				c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"event_id": message}})
@@ -1799,7 +1800,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 		goalID = input.GoalID.Value
 		if goalID != nil {
 			if message, err := entryGoalProblem(userID, *goalID, entryType, purposeType, entryTag); err != nil {
-				c.JSON(500, gin.H{"error": "goal_lookup_failed"})
+				fail(c, 500, gin.H{"error": "goal_lookup_failed"}, "goal_lookup_failed", err)
 				return
 			} else if message != "" {
 				c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"goal_id": message}})
@@ -1909,7 +1910,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 			Updates(map[string]any{"mode": entry.Mode, "category": entry.Category,
 				"merchant": entry.Merchant, "tag": entry.Tag, "time": entry.Time, "attachment": entry.Attachment}).Error
 	}); err != nil {
-		c.JSON(500, gin.H{"error": "failed_update_entry"})
+		fail(c, 500, gin.H{"error": "failed_update_entry"}, "failed_update_entry", err)
 		return
 	}
 	deleteDroppedFiles(previousFiles, entry.Attachment)
@@ -1992,7 +1993,7 @@ func (s *Server) deleteEntry(c *gin.Context) {
 			c.JSON(404, gin.H{"error": "entry not found"})
 			return
 		}
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 
@@ -2015,7 +2016,7 @@ func (s *Server) deleteEntry(c *gin.Context) {
 			c.JSON(404, gin.H{"error": "entry not found"})
 			return
 		}
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 	// Removed only if no other record still names them.
@@ -2030,7 +2031,7 @@ func (s *Server) listQuickPrompts(c *gin.Context) {
 
 	var prompts []models.QuickPrompt
 	if err := database.DB.Where("user_id = ?", userID).Find(&prompts).Error; err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 
@@ -2063,14 +2064,14 @@ func (s *Server) saveQuickPrompt(c *gin.Context) {
 	prompt.ID = 0
 	prompt.UserID = userID
 	if fields, err := normalizeQuickPrompt(&prompt, userID); err != nil {
-		c.JSON(500, gin.H{"error": "account_lookup_failed"})
+		fail(c, 500, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_quick_prompt", "fields": fields})
 		return
 	}
 	if err := database.DB.Create(&prompt).Error; err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 
@@ -2099,14 +2100,14 @@ func (s *Server) updateQuickPrompt(c *gin.Context) {
 	prompt.ID = uint(id)
 	prompt.UserID = userID
 	if fields, err := normalizeQuickPrompt(&prompt, userID); err != nil {
-		c.JSON(500, gin.H{"error": "account_lookup_failed"})
+		fail(c, 500, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_quick_prompt", "fields": fields})
 		return
 	}
 	if err := database.DB.Save(&prompt).Error; err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 
@@ -2159,7 +2160,7 @@ func (s *Server) deleteQuickPrompt(c *gin.Context) {
 	}
 
 	if err := database.DB.Where("id = ? AND user_id = ?", id, userID).Delete(&models.QuickPrompt{}).Error; err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 
@@ -2242,11 +2243,11 @@ func (s *Server) updateProfile(c *gin.Context) {
 	user.Username = payload.Username
 
 	if err := database.DB.Save(&user).Error; err != nil {
-		c.JSON(500, gin.H{"error": "Failed to update profile."})
+		fail(c, 500, gin.H{"error": "Failed to update profile."}, "Failed to update profile.", err)
 		return
 	}
 	if err := reconcileSplitIdentities(database.DB, user.ID); err != nil {
-		c.JSON(500, gin.H{"error": "Failed to reconcile split identities."})
+		fail(c, 500, gin.H{"error": "Failed to reconcile split identities."}, "Failed to reconcile split identities.", err)
 		return
 	}
 
@@ -2275,7 +2276,7 @@ func (s *Server) deleteUser(c *gin.Context) {
 
 	attachments, err := deleteUserData(database.DB, user)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_delete_user"})
+		fail(c, 500, gin.H{"error": "failed_delete_user"}, "failed_delete_user", err)
 		return
 	}
 	deleteLocalUploadFiles(attachments)
@@ -2321,6 +2322,23 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 		if err := tx.Model(&models.Payment{}).Where("user_id = ?", user.ID).
 			Updates(map[string]any{"user_id": nil, "subscription_id": nil}).Error; err != nil {
 			return fmt.Errorf("detach payments: %w", err)
+		}
+
+		// Everything the person uploaded goes with them, including files they
+		// never attached: deleteLocalUploadFiles removes each one no record names
+		// once this commits. A file somebody else's record still names (a shared
+		// split receipt) stays, and keeps its row without the person.
+		var uploaded []string
+		if err := tx.Model(&models.Upload{}).Where("user_id = ?", user.ID).
+			Pluck("name", &uploaded).Error; err != nil {
+			return fmt.Errorf("list uploads: %w", err)
+		}
+		for _, name := range uploaded {
+			attachments = append(attachments, uploadDir+"/"+name)
+		}
+		if err := tx.Model(&models.Upload{}).Where("user_id = ?", user.ID).
+			Update("user_id", nil).Error; err != nil {
+			return fmt.Errorf("detach uploads: %w", err)
 		}
 
 		guestDeviceHash := ""
@@ -2473,6 +2491,10 @@ func localUploadPathFromAttachment(raw string) (string, bool) {
 
 // deleteLocalUploadFiles removes the files no record names any more. Call it
 // after the change that dropped the references has committed.
+//
+// It acts only on uploads/<name>. A value that points deeper is left alone: the
+// lookups below go by the last part of the path, so a deeper path ending in a
+// real file's name once had that file's record dropped while the file stayed.
 func deleteLocalUploadFiles(attachments []string) {
 	seen := make(map[string]struct{}, len(attachments))
 	for _, attachment := range attachments {
@@ -2484,22 +2506,35 @@ func deleteLocalUploadFiles(attachments []string) {
 			continue
 		}
 		seen[path] = struct{}{}
-		if isRespelledUpload(filepath.Base(path)) {
+		base := filepath.Base(path)
+		if path != filepath.Join(uploadDir, base) || strings.HasPrefix(base, ".") {
+			continue
+		}
+		if isRespelledUpload(base) {
 			continue
 		}
 		// When that cannot be checked the file stays: an orphan can be swept
 		// later, a removed receipt cannot be brought back.
-		owners, err := uploadReferenceOwners(filepath.Base(path))
+		owners, err := uploadReferenceOwners(base)
 		if err != nil {
-			log.Printf("failed_delete_upload file=%s stage=references err=%v", filepath.Base(path), err)
+			log.Printf("failed_delete_upload file=%s stage=references err=%v", base, err)
 			continue
 		}
 		if len(owners) > 0 {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("failed_delete_upload file=%s err=%v", filepath.Base(path), err)
+			log.Printf("failed_delete_upload file=%s err=%v", base, err)
+			continue
 		}
+		// A sweep may have set the file aside already; that copy goes too.
+		if name, ok := safeUploadName(base); ok {
+			if err := os.Remove(filepath.Join(uploadTrashDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("failed_delete_upload file=%s stage=trash err=%v", base, err)
+				continue
+			}
+		}
+		forgetUpload(base)
 	}
 }
 
@@ -2512,6 +2547,7 @@ func cors(cfg *config.Config) gin.HandlerFunc {
 				c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
 				c.Writer.Header().Set("Vary", "Origin")
 				c.Writer.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-Finnri-Batch")
+				c.Writer.Header().Set("Access-Control-Expose-Headers", requestIDHeader)
 				c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			} else if c.Request.Method == http.MethodOptions {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cors_origin_not_allowed"})
@@ -2542,7 +2578,8 @@ func logging() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := timepkg.Now()
 		c.Next()
-		log.Printf("%s %s %d %s", c.Request.Method, loggedPath(c), c.Writer.Status(), timepkg.Since(start))
+		log.Printf("%s %s %d %s request_id=%s user_id=%d", c.Request.Method, loggedPath(c),
+			c.Writer.Status(), timepkg.Since(start), c.Writer.Header().Get(requestIDHeader), c.GetUint("userID"))
 	}
 }
 
@@ -2615,7 +2652,7 @@ func (s *Server) saveAccount(c *gin.Context) {
 	account := models.Account{UserID: userID}
 	input.apply(&account)
 	if fields, err := applyAccountCardProduct(input, &account); err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_card_product"})
+		fail(c, 500, gin.H{"error": "failed_load_card_product"}, "failed_load_card_product", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_account", "fields": fields})
@@ -2635,7 +2672,7 @@ func (s *Server) saveAccount(c *gin.Context) {
 	}
 	var accountCount int64
 	if err := database.DB.Model(&models.Account{}).Where("user_id = ?", userID).Count(&accountCount).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_count_accounts"})
+		fail(c, 500, gin.H{"error": "failed_count_accounts"}, "failed_count_accounts", err)
 		return
 	}
 	if accountCount == 0 {
@@ -2652,7 +2689,7 @@ func (s *Server) saveAccount(c *gin.Context) {
 		// A new account has no entries, so linking it moves no balance.
 		return saveAccountWithLink(tx, userID, &account, accountLinkCarry{}, true)
 	}); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 	hydrateAccountProvider(&account)
@@ -2672,7 +2709,7 @@ func (s *Server) listAccounts(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 	var accounts []models.Account
 	if err := database.DB.Where("user_id = ?", userID).Find(&accounts).Error; err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 	hydrateAccountProviders(accounts)
@@ -2683,19 +2720,19 @@ func (s *Server) listAccounts(c *gin.Context) {
 	monthStart, monthEnd := monthToDateWindow(timepkg.Now().In(location))
 	totals, err := loadAccountLedgerTotals(userID, monthStart, monthEnd)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_account_activity"})
+		fail(c, 500, gin.H{"error": "failed_load_account_activity"}, "failed_load_account_activity", err)
 		return
 	}
 	// Credit cards prefer their latest bill over the ledger's own arithmetic.
 	statements, err := loadCardStatementContexts(userID, creditCardIDs(accounts))
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_card_statements"})
+		fail(c, 500, gin.H{"error": "failed_load_card_statements"}, "failed_load_card_statements", err)
 		return
 	}
 	now := timepkg.Now().In(location)
 	summarised := summariseAccounts(accounts, totals, statements, truncateDate(now).Format(apiDateLayout))
 	if err := attachAnnualFeeStatus(summarised, now); err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_annual_fee"})
+		fail(c, 500, gin.H{"error": "failed_load_annual_fee"}, "failed_load_annual_fee", err)
 		return
 	}
 	c.JSON(200, summarised)
@@ -2729,7 +2766,7 @@ func (s *Server) updateAccount(c *gin.Context) {
 	}
 	input.apply(&account)
 	if fields, err := applyAccountCardProduct(input, &account); err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_card_product"})
+		fail(c, 500, gin.H{"error": "failed_load_card_product"}, "failed_load_card_product", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_account", "fields": fields})
@@ -2749,7 +2786,7 @@ func (s *Server) updateAccount(c *gin.Context) {
 		}
 		opening, err := openingForCurrentBalance(userID, account.ID, *input.CurrentBalance)
 		if err != nil {
-			c.JSON(500, gin.H{"error": "failed_load_account_activity"})
+			fail(c, 500, gin.H{"error": "failed_load_account_activity"}, "failed_load_account_activity", err)
 			return
 		}
 		account.Balance = opening
@@ -2768,7 +2805,7 @@ func (s *Server) updateAccount(c *gin.Context) {
 		}
 		return saveAccountWithLink(tx, userID, &account, carry, false)
 	}); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 	hydrateAccountProvider(&account)
@@ -2803,7 +2840,7 @@ func (s *Server) markCardPaidOff(c *gin.Context) {
 	if err := database.DB.Model(&models.CardStatement{}).
 		Where("user_id = ? AND account_id = ? AND status <> ?", userID, account.ID, statementStatusDraft).
 		Count(&pricedStatements).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_check_card_statements"})
+		fail(c, 500, gin.H{"error": "failed_check_card_statements"}, "failed_check_card_statements", err)
 		return
 	}
 	if pricedStatements > 0 {
@@ -2844,7 +2881,7 @@ func (s *Server) markCardPaidOff(c *gin.Context) {
 				c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "account not found"}})
 				return
 			}
-			c.JSON(500, gin.H{"error": "failed_mark_card_paid_off"})
+			fail(c, 500, gin.H{"error": "failed_mark_card_paid_off"}, "failed_mark_card_paid_off", err)
 			return
 		}
 		paidOn := strings.TrimSpace(input.PaidOn)
@@ -2873,7 +2910,7 @@ func (s *Server) markCardPaidOff(c *gin.Context) {
 			"card_ledger_reset_at": now, "card_ledger_reset_entry_id": lastEntryID,
 		}).Error
 	}); err != nil {
-		c.JSON(500, gin.H{"error": "failed_mark_card_paid_off"})
+		fail(c, 500, gin.H{"error": "failed_mark_card_paid_off"}, "failed_mark_card_paid_off", err)
 		return
 	}
 	account.CardLedgerResetAt = &now
@@ -2894,7 +2931,7 @@ func (s *Server) deleteAccount(c *gin.Context) {
 	}
 	var entryCount int64
 	if err := database.DB.Model(&models.Entry{}).Where("account_id = ? AND user_id = ?", id, userID).Count(&entryCount).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_check_account_usage"})
+		fail(c, 500, gin.H{"error": "failed_check_account_usage"}, "failed_check_account_usage", err)
 		return
 	}
 	if entryCount > 0 {
@@ -2912,7 +2949,7 @@ func (s *Server) deleteAccount(c *gin.Context) {
 	}
 	var accountCount int64
 	if err := database.DB.Model(&models.Account{}).Where("user_id = ?", userID).Count(&accountCount).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_count_accounts"})
+		fail(c, 500, gin.H{"error": "failed_count_accounts"}, "failed_count_accounts", err)
 		return
 	}
 	if accountCount <= 1 {
@@ -2949,7 +2986,7 @@ func (s *Server) deleteAccount(c *gin.Context) {
 		}
 		return nil
 	}); err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
+		fail(c, 500, gin.H{"error": err.Error()}, "server_response", err)
 		return
 	}
 	c.JSON(200, gin.H{"message": "account deleted"})

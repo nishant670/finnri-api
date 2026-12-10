@@ -1045,7 +1045,7 @@ func (s *Server) getMoneyCheck(c *gin.Context) {
 	check, err := buildMoneyCheck(scope)
 	if err != nil {
 		log.Printf("[WARN] money check user=%d month=%s: %v", userID, month, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_money_check"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_money_check"}, "failed_load_money_check", err)
 		return
 	}
 	c.JSON(http.StatusOK, check)
@@ -1205,7 +1205,7 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 			DoUpdates: clause.AssignmentColumns(columns),
 		}).Create(&row).Error
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_money_check_decision"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_money_check_decision"}, "failed_save_money_check_decision", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})

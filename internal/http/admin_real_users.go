@@ -89,7 +89,7 @@ func (s *Server) updateAdminUserTest(c *gin.Context) {
 	}
 	result := database.DB.Model(&models.User{}).Where("id = ?", id).Updates(updates)
 	if result.Error != nil {
-		c.JSON(500, gin.H{"error": "failed_update_user"})
+		fail(c, 500, gin.H{"error": "failed_update_user"}, "failed_update_user", nil)
 		return
 	}
 	if result.RowsAffected == 0 {
@@ -171,7 +171,7 @@ func (s *Server) listAdminTrials(c *gin.Context) {
 
 	rows, err := buildTrialRows(time.Now().UTC(), days, adminIncludeTest(c))
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_trials"})
+		fail(c, 500, gin.H{"error": "failed_load_trials"}, "failed_load_trials", err)
 		return
 	}
 	counts := map[string]int{}
