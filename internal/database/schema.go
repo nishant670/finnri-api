@@ -1367,6 +1367,23 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE money_check_decisions DROP CONSTRAINT IF EXISTS money_check_decisions_snooze_check`,
 		`ALTER TABLE money_check_decisions ADD CONSTRAINT money_check_decisions_snooze_check
 			CHECK (decision <> 'snoozed' OR snooze_until IS NOT NULL)`,
+		// See migrations/0094_add_budget_goal_pledges.sql. AutoMigrate adds
+		// the columns from the model; the key is made here so deleting a goal
+		// clears budgets.goal_id instead of being blocked by NO ACTION.
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS goal_id BIGINT`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledge_amount NUMERIC(19,2)`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledge_baseline NUMERIC(19,2)`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledged_at TIMESTAMPTZ`,
+		`CREATE INDEX IF NOT EXISTS idx_budgets_goal_id ON budgets (goal_id) WHERE goal_id IS NOT NULL`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS fk_budgets_goal`,
+		`ALTER TABLE budgets ADD CONSTRAINT fk_budgets_goal
+			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_amount_check`,
+		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_amount_check
+			CHECK (pledge_amount IS NULL OR pledge_amount > 0)`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_baseline_check`,
+		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_baseline_check
+			CHECK (pledge_baseline IS NULL OR pledge_baseline > 0)`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,

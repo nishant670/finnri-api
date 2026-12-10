@@ -582,7 +582,7 @@ func TestMoneyCheckEndpointAndDecisions(t *testing.T) {
 	check := performJSONRequest[MoneyCheckResponse](t, router, http.MethodGet, "/v1/money-check", token, nil, http.StatusOK)
 	dupKey := fmt.Sprintf("dup:%d:%d", first.ID, second.ID)
 	priceKey := fmt.Sprintf("price:sub:%d:649", subscription.ID)
-	if check.Month != "2026-11" || check.Label != "November 2026" || len(check.Done) != 0 || len(check.Checked) != 6 ||
+	if check.Month != "2026-11" || check.Label != "November 2026" || len(check.Done) != 0 || len(check.Checked) != 7 ||
 		strings.Join(mcKeys(check.Findings), ",") != "fee:2026-11,"+dupKey+","+priceKey || check.FeesYTD != 700 {
 		t.Fatalf("check = %+v", check)
 	}

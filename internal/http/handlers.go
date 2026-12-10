@@ -266,6 +266,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.PUT("/goals/:id", s.updateGoal)
 		authorized.PATCH("/goals/:id", s.patchGoal)
 		authorized.DELETE("/goals/:id", s.deleteGoal)
+		authorized.POST("/goals/:id/pledges", s.createGoalPledge)
+		authorized.DELETE("/goals/:id/pledges/:budgetId", s.deleteGoalPledge)
 		authorized.GET("/reports/transactions/summary", s.getTransactionSummaryReport)
 		authorized.GET("/entries/:id", s.getEntry)
 		authorized.POST("/entry-keys/:key/cancel", s.cancelEntryKey)

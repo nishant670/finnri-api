@@ -63,7 +63,7 @@ const (
 )
 
 // moneyCheckChecked is what the empty state says was looked at.
-var moneyCheckChecked = []string{"duplicates", "fees", "price_rises", "missing_bills", "refunds", "owed"}
+var moneyCheckChecked = []string{"duplicates", "fees", "price_rises", "missing_bills", "refunds", "owed", "leaks"}
 
 type MoneyCheckFinding struct {
 	Key      string         `json:"key"`
@@ -75,6 +75,9 @@ type MoneyCheckFinding struct {
 	Amount   float64        `json:"amount"`
 	EntryIDs []uint         `json:"entry_ids"`
 	Action   map[string]any `json:"action"`
+	// Leaks (creep, repeat) as a share of the pinned goal's month; see
+	// money_check_leaks.go.
+	GoalShare *MoneyCheckGoalShare `json:"goal_share,omitempty"`
 	// Only on findings in `done`.
 	Decision string `json:"decision,omitempty"`
 }
@@ -254,6 +257,10 @@ func runMoneyChecks(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 		checkMoneyPatterns,
 		checkMoneyRefunds,
 		checkMoneyOwed,
+		checkMoneyCreep,
+		checkMoneyRepeats,
+		checkMoneyFreed,
+		checkMoneyLeftOver,
 	}
 	all := []MoneyCheckFinding{}
 	for _, check := range checks {
@@ -1191,12 +1198,17 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
+// moneyCheckKeyHasMonth: key prefixes that end in the finding's month.
+var moneyCheckKeyHasMonth = map[string]bool{
+	"fee": true, "missing": true, "creep": true, "repeat": true, "freed": true, "leftover": true,
+}
+
 // findMoneyCheckFinding looks for the key in the month it names (fee and
 // missing-bill keys carry one), else in the last three closed months.
 func findMoneyCheckFinding(userID uint, key string, location *time.Location, now time.Time) (string, *string) {
 	months := []string{}
 	parts := strings.Split(key, ":")
-	if last := parts[len(parts)-1]; (parts[0] == "fee" || parts[0] == "missing") && len(last) == 7 {
+	if last := parts[len(parts)-1]; moneyCheckKeyHasMonth[parts[0]] && len(last) == 7 {
 		months = append(months, last)
 	}
 	closed := mostRecentClosedMonth(now)

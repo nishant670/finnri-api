@@ -66,6 +66,11 @@ type GoalDetailResponse struct {
 	Goal        GoalView               `json:"goal"`
 	Months      []GoalMonth            `json:"months"`
 	Investments []GoalLinkedInvestment `json:"investments"`
+	// Pledges are the category budgets lowered for this goal (B4b).
+	Pledges []GoalPledge `json:"pledges"`
+	// Leaks are last month's money-check leaks that concern this goal: up to
+	// five, biggest first, none the user already decided.
+	Leaks []MoneyCheckFinding `json:"leaks"`
 }
 
 func goalToday() time.Time {
@@ -400,7 +405,20 @@ func (s *Server) getGoal(c *gin.Context) {
 			BillingInterval: subscription.BillingInterval, Status: subscription.Status,
 		}
 	}
-	c.JSON(http.StatusOK, GoalDetailResponse{Goal: view, Months: months, Investments: investments})
+	now := pledgeNow()
+	pledges, err := loadGoalPledges(database.DB, userID, goal.ID, now)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		return
+	}
+	leaks, err := buildGoalLeaks(userID, goal.ID, now)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
+		return
+	}
+	c.JSON(http.StatusOK, GoalDetailResponse{
+		Goal: view, Months: months, Investments: investments, Pledges: pledges, Leaks: leaks,
+	})
 }
 
 // loadGoalMonths is the net set aside in each of the last six months, oldest
@@ -590,6 +608,12 @@ func (s *Server) deleteGoal(c *gin.Context) {
 		if err := tx.Model(&models.Subscription{}).
 			Where("user_id = ? AND goal_id = ?", userID, goal.ID).
 			Update("goal_id", nil).Error; err != nil {
+			return err
+		}
+		// Pledge budgets stay, as ordinary budgets.
+		if err := tx.Model(&models.Budget{}).
+			Where("user_id = ? AND goal_id = ?", userID, goal.ID).
+			Updates(map[string]any{"goal_id": nil, "pledge_amount": nil, "pledge_baseline": nil, "pledged_at": nil}).Error; err != nil {
 			return err
 		}
 		if err := tx.Where("id = ? AND user_id = ?", goal.ID, userID).Delete(&models.Goal{}).Error; err != nil {

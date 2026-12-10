@@ -7,18 +7,27 @@ import (
 )
 
 type Budget struct {
-	ID                    uint      `gorm:"primaryKey" json:"id"`
-	UserID                uint      `gorm:"index;not null" json:"user_id"`
-	User                  User      `json:"-" gorm:"foreignKey:UserID"`
-	Name                  string    `gorm:"type:varchar(120);not null" json:"name"`
-	Period                string    `gorm:"type:varchar(16);not null;default:monthly" json:"period"`
-	Category              string    `gorm:"type:varchar(80);index" json:"category"`
-	LimitAmount           Money     `gorm:"type:numeric(19,2);not null" json:"limit_amount"`
-	Currency              string    `gorm:"type:char(3);not null;default:INR" json:"currency"`
-	AlertThresholdPercent int       `gorm:"not null;default:80" json:"alert_threshold_percent"`
-	Active                bool      `gorm:"not null;default:true" json:"active"`
-	CreatedAt             time.Time `json:"created_at"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	ID                    uint   `gorm:"primaryKey" json:"id"`
+	UserID                uint   `gorm:"index;not null" json:"user_id"`
+	User                  User   `json:"-" gorm:"foreignKey:UserID"`
+	Name                  string `gorm:"type:varchar(120);not null" json:"name"`
+	Period                string `gorm:"type:varchar(16);not null;default:monthly" json:"period"`
+	Category              string `gorm:"type:varchar(80);index" json:"category"`
+	LimitAmount           Money  `gorm:"type:numeric(19,2);not null" json:"limit_amount"`
+	Currency              string `gorm:"type:char(3);not null;default:INR" json:"currency"`
+	AlertThresholdPercent int    `gorm:"not null;default:80" json:"alert_threshold_percent"`
+	Active                bool   `gorm:"not null;default:true" json:"active"`
+	// A pledge (B4b): the savings goal this budget was lowered for, what the
+	// user pledged to spend less each month, and the category's usual spend
+	// when they did (the median of three closed months). The limit is
+	// baseline − pledge. The key to goals is runtime SQL with ON DELETE SET
+	// NULL (migrations/0094_add_budget_goal_pledges.sql).
+	GoalID         *uint      `gorm:"index" json:"goal_id"`
+	PledgeAmount   *Money     `gorm:"type:numeric(19,2)" json:"pledge_amount"`
+	PledgeBaseline *Money     `gorm:"type:numeric(19,2)" json:"pledge_baseline"`
+	PledgedAt      *time.Time `json:"-"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 type BudgetAlert struct {
