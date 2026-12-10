@@ -1345,6 +1345,28 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS fk_subscriptions_goal`,
 		`ALTER TABLE subscriptions ADD CONSTRAINT fk_subscriptions_goal
 			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		// See migrations/0093_add_money_check_decisions.sql. Created here, not
+		// by AutoMigrate, so the user key cascades instead of being NO ACTION.
+		`CREATE TABLE IF NOT EXISTS money_check_decisions (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			finding_key VARCHAR(255) NOT NULL,
+			decision VARCHAR(16) NOT NULL,
+			snooze_until DATE,
+			month VARCHAR(7) NOT NULL DEFAULT '',
+			finding JSONB,
+			decided_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_money_check_decisions_user_key
+			ON money_check_decisions (user_id, finding_key)`,
+		`ALTER TABLE money_check_decisions DROP CONSTRAINT IF EXISTS money_check_decisions_decision_check`,
+		`ALTER TABLE money_check_decisions ADD CONSTRAINT money_check_decisions_decision_check
+			CHECK (decision IN ` + sqlList(models.MoneyCheckDecisions) + `)`,
+		`ALTER TABLE money_check_decisions DROP CONSTRAINT IF EXISTS money_check_decisions_snooze_check`,
+		`ALTER TABLE money_check_decisions ADD CONSTRAINT money_check_decisions_snooze_check
+			CHECK (decision <> 'snoozed' OR snooze_until IS NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,

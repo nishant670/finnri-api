@@ -1313,27 +1313,7 @@ type recurringInterval struct {
 }
 
 func detectRecurringCandidates(entries []models.Entry, dateRange dashboardRange) []DashboardRecurringCandidate {
-	groups := map[string]*recurringGroup{}
-	for _, entry := range entries {
-		if !strings.EqualFold(entry.Type, "expense") {
-			continue
-		}
-		if _, err := time.ParseInLocation("2006-01-02", entry.Date, dateRange.Start.Location()); err != nil {
-			continue
-		}
-		label := recurringLabel(entry)
-		if label == "" {
-			continue
-		}
-		category := normalizedLabel(entry.Category, "Uncategorized")
-		key := strings.ToLower(label) + "|" + strings.ToLower(category)
-		if groups[key] == nil {
-			groups[key] = &recurringGroup{
-				label: label, merchant: strings.TrimSpace(entry.Merchant), category: category,
-			}
-		}
-		groups[key].entries = append(groups[key].entries, entry)
-	}
+	groups := groupRecurringEntries(entries, dateRange.Start.Location())
 
 	candidates := []DashboardRecurringCandidate{}
 	for _, group := range groups {
@@ -1355,6 +1335,34 @@ func detectRecurringCandidates(entries []models.Entry, dateRange dashboardRange)
 		candidates = candidates[:5]
 	}
 	return candidates
+}
+
+// groupRecurringEntries puts expenses with the same label (merchant, else
+// title) and category together: the groups recurring detection and the money
+// check (C3b, C4) both read.
+func groupRecurringEntries(entries []models.Entry, location *time.Location) map[string]*recurringGroup {
+	groups := map[string]*recurringGroup{}
+	for _, entry := range entries {
+		if !strings.EqualFold(entry.Type, "expense") {
+			continue
+		}
+		if _, err := time.ParseInLocation("2006-01-02", entry.Date, location); err != nil {
+			continue
+		}
+		label := recurringLabel(entry)
+		if label == "" {
+			continue
+		}
+		category := normalizedLabel(entry.Category, "Uncategorized")
+		key := strings.ToLower(label) + "|" + strings.ToLower(category)
+		if groups[key] == nil {
+			groups[key] = &recurringGroup{
+				label: label, merchant: strings.TrimSpace(entry.Merchant), category: category,
+			}
+		}
+		groups[key].entries = append(groups[key].entries, entry)
+	}
+	return groups
 }
 
 func suppressReviewedRecurringCandidates(userID uint, dashboard *DashboardResponse, rangeEnd time.Time) error {

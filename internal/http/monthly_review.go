@@ -83,6 +83,10 @@ type MonthlyReviewResponse struct {
 	// been sent, so the screen can be honest about whether it is showing
 	// something the user was told or something they went looking for.
 	NotifiedAt *time.Time `json:"notified_at,omitempty"`
+
+	// MoneyCheckOpen is how many money-check findings for the month are still
+	// open (B4a). Only the push uses it; the screen reads /v1/money-check.
+	MoneyCheckOpen int `json:"-"`
 }
 
 // monthlyReviewRange turns "2026-08" into the whole of that calendar month.
@@ -269,6 +273,12 @@ func monthlyReviewCopy(review MonthlyReviewResponse) (string, string) {
 	if review.Summary.TotalSetAside >= 1 {
 		sentence += fmt.Sprintf(" You set aside %s for your goals.", formatReviewMoney(review.Summary.TotalSetAside))
 	}
+	// The money check clause (B4a): the same one push, never its own.
+	if review.MoneyCheckOpen == 1 {
+		sentence += " Your money check found 1 thing worth a look."
+	} else if review.MoneyCheckOpen > 1 {
+		sentence += fmt.Sprintf(" Your money check found %d things worth a look.", review.MoneyCheckOpen)
+	}
 	return title, sentence
 }
 
@@ -404,12 +414,29 @@ func runMonthlyReviewOnce(now time.Time, location *time.Location) (int, error) {
 // resolve in the database: the second insert violates the unique index and this
 // returns false rather than sending a second notification.
 func sendMonthlyReview(userID uint, month string, dateRange dashboardRange) (bool, error) {
+	// The job revisits every user hourly for three days; skip the review's
+	// and the check's queries once the month is already claimed (the
+	// transaction below still decides races).
+	var alreadySent int64
+	if err := database.DB.Model(&models.MonthlyReview{}).
+		Where("user_id = ? AND month = ?", userID, month).Count(&alreadySent).Error; err != nil {
+		return false, err
+	}
+	if alreadySent > 0 {
+		return false, nil
+	}
 	review, err := buildMonthlyReview(userID, month, dateRange)
 	if err != nil {
 		return false, err
 	}
 	if !review.Available {
 		return false, nil
+	}
+	// A failed check drops the clause, never the review.
+	if open, err := countOpenMoneyCheckFindings(userID, month, dateRange.Start.Location(), monthlyReviewNow()); err != nil {
+		log.Printf("[WARN] money check count for monthly review user=%d month=%s: %v", userID, month, err)
+	} else {
+		review.MoneyCheckOpen = open
 	}
 
 	title, body := monthlyReviewCopy(review)

@@ -47,6 +47,10 @@ var productEventNames = []string{
 	"goal_pinned",
 	"goal_milestone",
 	"goal_achieved",
+	// The money check (B4a). money_check_decided's label is the finding's
+	// kind; never a key, amount or name.
+	"money_check_opened",
+	"money_check_decided",
 }
 
 var productEventNameSet = func() map[string]bool {
