@@ -49,14 +49,16 @@ func TestPostgresTransfersSchemaAndFlow(t *testing.T) {
 		t.Fatal("the foreign key let a transfer point at no account")
 	}
 
-	// Deleting accounts (as deleting the user does, after its own explicit
-	// delete of transfers) cascades rather than being blocked by NO ACTION.
-	if err := database.DB.Exec("DELETE FROM accounts WHERE user_id = ?", user.ID).Error; err != nil {
-		t.Fatalf("deleting accounts with transfers: %v", err)
+	// The keys refuse to delete an account a transfer still names, even past
+	// the handler; deleting the transfers first (as deleting the user does)
+	// lets the accounts go.
+	if err := database.DB.Exec("DELETE FROM accounts WHERE id = ?", cash.ID).Error; err == nil {
+		t.Fatal("an account with a transfer was deleted")
 	}
-	var left int64
-	database.DB.Model(&models.Transfer{}).Where("user_id = ?", user.ID).Count(&left)
-	if left != 0 {
-		t.Fatalf("%d transfers left after their accounts were deleted", left)
+	if err := database.DB.Where("user_id = ?", user.ID).Delete(&models.Transfer{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := database.DB.Exec("DELETE FROM accounts WHERE user_id = ?", user.ID).Error; err != nil {
+		t.Fatalf("deleting accounts once their transfers are gone: %v", err)
 	}
 }

@@ -224,6 +224,14 @@ func TestTransferEndsMustHoldMoney(t *testing.T) {
 	if response := performRawRequest(t, router, http.MethodDelete, fmt.Sprintf("/v1/transfers/%d", mine.ID), otherToken, nil); response.Code != http.StatusNotFound {
 		t.Fatalf("other user's delete = %d", response.Code)
 	}
+
+	// An end of a transfer cannot turn into a credit card: card figures never
+	// read transfers, so the moved money would vanish from both sides.
+	problem := performJSONRequest[struct{ Fields map[string]string }](t, router, http.MethodPut,
+		fmt.Sprintf("/v1/accounts/%d", cash.ID), token, map[string]any{"type": "credit_card", "name": "Cash"}, http.StatusUnprocessableEntity)
+	if !strings.Contains(problem.Fields["type"], "transfers") {
+		t.Fatalf("type change fields = %v", problem.Fields)
+	}
 }
 
 // A debit card that was a transfer end before it was linked: its transfers

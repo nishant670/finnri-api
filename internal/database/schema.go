@@ -1406,8 +1406,9 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_baseline_check
 			CHECK (pledge_baseline IS NULL OR pledge_baseline > 0)`,
 		// See migrations/0099_add_transfers.sql. The table and its keys are
-		// made here, not by AutoMigrate: deleting the user cascades, and the
-		// CHECKs keep a transfer positive and between two accounts.
+		// made here, not by AutoMigrate: deleting the user cascades, an
+		// account with transfers cannot be deleted (RESTRICT), and the CHECKs
+		// keep a transfer positive and between two accounts.
 		`CREATE TABLE IF NOT EXISTS transfers (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1424,10 +1425,10 @@ func runtimeSchemaStatements() []string {
 		`CREATE INDEX IF NOT EXISTS idx_transfers_to_account_id ON transfers (to_account_id)`,
 		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_from_account`,
 		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_from_account
-			FOREIGN KEY (from_account_id) REFERENCES accounts(id) ON DELETE CASCADE`,
+			FOREIGN KEY (from_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
 		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_to_account`,
 		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_to_account
-			FOREIGN KEY (to_account_id) REFERENCES accounts(id) ON DELETE CASCADE`,
+			FOREIGN KEY (to_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
 		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_amount_check`,
 		`ALTER TABLE transfers ADD CONSTRAINT transfers_amount_check CHECK (amount > 0)`,
 		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_ends_check`,

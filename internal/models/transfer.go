@@ -23,7 +23,7 @@ import (
 //
 // The table and its keys come from runtime SQL (migrations/0099_add_transfers.sql)
 // so that deleting the user cascades, while deleting an account with
-// transfers is refused by the handler, as for entries.
+// transfers is refused (by the handler, as for entries, and by a RESTRICT key).
 type Transfer struct {
 	ID            uint      `gorm:"primaryKey" json:"id"`
 	UserID        uint      `gorm:"index;not null" json:"user_id"`

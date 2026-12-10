@@ -8,9 +8,11 @@
 -- can ever count it, and app builds that predate it never receive one.
 -- Only account balances read it (internal/http/transfers.go).
 --
--- Deleting the user cascades. The account keys are ON DELETE CASCADE too, but
--- the API refuses to delete an account that has transfers (as it does one
--- with entries), so the cascade only matters for the user delete.
+-- Deleting the user cascades. The account keys are ON DELETE RESTRICT: the API
+-- refuses to delete an account that has transfers (as it does one with
+-- entries), and the key makes that hold even for a transfer saved between the
+-- check and the delete. Account deletion for a whole user deletes transfers
+-- first (deleteUserData).
 --
 -- internal/database/schema.go runs the same statements on every migrate.
 CREATE TABLE IF NOT EXISTS transfers (
@@ -29,10 +31,10 @@ CREATE INDEX IF NOT EXISTS idx_transfers_from_account_id ON transfers (from_acco
 CREATE INDEX IF NOT EXISTS idx_transfers_to_account_id ON transfers (to_account_id);
 ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_from_account;
 ALTER TABLE transfers ADD CONSTRAINT fk_transfers_from_account
-    FOREIGN KEY (from_account_id) REFERENCES accounts(id) ON DELETE CASCADE;
+    FOREIGN KEY (from_account_id) REFERENCES accounts(id) ON DELETE RESTRICT;
 ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_to_account;
 ALTER TABLE transfers ADD CONSTRAINT fk_transfers_to_account
-    FOREIGN KEY (to_account_id) REFERENCES accounts(id) ON DELETE CASCADE;
+    FOREIGN KEY (to_account_id) REFERENCES accounts(id) ON DELETE RESTRICT;
 ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_amount_check;
 ALTER TABLE transfers ADD CONSTRAINT transfers_amount_check CHECK (amount > 0);
 ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_ends_check;
