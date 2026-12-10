@@ -1475,6 +1475,34 @@ func coreSchemaStatements() []string {
 		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_baseline_check`,
 		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_baseline_check
 			CHECK (pledge_baseline IS NULL OR pledge_baseline > 0)`,
+		// See migrations/0099_add_transfers.sql. The table and its keys are
+		// made here, not by AutoMigrate: deleting the user cascades, an
+		// account with transfers cannot be deleted (RESTRICT), and the CHECKs
+		// keep a transfer positive and between two accounts.
+		`CREATE TABLE IF NOT EXISTS transfers (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			from_account_id BIGINT NOT NULL,
+			to_account_id BIGINT NOT NULL,
+			amount NUMERIC(19,2) NOT NULL,
+			date DATE NOT NULL,
+			note VARCHAR(200) NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_user_date ON transfers (user_id, date DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_from_account_id ON transfers (from_account_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_to_account_id ON transfers (to_account_id)`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_from_account`,
+		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_from_account
+			FOREIGN KEY (from_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_to_account`,
+		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_to_account
+			FOREIGN KEY (to_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_amount_check`,
+		`ALTER TABLE transfers ADD CONSTRAINT transfers_amount_check CHECK (amount > 0)`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_ends_check`,
+		`ALTER TABLE transfers ADD CONSTRAINT transfers_ends_check CHECK (from_account_id <> to_account_id)`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,

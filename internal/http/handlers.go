@@ -264,6 +264,11 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/events/:id", s.deleteEvent)
 		authorized.POST("/events/:id/entries", s.addEventEntries)
 		authorized.DELETE("/events/:id/entries", s.removeEventEntries)
+		authorized.GET("/transfers", s.listTransfers)
+		authorized.POST("/transfers", s.createTransfer)
+		authorized.GET("/transfers/:id", s.getTransfer)
+		authorized.PUT("/transfers/:id", s.updateTransfer)
+		authorized.DELETE("/transfers/:id", s.deleteTransfer)
 		authorized.GET("/goals", s.listGoals)
 		authorized.POST("/goals", s.createGoal)
 		authorized.GET("/goals/:id", s.getGoal)
@@ -521,6 +526,7 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/categories") ||
 		strings.HasPrefix(path, "/v1/events") ||
 		strings.HasPrefix(path, "/v1/goals") ||
+		strings.HasPrefix(path, "/v1/transfers") ||
 		strings.HasPrefix(path, "/v1/money-check") ||
 		// "Can I afford it?" (B6). Billing's plans are "/v1/billing/plans".
 		strings.HasPrefix(path, "/v1/plans/") ||
@@ -2418,6 +2424,7 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{&models.MoneyWriteClaim{}, "money write claims"},
 			{&models.Event{}, "events"},
 			{&models.Goal{}, "goals"},
+			{&models.Transfer{}, "transfers"},
 			{&models.MoneyCheckDecision{}, "money check decisions"},
 			{&models.Account{}, "accounts"},
 			{&models.AuthSession{}, "auth sessions"},
@@ -2929,6 +2936,15 @@ func (s *Server) deleteAccount(c *gin.Context) {
 	}
 	if entryCount > 0 {
 		c.JSON(409, gin.H{"error": "account_in_use", "message": "Move or delete linked transactions before deleting this account."})
+		return
+	}
+	transferCount, err := accountTransferCount(database.DB, userID, account.ID)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "failed_check_account_usage"})
+		return
+	}
+	if transferCount > 0 {
+		c.JSON(409, gin.H{"error": "account_in_use", "message": "Delete the transfers to or from this account before deleting it."})
 		return
 	}
 	var accountCount int64
