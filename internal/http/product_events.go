@@ -51,6 +51,13 @@ var productEventNames = []string{
 	// kind; never a key, amount or name.
 	"money_check_opened",
 	"money_check_decided",
+	// "Can I afford it?" (B6). afford_checked's label is the verdict state,
+	// afford_committed's the pay mode; never an item, price or amount.
+	"afford_checked",
+	"afford_cut_tapped",
+	"afford_start_moved",
+	"afford_last_option_opened",
+	"afford_committed",
 }
 
 var productEventNameSet = func() map[string]bool {
