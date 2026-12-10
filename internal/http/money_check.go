@@ -289,7 +289,15 @@ func countOpenMoneyCheckFindings(userID uint, month string, location *time.Locat
 	if err != nil {
 		return 0, err
 	}
-	return len(check.Findings), nil
+	// The push says things are "worth a look"; money left over or freed by
+	// a pledge is a prompt, not a problem, and must not inflate it (P3).
+	open := 0
+	for _, finding := range check.Findings {
+		if finding.Kind != moneyCheckKindLeftOver && finding.Kind != moneyCheckKindFreed {
+			open++
+		}
+	}
+	return open, nil
 }
 
 // ---------------------------------------------------------------------------

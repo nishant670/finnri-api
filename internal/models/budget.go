@@ -22,7 +22,7 @@ type Budget struct {
 	// when they did (the median of three closed months). The limit is
 	// baseline − pledge. The key to goals is runtime SQL with ON DELETE SET
 	// NULL (migrations/0094_add_budget_goal_pledges.sql).
-	GoalID         *uint      `gorm:"index" json:"goal_id"`
+	GoalID         *uint      `json:"goal_id"` // indexed by runtime SQL (0094)
 	PledgeAmount   *Money     `gorm:"type:numeric(19,2)" json:"pledge_amount"`
 	PledgeBaseline *Money     `gorm:"type:numeric(19,2)" json:"pledge_baseline"`
 	PledgedAt      *time.Time `json:"-"`

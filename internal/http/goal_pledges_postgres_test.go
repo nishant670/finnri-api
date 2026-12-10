@@ -31,6 +31,8 @@ func TestPostgresGoalPledgesSchemaAndLeaks(t *testing.T) {
 	mcMonthOf(t, userID, "2026-11", "Dinner", 8, 6000)
 	mcMonthOf(t, userID, "2026-11", "Chai", 20, 600)
 	mcEntry(t, userID, "2026-11-01", "Salary", 50000, withType("income"), withCategory("Salary"))
+	// Shopping logged under the usual: money freed (nothing logged would not be).
+	mcMonthOf(t, userID, "2026-11", "Kurta", 1, 1200, withCategory("Shopping"))
 	freed := mcPledge(t, userID, goal.ID, "Shopping", 3000, 500, moneyCheckTestNow.AddDate(0, -1, -5))
 
 	check := performJSONRequest[MoneyCheckResponse](t, router, http.MethodGet, "/v1/money-check", auth.Token, nil, http.StatusOK)

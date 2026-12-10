@@ -1880,6 +1880,8 @@ paths:
                     $ref: "#/components/schemas/GoalPledge"
         "404":
           description: Missing goal, or another user's
+        "409":
+          description: The category is already pledged to another goal (`pledged_to_another_goal`).
         "422":
           description: >-
             fields.category "not enough history" (no closed month with

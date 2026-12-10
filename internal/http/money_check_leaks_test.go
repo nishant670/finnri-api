@@ -203,14 +203,26 @@ func TestMoneyCheckRepeatSpends(t *testing.T) {
 		category string
 	}{
 		{"chai twenty times", func(t *testing.T, u uint) {
+			mcMonthOf(t, u, "2026-08", "Lunch", 2, 2000)
+			mcMonthOf(t, u, "2026-09", "Lunch", 2, 2000)
+			mcMonthOf(t, u, "2026-10", "Lunch", 2, 2000)
 			mcMonthOf(t, u, "2026-11", "Chai", 20, 600)
 		}, []string{"repeat:chai:2026-11"}, "Food"},
 		{"by merchant, whatever the title", func(t *testing.T, u uint) {
+			mcMonthOf(t, u, "2026-10", "Snacks", 1, 400, withCategory("Shopping"))
 			for index := 0; index < 9; index++ {
-				mcEntry(t, u, fmt.Sprintf("2026-11-%02d", index+3), fmt.Sprintf("Ride %d", index), 80,
-					withMerchant("Rapido"), withCategory("Transport"))
+				mcEntry(t, u, fmt.Sprintf("2026-11-%02d", index+3), fmt.Sprintf("Order %d", index), 90,
+					withMerchant("Blinkit"), withCategory("Shopping"))
 			}
-		}, []string{"repeat:rapido:2026-11"}, "Transport"},
+		}, []string{"repeat:blinkit:2026-11"}, "Shopping"},
+		{"the commute, milk and vegetables are routine", func(t *testing.T, u uint) {
+			for index := 0; index < 20; index++ {
+				day := fmt.Sprintf("2026-11-%02d", index+1)
+				mcEntry(t, u, day, "Metro", 60, withCategory("Transport"))
+				mcEntry(t, u, day, "Milk", 60, withCategory("Groceries"))
+				mcEntry(t, u, day, "Rapido", 90, withMerchant("Rapido"), withCategory("Travel"))
+			}
+		}, nil, ""},
 		{"seven times is not a habit yet", func(t *testing.T, u uint) {
 			mcMonthOf(t, u, "2026-11", "Cigarettes", 7, 1400)
 		}, nil, ""},
@@ -300,6 +312,11 @@ func TestMoneyCheckFreedMoney(t *testing.T) {
 			mcMonthOf(t, u, "2026-11", "Dinner", 3, 2700)
 			return mcPledge(t, u, goal.ID, "Food", 4200, 1000, november)
 		}, 1500},
+		{"nothing logged is not money freed", func(t *testing.T, u uint) models.Budget {
+			goal := mcGoal(t, u, "Goa", true, models.GoalStatusActive)
+			mcMonthOf(t, u, "2026-11", "Petrol", 1, 1500, withCategory("Transport"))
+			return mcPledge(t, u, goal.ID, "Food", 4200, 1000, november)
+		}, 0},
 		{"over the usual frees nothing", func(t *testing.T, u uint) models.Budget {
 			goal := mcGoal(t, u, "Goa", true, models.GoalStatusActive)
 			mcMonthOf(t, u, "2026-11", "Dinner", 3, 4500)
@@ -477,7 +494,9 @@ func TestGoalPledgesAndLeaksOverHTTP(t *testing.T) {
 	database.DB.Model(&high).Update("limit_amount", mcRupees(1000))
 	kept := performJSONRequest[pledgeResponse](t, router, http.MethodPost, goalPath+"/pledges", token,
 		map[string]any{"category": "Shopping", "pledge_amount": 200}, http.StatusCreated)
-	if kept.Budget.ID != high.ID || kept.Budget.LimitAmount != mcRupees(1000) || *kept.Budget.PledgeAmount != mcRupees(200) {
+	// A new pledge for the same goal replaces the old one, so the limit
+	// follows it: the usual ₹3,000 less ₹200.
+	if kept.Budget.ID != high.ID || kept.Budget.LimitAmount != mcRupees(2800) || *kept.Budget.PledgeAmount != mcRupees(200) {
 		t.Fatalf("kept = %+v", kept.Budget)
 	}
 
@@ -584,5 +603,67 @@ func TestBudgetCategoryChangeEndsThePledge(t *testing.T) {
 	database.DB.First(&after, budget.ID)
 	if after.GoalID != nil || after.PledgeAmount != nil {
 		t.Fatalf("pledge carried to another category: %+v", after)
+	}
+}
+
+// With no month before to cut from, a repeat leak only points it out: the
+// server would refuse a pledge for want of history.
+func TestRepeatWithoutHistoryOffersNoPledge(t *testing.T) {
+	useSmokeDatabase(t)
+	user := moneyCheckTestUser(t)
+	mcMonthOf(t, user.ID, "2026-11", "Chai", 20, 600)
+	findings := mcFindings(t, user.ID, checkMoneyRepeats)
+	if len(findings) != 1 || findings[0].Action["type"] != "review_entries" {
+		t.Fatalf("findings = %+v", findings)
+	}
+}
+
+// Money a pledge freed is offered once: left over leaves it out.
+func TestLeftOverLeavesOutFreedMoney(t *testing.T) {
+	useSmokeDatabase(t)
+	pinMoneyCheckClock(t)
+	user := moneyCheckTestUser(t)
+	goal := mcGoal(t, user.ID, "Goa", true, models.GoalStatusActive)
+	mcEntry(t, user.ID, "2026-11-01", "Salary", 20000, withType("income"), withCategory("Salary"))
+	mcMonthOf(t, user.ID, "2026-11", "Dinner", 3, 2700)
+	mcPledge(t, user.ID, goal.ID, "Food", 4200, 1000, time.Date(2026, time.November, 2, 10, 0, 0, 0, indiaLocation()))
+	findings := mcFindings(t, user.ID, checkMoneyLeftOver)
+	// ₹20,000 − ₹2,700 spent − ₹1,500 already offered as freed.
+	if len(findings) != 1 || findings[0].Amount != 15800 {
+		t.Fatalf("left over = %+v", findings)
+	}
+}
+
+// The push counts problems, not prompts: a salary and a goal alone never
+// make "things worth a look".
+func TestPushCountLeavesOutPrompts(t *testing.T) {
+	useSmokeDatabase(t)
+	pinMoneyCheckClock(t)
+	user := moneyCheckTestUser(t)
+	mcGoal(t, user.ID, "Goa", true, models.GoalStatusActive)
+	mcEntry(t, user.ID, "2026-11-01", "Salary", 50000, withType("income"), withCategory("Salary"))
+	open, err := countOpenMoneyCheckFindings(user.ID, "2026-11", indiaLocation(), moneyCheckTestNow)
+	if err != nil || open != 0 {
+		t.Fatalf("open = %d, %v", open, err)
+	}
+}
+
+// A category pledged to one goal is not quietly moved to another.
+func TestPledgeRefusesAnotherGoalsCategory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	pinMoneyCheckClock(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+	first := mcGoal(t, user.ID, "Goa", true, models.GoalStatusActive)
+	second := mcGoal(t, user.ID, "Phone", false, models.GoalStatusActive)
+	mcMonthOf(t, user.ID, "2026-09", "Dinner", 2, 4000)
+	mcMonthOf(t, user.ID, "2026-10", "Dinner", 2, 4000)
+	mcMonthOf(t, user.ID, "2026-11", "Dinner", 2, 4000)
+	mcPledge(t, user.ID, first.ID, "Food", 4000, 1000, moneyCheckTestNow)
+	body := performJSONRequest[map[string]any](t, router, http.MethodPost, fmt.Sprintf("/v1/goals/%d/pledges", second.ID), token,
+		map[string]any{"category": "Food", "pledge_amount": 500}, http.StatusConflict)
+	if body["error"] != "pledged_to_another_goal" {
+		t.Fatalf("body = %v", body)
 	}
 }

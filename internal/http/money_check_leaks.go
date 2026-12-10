@@ -73,6 +73,35 @@ var (
 	}
 )
 
+// Everyday needs bought often and in small amounts: milk, vegetables, the
+// commute, fuel. Many small spends there are a routine, not a leak, so the
+// repeat check (L2) leaves them out. Category creep (L1) still sees them.
+var (
+	leakEverydayPrefixes = []string{
+		"grocer", "vegetab", "fruit", "milk", "dairy", "newspaper", "transport", "commut",
+		"travel", "fuel", "petrol", "diesel", "parking",
+	}
+	// Short words match whole: "bus" must not catch "business".
+	leakEverydayWords = map[string]bool{
+		"metro": true, "bus": true, "train": true, "auto": true, "autos": true, "cab": true, "cabs": true, "toll": true, "tolls": true,
+	}
+)
+
+func isEverydayNeedCategory(category string) bool {
+	words := strings.FieldsFunc(strings.ToLower(category), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	for _, word := range words {
+		if leakEverydayWords[word] {
+			return true
+		}
+		for _, prefix := range leakEverydayPrefixes {
+			if strings.HasPrefix(word, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // isDiscretionaryCategory: a category a leak may name. Empty and unknown
 // ("Uncategorized") never are: a pledge needs a real category.
 func isDiscretionaryCategory(category string) bool {
@@ -128,13 +157,14 @@ func leakMonthsWithData(userID uint, months []leakMonth) (int, []bool, error) {
 	count := 0
 	has := make([]bool, len(months))
 	for index, month := range months {
-		var n int64
+		// One row is enough to know; COUNT would read them all.
+		var ids []uint
 		if err := database.DB.Model(&models.Entry{}).
 			Where("user_id = ? AND date >= ? AND date <= ?", userID, month.start, month.end).
-			Limit(1).Count(&n).Error; err != nil {
+			Limit(1).Pluck("id", &ids).Error; err != nil {
 			return 0, nil, err
 		}
-		if n > 0 {
+		if len(ids) > 0 {
 			has[index] = true
 			count++
 		}
@@ -420,7 +450,8 @@ func checkMoneyRepeats(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 	}
 	groups := map[string]*group{}
 	for _, entry := range entries {
-		if !leakEligibleEntry(entry) || entry.Amount <= 0 || entry.Amount > leakRepeatMaxEach {
+		if !leakEligibleEntry(entry) || entry.Amount <= 0 || entry.Amount > leakRepeatMaxEach ||
+			isEverydayNeedCategory(entry.Category) {
 			continue
 		}
 		key := moneyCheckLabelKey(entry)
@@ -482,16 +513,19 @@ func checkMoneyRepeats(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 				usual = u
 			}
 		}
-		if usual <= 0 {
-			usual = thisMonth
-		}
+		// A pledge needs a usual month to cut from; without any history the
+		// finding only points it out (the server would refuse the pledge).
+		action := map[string]any{"type": "review_entries"}
 		ids := make([]uint, 0, len(g.entries))
 		for _, entry := range g.entries {
 			ids = append(ids, entry.ID)
 		}
 		label := moneyCheckLabel(g.entries[len(g.entries)-1])
 		share := goal.share(g.total)
-		suggested := leakSuggestion(roundNearestTo(g.total/2, leakSuggestionRound), usual)
+		if usual > 0 {
+			suggested := leakSuggestion(roundNearestTo(g.total/2, leakSuggestionRound), usual)
+			action = pledgeAction(g.names[category], usual, thisMonth, suggested, goal)
+		}
 		findings = append(findings, MoneyCheckFinding{
 			Key:      fmt.Sprintf("repeat:%s:%s", truncateRunes(key, 100), scope.month),
 			Kind:     moneyCheckKindRepeat,
@@ -503,7 +537,7 @@ func checkMoneyRepeats(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 				label, leakRepeatMinCount, rupeesForCopy(leakRepeatMaxEach), moneyCheckBasedOn),
 			Amount:    rupeesFloat(g.total),
 			EntryIDs:  capEntryIDs(ids),
-			Action:    pledgeAction(g.names[category], usual, thisMonth, suggested, goal),
+			Action:    action,
 			GoalShare: share,
 		})
 	}
@@ -559,6 +593,11 @@ func checkMoneyFreed(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Nothing logged in the category is not money freed: the user may
+		// simply have stopped logging it.
+		if spent <= 0 {
+			continue
+		}
 		baseline := *budget.PledgeBaseline
 		freed := baseline - spent
 		if freed < leakMinFreed {
@@ -612,7 +651,17 @@ func checkMoneyLeftOver(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 	}
 	earned, spent, invested, aside := moneyFromRupees(row.Earned), moneyFromRupees(row.Spent),
 		moneyFromRupees(row.Invested), moneyFromRupees(setAside)
-	left := roundDownTo(earned-spent-invested-aside, 100)
+	// Money already offered as freed by a pledge is part of this; offering it
+	// twice would let the same rupees be set aside twice.
+	freedFindings, err := checkMoneyFreed(scope)
+	if err != nil {
+		return nil, err
+	}
+	var freed models.Money
+	for _, finding := range freedFindings {
+		freed += moneyFromRupees(finding.Amount)
+	}
+	left := roundDownTo(earned-spent-invested-aside-freed, 100)
 	if left < leakMinLeftOver {
 		return []MoneyCheckFinding{}, nil
 	}

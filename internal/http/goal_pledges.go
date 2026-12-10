@@ -107,6 +107,8 @@ func pledgeBaseline(userID uint, category string, now time.Time) (models.Money, 
 	return baseline, baseline > 0, nil
 }
 
+var errPledgedToAnotherGoal = errors.New("category pledged to another goal")
+
 // POST /v1/goals/:id/pledges
 func (s *Server) createGoalPledge(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
@@ -185,7 +187,17 @@ func (s *Server) createGoalPledge(c *gin.Context) {
 					break
 				}
 			}
-			if limit < budget.LimitAmount {
+			switch {
+			case budget.GoalID != nil && *budget.GoalID != goal.ID:
+				// Pledged to another goal: moving it would quietly take that
+				// goal's pledge away.
+				return errPledgedToAnotherGoal
+			case budget.GoalID != nil:
+				// A new pledge for the same goal replaces the old one, up or
+				// down, so the screen always adds up.
+				budget.LimitAmount = limit
+			case limit < budget.LimitAmount:
+				// The user's own budget is lowered, never raised.
 				budget.LimitAmount = limit
 			}
 		}
@@ -193,6 +205,11 @@ func (s *Server) createGoalPledge(c *gin.Context) {
 		budget.GoalID, budget.PledgeAmount, budget.PledgeBaseline, budget.PledgedAt = &goal.ID, &pledge, &base, &pledgedAt
 		return tx.Save(&budget).Error
 	})
+	if errors.Is(err, errPledgedToAnotherGoal) {
+		c.JSON(http.StatusConflict, gin.H{"error": "pledged_to_another_goal",
+			"fields": gin.H{"category": "is already pledged to another goal; stop that pledge first"}})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_pledge"})
 		return
