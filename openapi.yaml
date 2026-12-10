@@ -509,6 +509,42 @@ paths:
           description: "`apply` named a subscription the user does not own"
         "422":
           description: "`invalid_money_check_decision`, with `fields`"
+  /v1/plans/afford:
+    post:
+      summary: "\"Can I afford it?\" — check a purchase against the user's month (free, no AI)"
+      description: >-
+        Stateless arithmetic over the last 3 complete months the user logged
+        (the current month never counts; thin and one-off months are left out
+        unless `include_months` says otherwise). Room per month = income −
+        fixed − EMIs still running − investing (less paused items) − everyday
+        (less cuts). Verdict over every plan month: `fits` when each leaves at
+        least 10% of the need, `tight` when one leaves 0–10%, `short` when one
+        goes below zero (`gap` = worst shortfall). Re-post with `cuts`,
+        `pauses` or `start_override` to recompute. Amounts are rupees.
+        Based on what you logged; nothing is stored.
+      parameters:
+        - in: query
+          name: tz
+          schema:
+            type: string
+            default: Asia/Kolkata
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AffordRequest"
+      responses:
+        "200":
+          description: The check
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AffordCheck"
+        "400":
+          description: "`invalid_json`"
+        "422":
+          description: "`invalid_afford`, with `fields` (keys such as `item.price`, `pay.months`, `pauses`; `baseline.exclude_months` when every month is excluded)"
   /v1/dashboard:
     get:
       summary: Return the deterministic spending dashboard for a date range
@@ -4370,6 +4406,310 @@ components:
           type: array
           items:
             type: string
+    AffordRequest:
+      type: object
+      required: [item, pay]
+      properties:
+        item:
+          type: object
+          required: [name, price]
+          properties:
+            name:
+              type: string
+              maxLength: 120
+            kind:
+              type: string
+              enum: [laptop, phone, vehicle, trip, home, other]
+            price:
+              type: number
+              description: Rupees, more than 0, at most 10 crore.
+        pay:
+          type: object
+          required: [mode]
+          properties:
+            mode:
+              type: string
+              enum: [emi, full, save_up]
+            monthly:
+              type: number
+              description: "emi: required. save_up: the monthly amount, when `by` is not given."
+            months:
+              type: integer
+              minimum: 1
+              maximum: 120
+              description: "emi: required."
+            start:
+              type: string
+              description: "`YYYY-MM` or `now`, this month or later. Default: next month (emi, save_up), this month (full)."
+            by:
+              type: string
+              description: "save_up: target month `YYYY-MM`; wins over monthly."
+        baseline:
+          type: object
+          properties:
+            exclude_months:
+              type: array
+              items:
+                type: string
+            include_months:
+              type: array
+              items:
+                type: string
+            income_override:
+              type: number
+              nullable: true
+        cuts:
+          type: array
+          description: A category cut (amount required) or a dropped subscription (amount optional, defaults to all of it).
+          items:
+            type: object
+            properties:
+              category:
+                type: string
+              subscription_id:
+                type: integer
+              amount:
+                type: number
+        pauses:
+          type: array
+          description: Last option only. Pauses the plan's first `months` months of one investment.
+          items:
+            type: object
+            required: [months]
+            properties:
+              subscription_id:
+                type: integer
+              kind:
+                type: string
+                enum: [one_off]
+              months:
+                type: integer
+                minimum: 1
+                maximum: 120
+        start_override:
+          type: string
+          description: "`YYYY-MM`; replaces pay.start."
+    AffordCheck:
+      type: object
+      properties:
+        baseline:
+          type: object
+          properties:
+            months:
+              type: array
+              items:
+                type: string
+            left_out:
+              type: array
+              items:
+                type: object
+                properties:
+                  month:
+                    type: string
+                  reason:
+                    type: string
+                    enum: [thin, one_off, excluded]
+            available:
+              type: array
+              items:
+                type: object
+                properties:
+                  month:
+                    type: string
+                  used:
+                    type: boolean
+                  reason:
+                    type: string
+                    description: Absent for an ordinary month.
+            confidence:
+              type: string
+              enum: [normal, early]
+            income_source:
+              type: string
+              enum: [recurring, logged, override, none]
+            meal_card:
+              type: number
+            paid_for_others:
+              type: number
+        month:
+          type: object
+          description: The start month before any cut or pause.
+          properties:
+            income:
+              type: number
+            fixed:
+              type: number
+            emis:
+              type: number
+            investing:
+              type: number
+            set_aside:
+              type: number
+              description: Goal set-asides, already inside investing; never pausable.
+            everyday:
+              type: number
+            left:
+              type: number
+        need:
+          type: number
+        start:
+          type: string
+        verdict:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [fits, tight, short]
+            gap:
+              type: number
+              description: >-
+                Worst month's shortfall a month. Pay in full short of cash: the
+                monthly saving's shortfall (0 when the saving fits); the cash
+                gap is `cash.short_by`.
+            spare:
+              type: number
+            first_fit_month:
+              type: string
+              nullable: true
+        timeline:
+          type: array
+          items:
+            type: object
+            properties:
+              month:
+                type: string
+              room:
+                type: number
+              need:
+                type: number
+              fits:
+                type: boolean
+              ending:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    amount:
+                      type: number
+        ladder:
+          type: object
+          properties:
+            everyday:
+              type: array
+              items:
+                type: object
+                properties:
+                  category:
+                    type: string
+                  usual:
+                    type: number
+                  lowest:
+                    type: number
+                  lowest_month:
+                    type: string
+                  budget:
+                    type: number
+                    nullable: true
+                  over_budget:
+                    type: number
+                    nullable: true
+                  over_budget_month:
+                    type: string
+                    nullable: true
+                  suggested:
+                    type: number
+                  one_off:
+                    type: boolean
+                  cut:
+                    type: number
+            subscriptions:
+              type: array
+              items:
+                type: object
+                properties:
+                  subscription_id:
+                    type: integer
+                  name:
+                    type: string
+                  amount:
+                    type: number
+            frees_up:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  amount:
+                    type: number
+                  last_month:
+                    type: string
+            last_option:
+              type: object
+              properties:
+                needed:
+                  type: boolean
+                  description: The chosen start is still short after cuts (pauses never count). Always false for pay in full with enough cash.
+                later_start_fits:
+                  type: string
+                  nullable: true
+                items:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      subscription_id:
+                        type: integer
+                        nullable: true
+                      name:
+                        type: string
+                      amount:
+                        type: number
+                      kind:
+                        type: string
+                        enum: [sip, rd, ppf, one_off]
+            fixed:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  amount:
+                    type: number
+        cash:
+          type: object
+          nullable: true
+          description: Pay in full only. Balances the user tracks in Finnri, never the bank's.
+          properties:
+            total:
+              type: number
+            short_by:
+              type: number
+            accounts:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  balance:
+                    type: number
+        save_up:
+          type: object
+          nullable: true
+          description: Save up, or pay in full when short of cash.
+          properties:
+            monthly:
+              type: number
+            by:
+              type: string
+            months:
+              type: integer
+        based_on:
+          type: string
     MoneyCheckFinding:
       type: object
       properties:

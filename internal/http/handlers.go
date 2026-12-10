@@ -352,6 +352,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.POST("/monthly-review/send", s.sendMonthlyReviewNow)
 		authorized.GET("/money-check", s.getMoneyCheck)
 		authorized.POST("/money-check/decisions", s.saveMoneyCheckDecision)
+		// "Can I afford it?" (B6): free, stateless arithmetic.
+		authorized.POST("/plans/afford", s.checkAfford)
 		authorized.GET("/dashboard", s.getDashboard)
 		authorized.GET("/insights", s.getInsights)
 		authorized.POST("/recurring-candidates/decision", s.saveRecurringCandidateDecision)
@@ -516,6 +518,8 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/events") ||
 		strings.HasPrefix(path, "/v1/goals") ||
 		strings.HasPrefix(path, "/v1/money-check") ||
+		// "Can I afford it?" (B6). Billing's plans are "/v1/billing/plans".
+		strings.HasPrefix(path, "/v1/plans/") ||
 		strings.HasPrefix(path, "/v1/accounts") ||
 		strings.HasPrefix(path, "/v1/account-providers") ||
 		strings.HasPrefix(path, "/v1/card-products") ||
