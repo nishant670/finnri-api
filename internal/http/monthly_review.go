@@ -344,33 +344,25 @@ func groupIndianDigits(digits string) string {
 	return strings.Join(parts, ",") + "," + tail
 }
 
-// StartMonthlyReviewJob emits reviews for the closed month.
+// startMonthlyReviewJob emits reviews for the closed month.
 //
 // Hourly rather than daily: a daily ticker started at 14:00 fires at 14:00, so
 // a review would land in the middle of the afternoon of whichever day the
 // process last restarted. Hourly, combined with the send window and the unique
 // index, means the review goes out within an hour of the server having a chance
 // to send it, once.
-func StartMonthlyReviewJob(cfg *config.Config) {
-	go func() {
-		location := loadLocationOrIndia("", cfg.TZDefault)
-		run := func() {
-			sent, err := runMonthlyReviewOnce(time.Now().In(location), location)
-			if err != nil {
-				log.Printf("monthly review job failed: %v", err)
-				return
-			}
-			if sent > 0 {
-				log.Printf("monthly review job sent %d reviews", sent)
-			}
+func startMonthlyReviewJob(jobs *backgroundJobs, cfg *config.Config) {
+	location := loadLocationOrIndia("", cfg.TZDefault)
+	jobs.start("monthly_review", time.Hour, func() {
+		sent, err := runMonthlyReviewOnce(time.Now().In(location), location)
+		if err != nil {
+			log.Printf("monthly review job failed: %v", err)
+			return
 		}
-		run()
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
+		if sent > 0 {
+			log.Printf("monthly review job sent %d reviews", sent)
 		}
-	}()
+	})
 }
 
 func runMonthlyReviewOnce(now time.Time, location *time.Location) (int, error) {

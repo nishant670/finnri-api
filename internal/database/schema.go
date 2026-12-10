@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"finnri/internal/models"
+	"gorm.io/gorm"
 )
 
 // Migrate is the sole production schema-change path. It is invoked by the
@@ -14,18 +15,22 @@ import (
 // below applies constraints, indexes, backfills, and tables GORM cannot express.
 // Any error aborts the deployment before traffic moves to the new release.
 func Migrate() error {
-	if err := reconcileLegacyConstraints(); err != nil {
+	return withMigrationLock(DB, migrate)
+}
+
+func migrate(db *gorm.DB) error {
+	if err := reconcileLegacyConstraints(db); err != nil {
 		return err
 	}
 	// Data-shape migrations that GORM cannot safely infer run before model
 	// reconciliation. In particular, AutoMigrate must never get the first try
 	// at casting legacy free-form text into a date column.
 	for _, statement := range preAutoMigrateStatements() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
-	if err := DB.AutoMigrate(
+	if err := db.AutoMigrate(
 		&models.User{},
 		&models.AuthSession{},
 		&models.AuthVerification{},
@@ -65,12 +70,12 @@ func Migrate() error {
 	); err != nil {
 		return err
 	}
-	if err := EnsureRuntimeSchema(); err != nil {
+	if err := ensureRuntimeSchema(db); err != nil {
 		return err
 	}
 	// Data, not schema, but it needs the table above and must reach every
 	// environment with the release that reads it.
-	return SeedCardProducts(DB)
+	return SeedCardProducts(db)
 }
 
 func preAutoMigrateStatements() []string {
@@ -130,9 +135,9 @@ func preAutoMigrateStatements() []string {
 // carrying the existing constraint across prevents AutoMigrate from trying to
 // drop a name that never existed. Once every deployed database has crossed this
 // migration, this shim can be removed without changing the server boot path.
-func reconcileLegacyConstraints() error {
+func reconcileLegacyConstraints(db *gorm.DB) error {
 	for _, statement := range legacyConstraintRenames() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
@@ -209,9 +214,9 @@ func backfillServerEntryModesStatement() string {
 		$$`
 }
 
-func EnsureRuntimeSchema() error {
+func ensureRuntimeSchema(db *gorm.DB) error {
 	for _, statement := range runtimeSchemaStatements() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
@@ -695,6 +700,7 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE events ADD CONSTRAINT events_budget_check
 			CHECK (budget IS NULL OR budget > 0)`,
 		`ALTER TABLE entries ADD COLUMN IF NOT EXISTS event_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_user_date ON entries (user_id, date DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_event_id
 			ON entries (event_id) WHERE event_id IS NOT NULL`,
 		`ALTER TABLE entries DROP CONSTRAINT IF EXISTS fk_entries_event`,

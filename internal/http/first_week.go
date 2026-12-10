@@ -334,33 +334,25 @@ func (s *Server) updateFirstWeekSetting(c *gin.Context) {
 
 // --- the pushes ----------------------------------------------------------------
 
-// StartFirstWeekJob checks every ten minutes for first-week steps that are
+// startFirstWeekJob checks every ten minutes for first-week steps that are
 // due. Each step is claimed by a unique row before its push, so a restart or
 // an overlapping tick sends nothing twice.
-func StartFirstWeekJob(cfg *config.Config) {
+func startFirstWeekJob(jobs *backgroundJobs, cfg *config.Config) {
 	if cfg.FirstWeekSince.IsZero() {
 		log.Printf("first week: FIRST_WEEK_SINCE not set, ritual off")
 		return
 	}
-	go func() {
-		location := loadLocationOrIndia("", cfg.TZDefault)
-		run := func() {
-			sent, err := runFirstWeekOnce(cfg, time.Now(), location)
-			if err != nil {
-				log.Printf("first week job failed: %v", err)
-				return
-			}
-			if sent > 0 {
-				log.Printf("first week job sent %d pushes", sent)
-			}
+	location := loadLocationOrIndia("", cfg.TZDefault)
+	jobs.start("first_week", 10*time.Minute, func() {
+		sent, err := runFirstWeekOnce(cfg, time.Now(), location)
+		if err != nil {
+			log.Printf("first week job failed: %v", err)
+			return
 		}
-		run()
-		ticker := time.NewTicker(10 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
+		if sent > 0 {
+			log.Printf("first week job sent %d pushes", sent)
 		}
-	}()
+	})
 }
 
 func firstWeekStepFor(day int) string {

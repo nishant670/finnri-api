@@ -24,7 +24,7 @@ type maintenanceResult struct {
 	AnonymousGuestRetention billing.AnonymousGuestRetentionResult
 }
 
-func StartMaintenanceJobs(cfg *config.Config) {
+func startMaintenanceJobs(jobs *backgroundJobs, cfg *config.Config) {
 	if cfg == nil || !cfg.MaintenanceJobsEnabled {
 		return
 	}
@@ -33,14 +33,9 @@ func StartMaintenanceJobs(cfg *config.Config) {
 		interval = 24 * time.Hour
 	}
 
-	go func() {
+	jobs.start("maintenance", interval, func() {
 		runMaintenanceAndLog(cfg)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for range ticker.C {
-			runMaintenanceAndLog(cfg)
-		}
-	}()
+	})
 }
 
 func runMaintenanceAndLog(cfg *config.Config) {

@@ -35,13 +35,9 @@ func main() {
 	if err := httpserver.BootstrapAdminUsers(cfg); err != nil {
 		log.Printf("admin bootstrap failed, console has no bootstrapped owner: %v", err)
 	}
-	httpserver.StartMaintenanceJobs(cfg)
-	httpserver.StartSubscriptionAutomation(cfg)
-	httpserver.StartRefundAutomation(cfg)
-	httpserver.StartEMIPayerAutomation(cfg)
-	httpserver.StartCardStatementAutomation(cfg)
-	httpserver.StartMonthlyReviewJob(cfg)
-	httpserver.StartFirstWeekJob(cfg)
+	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	jobsDone := httpserver.StartBackgroundJobs(stop, cfg)
 	r := httpserver.NewServer(cfg)
 	// No WriteTimeout: AI reads and uploads are bounded by their own
 	// per-request deadlines, and a blanket one would cut the slow ones short.
@@ -56,8 +52,6 @@ func main() {
 	// whatever was in flight — an AI read that had already reserved credits, a
 	// receipt half written — was cut off mid-request. Now the listener closes
 	// first and requests already accepted get shutdownGrace to finish.
-	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
 	failed := make(chan error, 1)
 	go func() {
 		log.Printf("listening on :%s", cfg.Port)
@@ -71,11 +65,16 @@ func main() {
 		log.Fatal(err)
 	case <-stop.Done():
 	}
-	log.Printf("shutdown signal received; finishing in-flight requests")
+	log.Printf("shutdown signal received; finishing in-flight requests and background jobs")
 	ctx, done := context.WithTimeout(context.Background(), shutdownGrace)
 	defer done()
 	if err := server.Shutdown(ctx); err != nil {
 		log.Printf("shutdown did not finish cleanly within %s: %v", shutdownGrace, err)
+	}
+	select {
+	case <-jobsDone:
+	case <-ctx.Done():
+		log.Printf("background jobs did not finish within %s", shutdownGrace)
 	}
 }
 
