@@ -434,7 +434,7 @@ func TestBlockedPrincipalReducesAvailableLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary := summariseAccount(card, totals[card.ID], contexts[card.ID], testToday)
+	summary := summariseAccount(card, totals[card.ID], nil, contexts[card.ID], testToday)
 
 	if summary.Limit == nil || summary.Limit.AvailableLimit == nil {
 		t.Fatal("card has no available limit")

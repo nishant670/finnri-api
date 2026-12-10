@@ -746,6 +746,21 @@ func coreSchemaStatements() []string {
 		`ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_card_network_check`,
 		`ALTER TABLE accounts ADD CONSTRAINT accounts_card_network_check
 			CHECK (card_network IN ` + sqlList(append([]string{""}, models.CardNetworks...)) + `)`,
+		// See migrations/0098_add_account_link_and_method_defaults.sql.
+		// AutoMigrate adds the column from the model; the foreign key is made
+		// here so deleting a bank account unlinks its debit card and UPI
+		// instead of being blocked by GORM's NO ACTION.
+		`ALTER TABLE accounts
+			ADD COLUMN IF NOT EXISTS linked_account_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_accounts_linked_account_id
+			ON accounts (linked_account_id) WHERE linked_account_id IS NOT NULL`,
+		`ALTER TABLE accounts DROP CONSTRAINT IF EXISTS fk_accounts_linked_account`,
+		`ALTER TABLE accounts ADD CONSTRAINT fk_accounts_linked_account
+			FOREIGN KEY (linked_account_id) REFERENCES accounts(id) ON DELETE SET NULL`,
+		`ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_linked_account_check`,
+		`ALTER TABLE accounts ADD CONSTRAINT accounts_linked_account_check
+			CHECK (linked_account_id IS NULL
+				OR (type IN ` + sqlList(models.LinkableAccountTypes) + ` AND linked_account_id <> id))`,
 		// See migrations/0064_create_events.sql. AutoMigrate adds
 		// entries.event_id; the table and the foreign key are created here, and
 		// the key is replaced rather than trusted, because a GORM-made one would

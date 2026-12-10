@@ -1,6 +1,7 @@
 package models
 
 import (
+	"sort"
 	"time"
 )
 
@@ -64,7 +65,17 @@ type Account struct {
 	// CardNetwork is printed on the card as plain text, never as a logo:
 	// visa, mastercard, rupay, amex or diners; empty when unknown.
 	CardNetwork string `gorm:"type:varchar(16);not null;default:''" json:"card_network"`
-	IsDefault   bool   `json:"is_default"`
+	// LinkedAccountID is the bank account a debit card or UPI account pays
+	// from. A linked account is a way to pay, not a pot: it holds no balance of
+	// its own, its entries still carry its own id (so "which card did I use"
+	// survives), and the bank account's running balance counts them. Nil for
+	// every account that stands alone. See
+	// migrations/0098_add_account_link_and_method_defaults.sql.
+	LinkedAccountID *uint `json:"linked_account_id"`
+	// IsDefault marks the account a payment method picks first. One per
+	// method (AccountDefaultGroup), not one per user: making a bank account
+	// the default leaves the default card alone.
+	IsDefault bool `json:"is_default"`
 	// AutoCreated distinguishes a capture shortcut from an intentionally sparse
 	// account. The first explicit account edit clears it.
 	AutoCreated bool      `gorm:"not null;default:false" json:"auto_created"`
@@ -96,4 +107,43 @@ var AccountTypePaymentModes = map[string]string{
 	"upi":         "UPI",
 	"credit_card": "Credit Card",
 	"wallet":      "Wallets",
+}
+
+// LinkableAccountTypes are the account types that can pay from a bank
+// account: ways to pay with no money of their own.
+var LinkableAccountTypes = []string{"debit_card", "upi"}
+
+// LinkTargetAccountType is the only account type a way to pay can link to.
+// (UPI on a RuPay credit card is not modelled yet: a card's dues come from
+// its statements, which read entries by the card's own id.)
+const LinkTargetAccountType = "bank"
+
+// CanLinkAccountType says whether an account of this type may carry a
+// LinkedAccountID.
+func CanLinkAccountType(accountType string) bool {
+	for _, linkable := range LinkableAccountTypes {
+		if accountType == linkable {
+			return true
+		}
+	}
+	return false
+}
+
+// AccountDefaultGroup lists the account types that share one default with
+// the given type: every type paid through the same method. A bank account and
+// a debit card are both "Bank Account", so they share one; "other" implies no
+// method and stands alone.
+func AccountDefaultGroup(accountType string) []string {
+	mode, ok := AccountTypePaymentModes[accountType]
+	if !ok {
+		return []string{accountType}
+	}
+	group := make([]string, 0, 2)
+	for candidate, candidateMode := range AccountTypePaymentModes {
+		if candidateMode == mode {
+			group = append(group, candidate)
+		}
+	}
+	sort.Strings(group)
+	return group
 }

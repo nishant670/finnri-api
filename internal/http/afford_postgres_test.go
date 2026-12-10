@@ -38,4 +38,19 @@ func TestPostgresAffordCheck(t *testing.T) {
 	if full.Cash == nil || full.Cash.Total != 48000 || full.Cash.ShortBy != 42000 || full.SaveUp == nil || full.SaveUp.Months != 2 {
 		t.Fatalf("cash = %+v save up %+v", full.Cash, full.SaveUp)
 	}
+
+	// A debit card linked to the bank holds nothing of its own: its spending
+	// comes off the bank's cash, and the card is not a second pot.
+	card := models.Account{UserID: auth.User.ID, Name: "HDFC Debit", Type: "debit_card", LinkedAccountID: &bank.ID}
+	if err := database.DB.Create(&card).Error; err != nil {
+		t.Fatal(err)
+	}
+	mcEntry(t, auth.User.ID, "2026-12-03", "Groceries", 1000, func(e *models.Entry) { e.AccountID = &card.ID })
+	linked := performJSONRequest[affordResponse](t, router, http.MethodPost, "/v1/plans/afford?tz=Asia/Kolkata", auth.Token, map[string]any{
+		"item": map[string]any{"name": "MacBook", "price": 90000},
+		"pay":  map[string]any{"mode": "full", "start": "2027-03"},
+	}, http.StatusOK)
+	if linked.Cash == nil || linked.Cash.Total != 47000 || len(linked.Cash.Accounts) != 1 {
+		t.Fatalf("cash with a linked debit card = %+v", linked.Cash)
+	}
 }

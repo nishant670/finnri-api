@@ -1706,7 +1706,7 @@ paths:
         "200":
           description: The account with its fresh summary, running_balance equal to current_balance.
         "422":
-          description: Missing balance, or the account is a credit card.
+          description: Missing balance, the account is a credit card, or it is linked to a bank account (set the balance there).
         "404":
           description: Account not found
   /v1/accounts/{id}/paid-off:
@@ -5602,6 +5602,22 @@ components:
             balance and marks the balance tracked. Not for credit cards.
         balance_tracked:
           type: boolean
+        linked_account_id:
+          type: integer
+          nullable: true
+          description: >-
+            Debit card and UPI accounts only. The bank account this pays from:
+            one of the user's own bank accounts. A linked account holds no
+            balance (balance and current_balance are refused or dropped) and its
+            entries count in the bank account's running_balance. Linking or
+            unlinking leaves the bank account's running_balance where it was.
+            Omit to leave the link; 0 clears it.
+        is_default:
+          type: boolean
+          description: >-
+            The default for its payment method, not for the whole user: setting
+            it clears the flag only on accounts paid the same way (a bank
+            account and a debit card share one). false turns it off.
         credit_kind:
           type: string
           enum: ["", card, pay_later]
@@ -5682,6 +5698,13 @@ components:
         balance_tracked:
           type: boolean
           description: The user gave a balance, so running_balance is shown even when the opening is 0.
+        linked_account_id:
+          type: integer
+          nullable: true
+          description: >-
+            Debit card and UPI accounts: the bank account this pays from, or
+            null. A linked account has no running_balance; the bank account's
+            counts its entries.
         credit_kind:
           type: string
           enum: ["", pay_later]
@@ -5839,6 +5862,28 @@ components:
           description: >-
             Non-card accounts with an opening balance only — opening plus money in
             minus money out. Absent otherwise, because net flow is not a balance.
+            A bank account's figure includes the entries of the debit card and
+            UPI accounts linked to it; a linked account never has one.
+        linked:
+          type: object
+          description: >-
+            Bank accounts with a debit card or UPI account linked to them: what
+            those ways to pay moved, added together. Already counted in
+            running_balance, and not in this account's own month and lifetime
+            figures.
+          properties:
+            accounts:
+              type: integer
+            spent_this_month:
+              type: number
+            received_this_month:
+              type: number
+            entries_this_month:
+              type: integer
+            lifetime_spent:
+              type: number
+            lifetime_received:
+              type: number
         paid_in_full_streak:
           type: integer
           description: Credit cards. Bills paid in full in a row, newest first; an open bill not yet due is skipped.

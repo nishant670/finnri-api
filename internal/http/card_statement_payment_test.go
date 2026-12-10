@@ -73,7 +73,7 @@ func TestCardPaymentStillMovesTheBankAccountBalance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary := summariseAccount(bank, totals[bank.ID], cardStatementContext{}, testToday)
+	summary := summariseAccount(bank, totals[bank.ID], nil, cardStatementContext{}, testToday)
 	if summary.RunningBalance == nil {
 		t.Fatal("bank account has no running balance")
 	}
@@ -114,7 +114,7 @@ func TestStatementOutstandingReplacesTheLedgerFigure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary := summariseAccount(card, totals[card.ID], context, testToday)
+	summary := summariseAccount(card, totals[card.ID], nil, context, testToday)
 
 	if summary.Limit == nil {
 		t.Fatal("card summary has no limit block")
@@ -164,7 +164,7 @@ func TestDraftStatementDoesNotBecomeTheOutstandingFigure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary := summariseAccount(card, totals[card.ID], contexts[card.ID], testToday)
+	summary := summariseAccount(card, totals[card.ID], nil, contexts[card.ID], testToday)
 	if summary.Limit.OutstandingSource != outstandingFromLedger {
 		t.Fatalf("outstanding source = %q, want %q",
 			summary.Limit.OutstandingSource, outstandingFromLedger)
