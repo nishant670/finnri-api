@@ -1126,6 +1126,10 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 	key := strings.TrimSpace(input.Key)
 	if key == "" || len(key) > 255 {
 		fields["key"] = "is required, at most 255 characters"
+	} else if prefix, _, _ := strings.Cut(key, ":"); !moneyCheckKeyPrefixes[prefix] {
+		// Only keys the check itself makes: anything else would be stored
+		// forever and re-run every check to look for a finding that can't exist.
+		fields["key"] = "is not a money check finding"
 	}
 	decision := strings.ToLower(strings.TrimSpace(input.Decision))
 	valid := false
@@ -1183,6 +1187,25 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 		month, snapshot = findMoneyCheckFinding(userID, key, location, now)
 	}
 
+	// A decision per finding is a handful a month; the ceiling only stops a
+	// runaway client. Changing a decision already saved is always allowed.
+	var saved, existing int64
+	if err := database.DB.Model(&models.MoneyCheckDecision{}).Where("user_id = ?", userID).Count(&saved).Error; err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_money_check_decision"}, "failed_save_money_check_decision", err)
+		return
+	}
+	if saved >= moneyCheckDecisionCeiling {
+		if err := database.DB.Model(&models.MoneyCheckDecision{}).
+			Where("user_id = ? AND finding_key = ?", userID, key).Count(&existing).Error; err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_money_check_decision"}, "failed_save_money_check_decision", err)
+			return
+		}
+		if existing == 0 {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "too_many_money_check_decisions"})
+			return
+		}
+	}
+
 	row := models.MoneyCheckDecision{
 		UserID: userID, FindingKey: key, Decision: decision, SnoozeUntil: snoozeUntil,
 		Month: month, Finding: snapshot, DecidedAt: time.Now().UTC(),
@@ -1210,6 +1233,15 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
+
+// moneyCheckKeyPrefixes: every finding key starts with one of these.
+var moneyCheckKeyPrefixes = map[string]bool{
+	"dup": true, "fee": true, "price": true, "missing": true, "refund": true, "owed": true,
+	"creep": true, "repeat": true, "freed": true, "leftover": true,
+}
+
+// moneyCheckDecisionCeiling caps saved decisions per account.
+const moneyCheckDecisionCeiling = 2000
 
 // moneyCheckKeyHasMonth: key prefixes that end in the finding's month.
 var moneyCheckKeyHasMonth = map[string]bool{

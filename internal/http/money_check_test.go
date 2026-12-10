@@ -593,6 +593,8 @@ func TestMoneyCheckEndpointAndDecisions(t *testing.T) {
 		{"key": "", "decision": "dismissed"},
 		{"key": dupKey, "decision": "snoozed"},
 		{"key": dupKey, "decision": "fixed", "apply": true},
+		{"key": "anything:at-all", "decision": "dismissed"},
+		{"key": "dupx:1:2", "decision": "dismissed"},
 	} {
 		performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/money-check/decisions", token, body, http.StatusUnprocessableEntity)
 	}
@@ -752,4 +754,27 @@ func TestMoneyCheckPlanRisesSkipWhatIsNotAPrice(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMoneyCheckDecisionsStopAtTheCeiling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	pinMoneyCheckClock(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+
+	rows := make([]models.MoneyCheckDecision, 0, moneyCheckDecisionCeiling)
+	for index := 0; index < moneyCheckDecisionCeiling; index++ {
+		rows = append(rows, models.MoneyCheckDecision{
+			UserID: user.ID, FindingKey: fmt.Sprintf("dup:%d:%d", index, index+1), Decision: "dismissed", DecidedAt: time.Now(),
+		})
+	}
+	if err := database.DB.CreateInBatches(rows, 200).Error; err != nil {
+		t.Fatal(err)
+	}
+	performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/money-check/decisions", token,
+		map[string]any{"key": "dup:999999:1000000", "decision": "dismissed"}, http.StatusUnprocessableEntity)
+	// Changing one already saved still works.
+	performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/money-check/decisions", token,
+		map[string]any{"key": "dup:0:1", "decision": "fixed"}, http.StatusOK)
 }
