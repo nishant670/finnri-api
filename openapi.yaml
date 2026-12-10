@@ -1863,6 +1863,9 @@ paths:
                 pledge_amount:
                   type: number
                   exclusiveMinimum: 0
+                usual:
+                  type: number
+                  description: The usual month the user was shown with the leak. Optional; the budget starts from the lower of it and the server baseline.
       responses:
         "201":
           description: "{budget: Budget, pledge: GoalPledge}"

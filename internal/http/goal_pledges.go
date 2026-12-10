@@ -32,6 +32,11 @@ type GoalPledge struct {
 type goalPledgeInput struct {
 	Category     string       `json:"category"`
 	PledgeAmount models.Money `json:"pledge_amount"`
+	// Usual is the usual month the user was shown with the leak (the months
+	// before the one that crept up). Optional. The budget starts from the
+	// lower of it and today's baseline, so the month that caused the leak
+	// never inflates the budget the pledge is cut from.
+	Usual *models.Money `json:"usual"`
 }
 
 // pledgeNow is the clock for pledges, the money check's, so tests can pin it.
@@ -144,6 +149,9 @@ func (s *Server) createGoalPledge(c *gin.Context) {
 	if !ok {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_pledge", "fields": gin.H{"category": "not enough history"}})
 		return
+	}
+	if input.Usual != nil && input.Usual.IsPositive() && *input.Usual < baseline {
+		baseline = *input.Usual
 	}
 	limit := baseline - input.PledgeAmount
 	if limit <= 0 {

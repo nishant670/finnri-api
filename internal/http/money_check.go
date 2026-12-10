@@ -221,6 +221,11 @@ func moneyCheckDecisionActive(decision models.MoneyCheckDecision, today string) 
 
 func sortMoneyCheckFindings(findings []MoneyCheckFinding) {
 	sort.SliceStable(findings, func(i, j int) bool {
+		// "Left over" is a prompt, not a problem: it would top every list
+		// once a salary is logged, so it goes after the real findings.
+		if (findings[i].Kind == moneyCheckKindLeftOver) != (findings[j].Kind == moneyCheckKindLeftOver) {
+			return findings[j].Kind == moneyCheckKindLeftOver
+		}
 		if findings[i].Amount != findings[j].Amount {
 			return findings[i].Amount > findings[j].Amount
 		}

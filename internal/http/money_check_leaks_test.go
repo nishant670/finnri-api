@@ -513,9 +513,15 @@ func TestGoalPledgesAndLeaksOverHTTP(t *testing.T) {
 		t.Fatal("keep_budget=false deletes the budget")
 	}
 
-	// Deleting the goal keeps its pledge budgets as plain budgets.
+	// The usual the user was shown starts the budget when it is lower than
+	// today's baseline (which can include the month that crept up).
 	again := performJSONRequest[pledgeResponse](t, router, http.MethodPost, goalPath+"/pledges", token,
-		map[string]any{"category": "Food", "pledge_amount": 1000}, http.StatusCreated)
+		map[string]any{"category": "Food", "pledge_amount": 1000, "usual": 4000}, http.StatusCreated)
+	if again.Budget.LimitAmount != mcRupees(3000) || *again.Budget.PledgeBaseline != mcRupees(4000) {
+		t.Fatalf("budget from the shown usual = %+v", again.Budget)
+	}
+
+	// Deleting the goal keeps its pledge budgets as plain budgets.
 	performJSONRequest[map[string]any](t, router, http.MethodDelete, goalPath, token, nil, http.StatusOK)
 	var orphan models.Budget
 	if err := database.DB.First(&orphan, again.Budget.ID).Error; err != nil || orphan.GoalID != nil || orphan.PledgeAmount != nil {
@@ -534,7 +540,7 @@ func TestMoneyCheckListsLeaksWithTheRest(t *testing.T) {
 	mcMonthOf(t, user.ID, "2026-11", "Chai", 20, 600)
 
 	check := performJSONRequest[MoneyCheckResponse](t, router, http.MethodGet, "/v1/money-check", token, nil, http.StatusOK)
-	if got := strings.Join(mcKeys(check.Findings), ","); got != "leftover:2026-11,repeat:chai:2026-11" {
+	if got := strings.Join(mcKeys(check.Findings), ","); got != "repeat:chai:2026-11,leftover:2026-11" {
 		t.Fatalf("findings = %s", got)
 	}
 	if check.Checked[len(check.Checked)-1] != "leaks" {
@@ -547,5 +553,36 @@ func TestMoneyCheckListsLeaksWithTheRest(t *testing.T) {
 	if err := database.DB.Where("user_id = ? AND finding_key = ?", user.ID, "leftover:2026-11").First(&saved).Error; err != nil ||
 		saved.Month != "2026-11" || saved.Finding == nil {
 		t.Fatalf("saved = %+v, %v", saved, err)
+	}
+}
+
+// "Left over" is a prompt, not a problem: it goes after the real findings
+// however many rupees it holds.
+func TestLeftOverSortsLast(t *testing.T) {
+	findings := []MoneyCheckFinding{
+		{Key: "leftover:2026-11", Kind: moneyCheckKindLeftOver, Amount: 40000},
+		{Key: "dup:1:2", Kind: moneyCheckKindDuplicate, Amount: 486},
+		{Key: "fee:2026-11", Kind: moneyCheckKindFees, Amount: 750},
+	}
+	sortMoneyCheckFindings(findings)
+	if findings[0].Key != "fee:2026-11" || findings[2].Key != "leftover:2026-11" {
+		t.Fatalf("order = %v", mcKeys(findings))
+	}
+}
+
+// Moving a pledged budget to another category ends the pledge.
+func TestBudgetCategoryChangeEndsThePledge(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+	goal := mcGoal(t, user.ID, "Goa", true, models.GoalStatusActive)
+	budget := mcPledge(t, user.ID, goal.ID, "Food", 4000, 1000, time.Now().UTC())
+	performJSONRequest[map[string]any](t, router, http.MethodPut, fmt.Sprintf("/v1/budgets/%d", budget.ID), token,
+		map[string]any{"name": "Shopping", "period": "monthly", "category": "Shopping", "limit_amount": 3000}, http.StatusOK)
+	var after models.Budget
+	database.DB.First(&after, budget.ID)
+	if after.GoalID != nil || after.PledgeAmount != nil {
+		t.Fatalf("pledge carried to another category: %+v", after)
 	}
 }

@@ -75,7 +75,13 @@ func (s *Server) updateBudget(c *gin.Context) {
 		return
 	}
 
+	pledgedCategory := budget.Category
 	input.apply(&budget)
+	// A pledge is a promise about one category. Moving its budget to another
+	// category ends the pledge rather than carrying it silently along.
+	if budget.GoalID != nil && !strings.EqualFold(strings.TrimSpace(budget.Category), strings.TrimSpace(pledgedCategory)) {
+		budget.GoalID, budget.PledgeAmount, budget.PledgeBaseline, budget.PledgedAt = nil, nil, nil, nil
+	}
 	if err := database.DB.Save(&budget).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_budget"})
 		return
