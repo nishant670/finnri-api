@@ -3,6 +3,7 @@ package http
 import (
 	"regexp"
 	"strings"
+	"unicode"
 
 	"finnri/internal/ai"
 )
@@ -252,61 +253,185 @@ func withoutNamedThings(source string, item map[string]any) string {
 	return lower
 }
 
-// instructionTitleWords are what a model calls an instruction row ("Rent
-// Split", "Split with Bubu Dudu", "Rent payment"): none names a new thing.
-var instructionTitleWords = map[string]bool{
-	"split": true, "splits": true, "splitting": true, "share": true, "shared": true, "sharing": true, "divide": true, "divided": true,
-	"payment": true, "paid": true, "pay": true, "with": true, "to": true, "the": true, "in": true, "into": true, "for": true, "of": true,
-	"and": true, "a": true, "it": true, "group": true, "event": true, "trip": true, "cash": true, "upi": true, "card": true, "by": true,
-	"among": true, "between": true, "friends": true, "today": true, "yesterday": true, "&": true, "-": true,
+/*
+Which rows are only instructions (10 Dec 2026 device report).
+
+"छः सौ ग्यारह रुपये ग्रोसरी पर खर्च किए हैं एचडीएफसी स्विग्गी कार्ड से पे किया
+है स्प्लिट कर दो इसको बुबू दुदू डेली ग्रुप में" is one ₹611 payment. The batch
+read sometimes makes "स्प्लिट कर दो इसको बुबू दुदू डेली ग्रुप में" a row of its
+own, and names it whatever it likes: "Split Expense", "To be split", "Groceries".
+The first guard judged a row by its title against a list of known title words,
+so every new title the model made up ("expense", "be") let the row through as
+a second ₹611. In live runs of that sentence, 2 in 20 reads came back so.
+
+The title is the model's; the source words are the user's. So a row is judged
+by its own words: the part of the transcript that is the row's and not the
+payment's before it. When those words state no amount and name nothing new
+(only split, event, payment, date and filler words, saved names, and the
+payment's own words), the row has no payment of its own to be.
+*/
+
+// instructionWords never name a thing that was bought: filler, split and
+// event words, and what models call an instruction row ("Split Expense").
+var instructionWords = wordSet(
+	// English
+	"a", "an", "the", "it", "its", "it's", "one", "this", "that", "these", "those", "them", "him", "her", "me", "us", "my", "our", "your",
+	"and", "also", "too", "then", "please", "pls", "just", "all", "each", "equally", "equal", "half", "halves", "both",
+	"with", "to", "for", "of", "in", "into", "on", "among", "amongst", "between", "from", "by", "via", "through", "using", "under",
+	"is", "was", "be", "been", "being", "are", "were", "do", "did", "done", "make", "made", "add", "added", "put", "move", "log", "logged",
+	"split", "splits", "splitting", "share", "shared", "sharing", "divide", "divided", "dividing",
+	"group", "grp", "event", "trip", "friends", "friend", "people", "everyone", "everybody",
+	"expense", "expenses", "spend", "spends", "spent", "bill", "bills", "amount", "transaction", "entry", "item", "cost", "charge", "same", "above",
+	// Hinglish
+	"kar", "karo", "kardo", "karna", "karde", "de", "dena", "dedo", "do", "kiya", "diya", "hai", "hain", "tha", "thi", "the",
+	"isko", "usko", "ise", "use", "ye", "yeh", "wo", "woh", "isme", "usme", "mein", "me", "mai", "se", "ke", "ki", "ka", "ko", "par", "pe",
+	"pehla", "pehli", "pehle", "doosra", "doosri", "doosre", "dusra", "dusri", "dusre", "teesra", "teesri", "dono", "first", "second", "third", "last", "latter", "former", "other",
+	"aur", "bhi", "saath", "sath", "beech", "bich", "sab", "sabke", "sabme", "barabar", "baant", "baanto", "baantna", "batwara", "wala", "wale", "waala", "waale",
+	// Devanagari
+	"कर", "करो", "करना", "करदो", "करके", "दो", "दे", "देना", "दीजिए", "दिया", "किया", "किए", "है", "हैं", "था", "थी", "थे",
+	"इसको", "उसको", "इसे", "उसे", "ये", "यह", "वो", "वह", "इस", "उस", "इसमें", "उसमें", "में", "मे", "मैं", "से", "के", "की", "का", "को", "ने", "पर",
+	"और", "भी", "साथ", "बीच", "सब", "सबके", "सबमें", "बराबर", "आपस", "वाला", "वाले", "वाली", "ग्रुप", "इवेंट", "ट्रिप", "प्लीज", "खर्चा", "खर्च", "बिल",
+	"पहला", "पहली", "पहले", "दूसरा", "दूसरी", "दूसरे", "तीसरा", "तीसरी", "दोनों", "आखिरी",
+	"जी", "तो", "ही", "ना", "न", "या", "एक", "अब", "फिर", "बस", "हम", "हमारे", "मेरा", "मेरे", "मेरी", "इसका", "उसका", "इसकी", "उसकी", "हुआ", "हुए", "हुई",
+)
+
+// paymentWords say how or when something was paid, and nothing else.
+var paymentWords = wordSet(
+	"paid", "pay", "payment", "cash", "upi", "card", "cards", "credit", "debit", "gpay", "phonepe", "paytm", "online", "wallet", "wallets",
+	"bank", "account", "netbanking", "hdfc", "sbi", "icici", "axis", "kotak", "amex", "rupay", "visa", "mastercard",
+	"today", "yesterday", "tonight", "morning", "evening", "aaj", "kal", "subah", "shaam", "raat",
+	"पेड", "बाय", "पे", "पेमेंट", "कैश", "नकद", "यूपीआई", "कार्ड", "क्रेडिट", "डेबिट", "ऑनलाइन", "वॉलेट", "बैंक", "अकाउंट", "खाते", "खाता",
+	"एचडीएफसी", "एसबीआई", "आईसीआईसीआई", "एक्सिस", "कोटक", "अमेक्स", "पेटीएम", "फोनपे", "जीपे", "गूगल", "रुपे", "वीजा",
+	"टुडे", "आज", "कल", "सुबह", "शाम", "रात", "थ्रू", "विद", "ऑन", "बाय",
+)
+
+func wordSet(words ...string) map[string]bool {
+	set := make(map[string]bool, len(words))
+	for _, word := range words {
+		set[word] = true
+	}
+	return set
 }
 
-// namesSomethingElse says whether the row's title names a thing the payment
-// before it doesn't: "Movie tickets" after "Dinner" is its own payment, even
-// with no amount said.
-func namesSomethingElse(item, prev map[string]any, known ai.KnownNames) bool {
-	title, _ := item["title"].(string)
-	allowed := map[string]bool{}
-	add := func(text string) {
-		for _, word := range titleWords(text) {
-			allowed[word] = true
+// spokenWords splits words on spaces and punctuation, the Devanagari danda
+// included.
+func spokenWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return unicode.IsSpace(r) || r == ',' || r == '.' || r == '!' || r == '?' || r == '-' || r == '/' || r == '(' || r == ')' ||
+			r == ':' || r == ';' || r == '"' || r == '\'' || r == '&' || r == '।' || r == '॥'
+	})
+}
+
+// moneyCameBack is money said to have come back, not a split still to ask for.
+var moneyCameBack = regexp.MustCompile(`(?i)\b(back|returned|returns?|received|receive|got|gave|given|refund\w*|credited|repaid|mila|mile|mili|wapas|vapas|lautaa?\w*|diye|diya\s+mujhe)\b` +
+	`|वापस|मिला|मिले|मिली|लौटा\S*|रिफंड|दिए\s+मुझे|मुझे\s+दि\S*`)
+
+// ownWords is the part of the row's words that is not the payment before it.
+// A model that gave the row the whole sentence, or the payment's words again,
+// left the row nothing of its own but the instruction. When the transcript
+// holds the words twice ("auto 60, auto 60"), each said one is its own.
+func ownWords(source, prevSource, transcript string) string {
+	source, prevSource = strings.TrimSpace(source), strings.TrimSpace(prevSource)
+	if source == "" || prevSource == "" || transcript == "" {
+		return source
+	}
+	if strings.Count(transcript, source) != 1 || strings.Count(transcript, prevSource) != 1 {
+		return source
+	}
+	start, prevStart := strings.Index(transcript, source), strings.Index(transcript, prevSource)
+	end, prevEnd := start+len(source), prevStart+len(prevSource)
+	if prevEnd <= start || end <= prevStart {
+		return source
+	}
+	before, after := "", ""
+	if start < prevStart {
+		before = transcript[start:prevStart]
+	}
+	if end > prevEnd {
+		after = transcript[prevEnd:end]
+	}
+	return strings.TrimSpace(before + " " + after)
+}
+
+// withoutRestatedWords drops the words the payment before already said, and
+// the transcript says no more often than that: a row that repeats "छः सौ
+// ग्यारह रुपये" before "स्प्लिट कर दो" restates that payment's amount. "Uber
+// 300 aur Uber 300" says the 300 twice, so the second is a payment's own.
+func withoutRestatedWords(text, said, transcript string) string {
+	saidCount := map[string]int{}
+	for _, word := range spokenWords(said) {
+		saidCount[word]++
+	}
+	spokenCount := map[string]int{}
+	for _, word := range spokenWords(transcript) {
+		spokenCount[word]++
+	}
+	kept := []string{}
+	for _, word := range spokenWords(text) {
+		restated := saidCount[word] > 0 && (transcript == "" || spokenCount[word] <= saidCount[word])
+		if !restated {
+			kept = append(kept, word)
 		}
 	}
-	prevTitle, _ := prev["title"].(string)
-	prevMerchant, _ := prev["merchant"].(string)
-	prevSource, _ := prev["source_text"].(string)
-	add(prevTitle)
-	add(prevMerchant)
-	add(prevSource)
-	// The payment's own words in Devanagari, by sound: "Monthly" is "मंथली".
-	spoken := map[string]bool{}
-	for _, word := range strings.Fields(transliterateDevanagari(prevSource)) {
-		if skeleton := consonantSkeleton(word); len(skeleton) >= 2 {
-			spoken[skeleton] = true
+	return strings.Join(kept, " ")
+}
+
+// saysSomethingNew says whether the row's own words name anything that is not
+// an instruction about the payment before it: a word that is not filler, a
+// split, event, payment or date word, a saved name, or the payment's own.
+func saysSomethingNew(words string, item, prev map[string]any, known ai.KnownNames) bool {
+	words = notASplit.ReplaceAllStringFunc(words, func(match string) string {
+		// "split AC" is a thing: keep its words, without the "split".
+		return strings.Replace(strings.ToLower(match), "split", "", 1)
+	})
+	named := map[string]bool{}
+	sounds := []string{}
+	add := func(text string, bySound bool) {
+		for _, word := range spokenWords(text) {
+			named[word] = true
+			if bySound && !strings.ContainsFunc(word, isDevanagari) {
+				sounds = append(sounds, word)
+			}
 		}
+	}
+	prevSource, _ := prev["source_text"].(string)
+	add(prevSource, false)
+	for _, key := range []string{"title", "merchant", "account_hint", "category"} {
+		value, _ := prev[key].(string)
+		add(value, true)
+	}
+	// The row's own payment ("HDFC Swiggy card") is folded in with it.
+	if hint, _ := item["account_hint"].(string); hint != "" {
+		add(hint, true)
 	}
 	if details, _ := item["split_candidate_details"].(map[string]any); details != nil {
-		if name, _ := details["group_name"].(string); name != "" {
-			add(name)
-		}
+		name, _ := details["group_name"].(string)
+		add(name, true)
 		participants, _ := details["participants"].([]any)
 		for _, value := range participants {
 			if person, _ := value.(map[string]any); person != nil {
-				name, _ := person["friend_name"].(string)
-				add(name)
+				friend, _ := person["friend_name"].(string)
+				add(friend, true)
 			}
 		}
 	}
 	if name, _ := item["event_name"].(string); name != "" {
-		add(name)
+		add(name, true)
 	}
 	for _, names := range [][]string{known.Groups, known.Friends, known.Events} {
 		for _, name := range names {
-			add(name)
+			add(name, true)
 		}
 	}
-	for _, word := range titleWords(title) {
-		if instructionTitleWords[word] || allowed[word] || spoken[consonantSkeleton(word)] {
+	for _, word := range namesBeforeGroupWords(words) {
+		named[word] = true
+	}
+	for _, word := range spokenWords(words) {
+		if instructionWords[word] || paymentWords[word] || named[word] || splitLanguage.MatchString(word) {
+			continue
+		}
+		// No length rule: "चाय" and "ऑटो" are a consonant or one each.
+		if strings.ContainsFunc(word, isDevanagari) && soundsLikeAny(consonantSkeleton(transliterateDevanagari(word)), sounds) {
 			continue
 		}
 		return true
@@ -314,66 +439,123 @@ func namesSomethingElse(item, prev map[string]any, known ai.KnownNames) bool {
 	return false
 }
 
-func titleWords(text string) []string {
-	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return r == ' ' || r == ',' || r == '.' || r == '/' || r == '(' || r == ')' || r == ':' || r == '\''
-	})
+// groupNouns end a spoken group's name: "the flat group", "बुबू दुदू ग्रुप".
+// eventNouns end an event's: "the Goa trip".
+var (
+	groupNouns = wordSet("group", "grp", "ग्रुप")
+	eventNouns = wordSet("trip", "event", "ट्रिप", "इवेंट")
+)
+
+// namesBeforeGroupWords returns the words of a name said before a group word,
+// up to three back, unsaved names included: "split it in the flat group"
+// names the group "flat". Before "trip" or "event" only when the words put
+// the payment in one ("add it to the Goa trip"): "a cab trip" is a ride.
+func namesBeforeGroupWords(text string) []string {
+	words := spokenWords(text)
+	toEvent := eventInstruction.MatchString(text)
+	names := []string{}
+	for i, word := range words {
+		if !groupNouns[word] && !(toEvent && eventNouns[word]) {
+			continue
+		}
+		for j := i - 1; j >= 0 && j >= i-3; j-- {
+			if instructionWords[words[j]] || paymentWords[words[j]] || splitLanguage.MatchString(words[j]) {
+				break
+			}
+			names = append(names, words[j])
+		}
+	}
+	return names
 }
 
-// isInstructionFor says whether item is only an instruction about prev: it
-// asks for a split or an event, or only says how or when it was paid, names
-// no amount and no new thing of its own, and carries prev's amount (or none).
-func isInstructionFor(item, prev map[string]any, known ai.KnownNames) bool {
-	source, _ := item["source_text"].(string)
-	title, _ := item["title"].(string)
-	if strings.TrimSpace(source) == "" || ownAmount.MatchString(withoutNamedThings(source, item)) {
+func hasPaymentWord(text string) bool {
+	for _, word := range spokenWords(text) {
+		if paymentWords[word] {
+			return true
+		}
+	}
+	return false
+}
+
+// soundsLikeAny compares a Devanagari word's consonants with Latin words':
+// "स्विग्गी" is Swiggy, "ग्रोसरी" is Groceries. Latin "c" is read both as k
+// and as s, and an English plural still counts. A word that only starts the
+// same is another word: "कुर्ती" is not Kartik.
+func soundsLikeAny(spoken string, latin []string) bool {
+	if len(spoken) < 2 {
 		return false
 	}
+	for _, word := range latin {
+		base := consonantSkeleton(word)
+		for _, variant := range []string{base, strings.ReplaceAll(base, "c", "k"), strings.ReplaceAll(base, "c", "s")} {
+			if variant == spoken || variant == spoken+"s" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isInstructionFor says whether item is only an instruction about prev: its
+// own words state no amount and name nothing new, and it carries prev's
+// amount, a share of it for a split, or none.
+func isInstructionFor(item, prev map[string]any, transcript string, known ai.KnownNames) bool {
+	source, _ := item["source_text"].(string)
+	prevSource, _ := prev["source_text"].(string)
+	words := ownWords(source, prevSource, transcript)
 	kind, _ := item["type"].(string)
 	prevKind, _ := prev["type"].(string)
 	if kind != "" && prevKind != "" && !strings.EqualFold(kind, prevKind) {
+		// The model sometimes books "split it in the group" as the money
+		// coming back ("From Bubu Dudu", income ₹16,250). Money that did
+		// come back is said so, in the row's own words: "Ria paid me back".
+		splitBack := strings.EqualFold(kind, "income") && strings.EqualFold(prevKind, "expense") &&
+			asksForSplit(words) && !moneyCameBack.MatchString(words)
+		if !splitBack {
+			return false
+		}
+	}
+	// A payment said twice ("auto 60, auto 60") is two payments. An
+	// instruction said twice ("split kar do" for two payments) is still one.
+	if trimmed := strings.TrimSpace(source); trimmed != "" && strings.Count(transcript, trimmed) >= 2 && ownAmount.MatchString(trimmed) {
 		return false
 	}
-	if namesSomethingElse(item, prev, known) {
+	if strings.TrimSpace(source) == "" {
+		// No words to go by: the title is all there is, and it must say
+		// what the instruction was ("Split"); an empty row is not one.
+		words, _ = item["title"].(string)
+		if !asksForSplit(words) && !eventInstruction.MatchString(words) && !hasPaymentWord(words) {
+			return false
+		}
+	} else if ownAmount.MatchString(withoutRestatedWords(withoutNamedThings(words, item), prevSource, transcript)) {
 		return false
 	}
-	split := asksForSplit(source) || asksForSplit(title)
 	if amount, ok := coerceParseAmount(item["amount"]); ok && amount > 0 {
 		prevAmount, prevOK := coerceParseAmount(prev["amount"])
+		split := asksForSplit(words) || asksForSplit(source)
 		// A split row may carry the user's share ("Split with Bubu Dudu",
 		// ₹16,250 of ₹32,500); the words still named no amount of their own.
-		sameMoney := prevOK && (prevAmount == amount || (split && amount < prevAmount))
-		if !sameMoney {
+		if !prevOK || !(prevAmount == amount || (split && amount < prevAmount)) {
 			return false
 		}
 	}
-	return split || eventInstruction.MatchString(source) || onlyPaymentWords(source)
-}
-
-// paymentWords say how or when something was paid and nothing else: "paid by
-// cash today", "पेड बाय कैश टुडे", "UPI se kiya".
-var paymentWords = map[string]bool{
-	"and": true, "then": true, "it": true, "this": true, "was": true, "is": true, "i": true, "the": true, "my": true, "done": true,
-	"paid": true, "pay": true, "payment": true, "by": true, "via": true, "with": true, "through": true, "using": true, "in": true, "on": true, "from": true,
-	"cash": true, "upi": true, "card": true, "credit": true, "debit": true, "gpay": true, "phonepe": true, "paytm": true, "online": true, "wallet": true,
-	"today": true, "yesterday": true, "aaj": true, "kal": true, "se": true, "mein": true, "kiya": true, "diya": true, "kar": true, "ke": true,
-	"पेड": true, "बाय": true, "कैश": true, "यूपीआई": true, "कार्ड": true, "टुडे": true, "आज": true, "कल": true, "से": true, "में": true,
-	"किया": true, "दिया": true, "और": true, "ऑनलाइन": true, "नकद": true, "थ्रू": true, "विद": true, "ऑन": true,
-}
-
-func onlyPaymentWords(source string) bool {
-	words := strings.FieldsFunc(strings.ToLower(source), func(r rune) bool {
-		return r == ' ' || r == ',' || r == '.' || r == '!' || r == '?' || r == '-' || r == '।'
-	})
-	if len(words) == 0 {
+	if saysSomethingNew(words, item, prev, known) {
 		return false
 	}
-	for _, word := range words {
-		if !paymentWords[word] {
-			return false
+	// It must say what it asks of the payment: a split, an event, how it was
+	// paid. "Rahul ko bhi diya" names no new thing, but is no instruction.
+	// A row with no words of its own only repeats the payment.
+	return strings.TrimSpace(words) == "" || asksForSplit(words) || eventInstruction.MatchString(words) ||
+		hasPaymentWord(words) || hasGroupNoun(words)
+}
+
+func hasGroupNoun(text string) bool {
+	for _, word := range spokenWords(text) {
+		if groupNouns[word] || eventNouns[word] {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 /*
@@ -388,7 +570,7 @@ func foldInstructionItems(items []map[string]any, transcript string, known ai.Kn
 	}
 	kept := make([]map[string]any, 0, len(items))
 	for _, item := range items {
-		if len(kept) == 0 || !isInstructionFor(item, kept[len(kept)-1], known) {
+		if len(kept) == 0 || !isInstructionFor(item, kept[len(kept)-1], transcript, known) {
 			kept = append(kept, item)
 			continue
 		}
@@ -399,6 +581,9 @@ func foldInstructionItems(items []map[string]any, transcript string, known ai.Kn
 
 func mergeInstruction(into, from map[string]any, transcript string) {
 	source, _ := from["source_text"].(string)
+	if strings.TrimSpace(source) == "" {
+		source, _ = from["title"].(string)
+	}
 	if wants, _ := from["split_candidate"].(bool); wants || asksForSplit(source) {
 		into["split_candidate"] = true
 		if hasSplitDetail(from) && !hasSplitDetail(into) {
