@@ -13,6 +13,8 @@ import (
 
 	"finnri/internal/ai"
 	"finnri/internal/config"
+	"finnri/internal/database"
+	"finnri/internal/models"
 
 	"github.com/gin-gonic/gin"
 	"github.com/xeipuuv/gojsonschema"
@@ -520,6 +522,41 @@ func TestFillSpokenDatesReadsHindi(t *testing.T) {
 		}
 	})
 
+	t.Run("review 10 Dec: promises, possessives, a thing's own day", func(t *testing.T) {
+		// kal as a promise: the model's today stands.
+		promise := []map[string]any{item("lunch 400, Rahul kal wapas dega")}
+		promise[0]["date"] = today
+		fillSpokenDates(promise, "lunch 400, Rahul kal wapas dega, chai 10", today)
+		if promise[0]["date"] != today {
+			t.Fatalf("a promise for tomorrow moved the lunch to %v", promise[0]["date"])
+		}
+		// A kal with a future verb is a promise: the row is today's.
+		one(t, "लंच 400 और राहुल कल वापस देगा", today, false)
+		one(t, "lunch 400 rahul kal wapas karega", today, false)
+		one(t, "lunch 400, Rahul will return it kal", today, false)
+		// The model took yesterday from the promise: today, flagged.
+		fromPromise := []map[string]any{item("लंच 400 और राहुल कल वापस देगा")}
+		fromPromise[0]["date"] = "2026-12-09"
+		fillSpokenDates(fromPromise, "लंच 400 और राहुल कल वापस देगा, चाय 10", today)
+		if fromPromise[0]["date"] != today || !dateFlagged(fromPromise[0]) {
+			t.Fatalf("promise row = %v (flagged %v), want today flagged", fromPromise[0]["date"], dateFlagged(fromPromise[0]))
+		}
+		// The past tense still dates it.
+		one(t, "राहुल ने कल वापस दिए 400", "2026-12-09", true)
+		// "कल के डिनर" is yesterday's dinner: no day from it, only a flag,
+		// and a model today is not rewritten.
+		one(t, "प्रिया ने कल के डिनर के पैसे वापस दिए 500", nil, true)
+		paidBack := []map[string]any{item("priya ne kal ke dinner ke paise wapas diye 500")}
+		paidBack[0]["date"] = today
+		fillSpokenDates(paidBack, "priya ne kal ke dinner ke paise wapas diye 500, chai 10", today)
+		if paidBack[0]["date"] != today {
+			t.Fatalf("yesterday's dinner moved the payback to %v", paidBack[0]["date"])
+		}
+		// A calendar day that may be the order's own: given, flagged.
+		one(t, "balance 3000 for the 2 December order", "2026-12-02", true)
+		one(t, "2 दिसंबर का ऑर्डर बैलेंस 3000", "2026-12-02", true)
+	})
+
 	t.Run("Hindi day words", func(t *testing.T) {
 		one(t, "आज चाय 20", today, false)
 		one(t, "पेड बाय कैश टुडे चाय 20", today, false)
@@ -546,4 +583,44 @@ func TestFillSpokenDatesReadsHindi(t *testing.T) {
 			[]any{"2026-12-02", nil, nil}, []bool{false, true, true})
 		one(t, "पिछले हफ्ते जूते 2000", nil, true)
 	})
+}
+
+// The whole batch path: the model named no event, the words said "both … event",
+// and the user's saved event goes on both rows with its id.
+func TestParseBatchPutsASavedEventSaidForBothOnEveryRow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	text := "दो दिसंबर को पचास हज़ार अमन को दिए, तेन कल पचास हज़ार और करी, दोनों को आईफोन इवेंट में डाल दो"
+	batch := `{"stage":"batch","intent":"capture","items":[` +
+		`{"type":"expense","title":"iPhone Advance","amount":50000,"mode":"Cash","category":"Shopping","time_slot":null,"mode_carried":false,"source_text":"दो दिसंबर को पचास हज़ार अमन को दिए"},` +
+		`{"type":"expense","title":"iPhone Payment","amount":50000,"mode":"Cash","category":"Shopping","time_slot":null,"mode_carried":true,"source_text":"तेन कल पचास हज़ार और करी"}]}`
+	server, _ := newBatchTestServer(t, batch, singleMetroDraft)
+
+	form := url.Values{"hint_text": {text}, "multi": {"1"}}
+	request := httptest.NewRequest("POST", "/v1/parse", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = request
+	user := attachParseCreditUser(t, ctx)
+	event := models.Event{UserID: user.ID, Name: "iPhone 17"}
+	if err := database.DB.Create(&event).Error; err != nil {
+		t.Fatal(err)
+	}
+	server.handleParse(ctx)
+
+	if response.Code != 200 {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	body := map[string]any{}
+	_ = json.Unmarshal(response.Body.Bytes(), &body)
+	items := body["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("items = %v", items)
+	}
+	for _, value := range items {
+		item := value.(map[string]any)
+		if item["event_name"] != "iPhone 17" || item["event_id"] != float64(event.ID) {
+			t.Fatalf("%v: event %v (%v), want iPhone 17 (%d)", item["title"], item["event_name"], item["event_id"], event.ID)
+		}
+	}
 }

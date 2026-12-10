@@ -43,6 +43,7 @@ func TestSpreadEventToEveryItem(t *testing.T) {
 
 	t.Run("nothing said for every row, or two events, stays as it is", func(t *testing.T) {
 		cases := map[string][]map[string]any{
+			"chai 40, lunch 400 all on UPI, add the lunch to Office lunch":       {row("expense", "", nil), row("expense", "Office lunch", nil)},
 			"hotel 4000 add it to Goa trip, cab 900":                             {row("expense", "Goa trip", nil), row("expense", "", nil)},
 			"split both with Rahul and add the hotel to Goa trip":                {row("expense", "Goa trip", nil), row("expense", "", nil)},
 			"hotel 4000 for Goa trip, cab 900, split both in the Goa trip group": {row("expense", "Goa trip", nil), row("expense", "", nil)},

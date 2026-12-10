@@ -33,6 +33,12 @@ var eventWords = foldedWordSet(
 	"event", "events", "trip", "occasion", "इवेंट", "ईवेंट", "इवेंट्स", "ट्रिप", "यात्रा",
 )
 
+// fileWords ask to file something under an event.
+var fileWords = foldedWordSet(
+	"add", "put", "move", "file", "tag", "under", "include", "daal", "dal", "daalo", "dalo", "daldo",
+	"डाल", "डालो", "डालना", "डालें", "ऐड", "एड", "जोड", "जोडो", "रख", "रखो",
+)
+
 // clauseBreakWords start a new instruction: "split both with Rahul and add
 // it to Goa trip" says "both" for the split, not the trip.
 var clauseBreakWords = foldedWordSet(
@@ -44,12 +50,15 @@ var clauseBreakWords = foldedWordSet(
 func everyItemClauses(transcript string, nameWords map[string]bool) []string {
 	words := dateWords(transcript)
 	clauses := []string{}
-	from, namesEvent, coversAll := -1, false, false
+	from, namesEvent, namedByName, files, coversAll := -1, false, false, false, false
 	flush := func(end int) {
-		if from >= 0 && namesEvent && coversAll && !isSplitClause(transcript[from:end]) {
+		// A word of the event's own name ("lunch" of "Office lunch") is an
+		// ordinary word too: it names the event only beside "add" or "put".
+		named := namesEvent || (namedByName && files)
+		if from >= 0 && named && coversAll && !isSplitClause(transcript[from:end]) {
 			clauses = append(clauses, transcript[from:end])
 		}
-		from, namesEvent, coversAll = -1, false, false
+		from, namesEvent, namedByName, files, coversAll = -1, false, false, false, false
 	}
 	for i, word := range words {
 		if i > 0 && strings.ContainsAny(transcript[words[i-1].end:word.start], ",.;:!?।") {
@@ -64,8 +73,14 @@ func everyItemClauses(transcript string, nameWords map[string]bool) []string {
 		if from < 0 {
 			from = word.start
 		}
-		if eventWords[word.text] || nameWords[word.text] {
+		if eventWords[word.text] {
 			namesEvent = true
+		}
+		if nameWords[word.text] {
+			namedByName = true
+		}
+		if fileWords[word.text] {
+			files = true
 		}
 		if everyItemWords[word.text] {
 			coversAll = true

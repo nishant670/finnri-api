@@ -80,6 +80,56 @@ func foldSpokenWord(word string) string {
 // daysAgoWords say "ago" after "din" (day).
 var daysAgoWords, dayWords = foldedWordSet("पहले", "pehle", "pahle"), foldedWordSet("दिन", "din", "दिनों")
 
+// promiseAfter says a kal or parso is about something still to come: a
+// future verb follows it in the same breath ("राहुल कल वापस देगा", "kal
+// dunga", "will pay kal"). "लंच 400 और राहुल कल वापस देगा" is today's lunch
+// with a promise attached, not yesterday's lunch.
+func promiseAfter(transcript string, words []dateWord, i int) bool {
+	for j := i - 1; j >= 0 && j >= i-4; j-- {
+		if strings.ContainsAny(transcript[words[j].end:words[j+1].start], ",.;:!?।") {
+			break
+		}
+		if words[j].text == "will" {
+			return true
+		}
+	}
+	for j := i + 1; j < len(words) && j <= i+5; j++ {
+		if strings.ContainsAny(transcript[words[j-1].end:words[j].start], ",.;:!?।") {
+			return false
+		}
+		if isFutureVerb(words[j].text) {
+			return true
+		}
+	}
+	return false
+}
+
+// isFutureVerb reads Hindi future tense: देगा, करेंगे, दूंगा, dega, karegi,
+// dunga, and English "will".
+func isFutureVerb(word string) bool {
+	if word == "will" || word == "gonna" {
+		return true
+	}
+	runes := []rune(word)
+	if len(runes) >= 3 {
+		switch string(runes[len(runes)-1:]) {
+		case "ा", "ी", "े":
+			if runes[len(runes)-2] == 'ग' && word != "आगे" && word != "लगे" && word != "लगा" && word != "लगी" {
+				return true
+			}
+		}
+	}
+	for _, ending := range []string{"ega", "egi", "enge", "unga", "ungi", "oge", "ogi"} {
+		if len(word) > len(ending)+1 && strings.HasSuffix(word, ending) {
+			return true
+		}
+	}
+	return false
+}
+
+// hindiOf are the Hindi "of" words: "कल का" is "yesterday's".
+var hindiOf = foldedWordSet("का", "के", "की", "ka", "ke", "ki")
+
 // plainDayWords name a day outright, as an offset from today.
 // Whisper writes English words said in Hindi in Devanagari too ("पेड बाय
 // कैश टुडे").
@@ -266,6 +316,9 @@ type dayMention struct {
 	// other is the second reading of kal or parso (tomorrow, the day after).
 	relative bool
 	other    string
+	// promise marks a kal said of something still to come ("कल वापस देगा"):
+	// it names no day for the row, and the model must not take one from it.
+	promise bool
 }
 
 // spokenDayMentions finds every day said in a transcript, in order.
@@ -279,10 +332,16 @@ func spokenDayMentions(transcript string, today time.Time) []dayMention {
 		return strings.HasPrefix(rest, "'s") || strings.HasPrefix(rest, "’s")
 	}
 	at := func(j int) string {
-		if j < len(words) {
+		if j >= 0 && j < len(words) {
 			return words[j].text
 		}
 		return ""
+	}
+	// "कल के डिनर के पैसे" (for yesterday's dinner) and "2 दिसंबर का ऑर्डर"
+	// name another day's thing too, but "कल का पेट्रोल" is as likely the
+	// petrol bought yesterday: the row gets no day from it, only a flag.
+	hindiPossessive := func(last int) bool {
+		return last+1 < len(words) && hindiOf[at(last+1)] && strings.TrimSpace(transcript[words[last].end:words[last+1].start]) == ""
 	}
 	mentions := []dayMention{}
 	for i := 0; i < len(words); i++ {
@@ -295,6 +354,12 @@ func spokenDayMentions(transcript string, today time.Time) []dayMention {
 			i += 2
 			continue
 		}
+		_, plain := plainDayWords[word.text]
+		_, guessed := guessedDayWords[word.text]
+		if (plain || guessed) && hindiPossessive(i) {
+			mentions = append(mentions, dayMention{start: word.start, end: word.end, hint: true})
+			continue
+		}
 		if offset, ok := plainDayWords[word.text]; ok {
 			if !possessive(word) {
 				mentions = append(mentions, dayMention{start: word.start, end: word.end, date: day(offset), sure: true, relative: true})
@@ -302,12 +367,19 @@ func spokenDayMentions(transcript string, today time.Time) []dayMention {
 			continue
 		}
 		if offset, ok := guessedDayWords[word.text]; ok {
+			if promiseAfter(transcript, words, i) {
+				mentions = append(mentions, dayMention{start: word.start, end: word.end, date: day(offset), other: day(-offset), promise: true})
+				continue
+			}
 			mentions = append(mentions, dayMention{start: word.start, end: word.end, date: day(offset), hint: true, relative: true, other: day(-offset)})
 			continue
 		}
 		if date, ahead, used := spokenCalendarDate(transcript, words, i, today); used > 0 {
 			last := words[i+used-1]
-			mentions = append(mentions, dayMention{start: word.start, end: last.end, date: date, sure: !ahead, hint: true})
+			// "for the 2 December order" and "2 दिसंबर का ऑर्डर" may name the
+			// order's day rather than the payment's: given, but flagged.
+			forThing := at(i-1) == "for" || (at(i-1) == "the" && at(i-2) == "for") || hindiPossessive(i+used-1)
+			mentions = append(mentions, dayMention{start: word.start, end: last.end, date: date, sure: !ahead && !forThing, hint: true})
 			i += used - 1
 			continue
 		}
@@ -374,7 +446,9 @@ func fillSpokenDates(items []map[string]any, transcript, today string) {
 			}
 		}
 		if date, ok := item["date"].(string); ok && strings.TrimSpace(date) != "" {
-			if fixed, sure, ok := relativeDayOverModel(mentions, cursor, end, date); ok {
+			corrected := false
+			if fixed, sure, ok := relativeDayOverModel(mentions, cursor, end, date, today); ok {
+				corrected = true
 				date = fixed
 				item["date"] = fixed
 				clearDateFlags(item)
@@ -383,7 +457,7 @@ func fillSpokenDates(items []map[string]any, transcript, today string) {
 				}
 			}
 			carried, carriedSure = date, !dateFlagged(item)
-			if date == today && !hintBefore(end) {
+			if date == today && !hintBefore(end) && !corrected {
 				clearDateFlags(item)
 				carriedSure = true
 			}
@@ -395,7 +469,7 @@ func fillSpokenDates(items []map[string]any, transcript, today string) {
 		date, sure := carried, carriedSure
 		if end >= 0 {
 			for _, mention := range mentions {
-				if mention.start >= cursor && mention.start < end {
+				if mention.start >= cursor && mention.start < end && !mention.promise {
 					// The last day said wins; a hint that names no day leaves
 					// the item undated rather than on the day before it.
 					date, sure = mention.date, mention.sure
@@ -423,21 +497,35 @@ func fillSpokenDates(items []map[string]any, transcript, today string) {
 // On 10 Dec "तेन कल पचास हज़ार और करी" came back dated 8 Dec once in five
 // reads. Calendar days and weekdays are left to the model: "an advance for the
 // 25 December party" names the party's day, not the payment's.
-func relativeDayOverModel(mentions []dayMention, cursor, end int, modelDate string) (string, bool, bool) {
+//
+// A kal that is a promise ("Rahul kal wapas dega", back tomorrow) says nothing
+// about the row's own day, so a model date of today stands too.
+func relativeDayOverModel(mentions []dayMention, cursor, end int, modelDate, today string) (string, bool, bool) {
 	if end < 0 {
 		return "", false, false
 	}
-	var own []dayMention
+	var own, promises []dayMention
 	for _, mention := range mentions {
-		if mention.start >= cursor && mention.start < end {
+		if mention.start < cursor || mention.start >= end {
+			continue
+		}
+		if mention.promise {
+			promises = append(promises, mention)
+		} else {
 			own = append(own, mention)
 		}
+	}
+	// The only day word is a promise's, and the model took the row's day from
+	// it: the row is today's, flagged for a look.
+	if len(own) == 0 && len(promises) > 0 && modelDate != today &&
+		(modelDate == promises[0].date || modelDate == promises[0].other) {
+		return today, false, true
 	}
 	if len(own) != 1 || !own[0].relative {
 		return "", false, false
 	}
 	said := own[0]
-	if modelDate == said.date || (said.other != "" && modelDate == said.other) {
+	if modelDate == said.date || (said.other != "" && (modelDate == said.other || modelDate == today)) {
 		return "", false, false
 	}
 	return said.date, said.sure, true
