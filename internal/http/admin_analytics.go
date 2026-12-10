@@ -25,7 +25,7 @@ func (s *Server) getAdminSignups(c *gin.Context) {
 	}
 	var users []models.User
 	if err := realUsersOnly(database.DB.Model(&models.User{}), adminIncludeTest(c)).Where("created_at >= ? AND created_at < ?", start, end).Order("created_at ASC").Find(&users).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_signups"})
+		fail(c, 500, gin.H{"error": "failed_load_signups"}, "failed_load_signups", err)
 		return
 	}
 	type signupPoint struct {
@@ -85,7 +85,7 @@ func (s *Server) getAdminActivation(c *gin.Context) {
 	}
 	var users []models.User
 	if realUsersOnly(database.DB.Model(&models.User{}), adminIncludeTest(c)).Where("created_at >= ? AND created_at < ?", start, end).Find(&users).Error != nil {
-		c.JSON(500, gin.H{"error": "failed_load_activation"})
+		fail(c, 500, gin.H{"error": "failed_load_activation"}, "failed_load_activation", nil)
 		return
 	}
 	steps := []gin.H{{"code": "signed_up", "label": "Signed up", "users": len(users)}}
@@ -194,7 +194,7 @@ func (s *Server) getAdminRetention(c *gin.Context) {
 	includeTest := adminIncludeTest(c)
 	var users []models.User
 	if realUsersOnly(database.DB.Model(&models.User{}), includeTest).Where("created_at >= ? AND is_guest = ?", firstCohort, false).Find(&users).Error != nil {
-		c.JSON(500, gin.H{"error": "failed_load_retention"})
+		fail(c, 500, gin.H{"error": "failed_load_retention"}, "failed_load_retention", nil)
 		return
 	}
 	type cohort struct {

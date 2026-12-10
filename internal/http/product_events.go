@@ -185,7 +185,7 @@ func (s *Server) recordProductEvents(c *gin.Context) {
 			}
 			return nil
 		}); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_events"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_record_events"}, "failed_record_events", err)
 			return
 		}
 	}
@@ -244,7 +244,7 @@ func (s *Server) getAdminProductFunnel(c *gin.Context) {
 	if err := window.Session(&gormSession).
 		Select("name, COUNT(DISTINCT user_id) AS users, COUNT(*) AS events").
 		Group("name").Scan(&totals).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"}, "failed_load_product_funnel", err)
 		return
 	}
 	var byLabel []struct {
@@ -257,12 +257,12 @@ func (s *Server) getAdminProductFunnel(c *gin.Context) {
 		Select("name, label, COUNT(DISTINCT user_id) AS users, COUNT(*) AS events").
 		Where("label <> ?", "").
 		Group("name, label").Order("events DESC").Scan(&byLabel).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"}, "failed_load_product_funnel", err)
 		return
 	}
 	var people int64
 	if err := window.Session(&gormSession).Distinct("user_id").Count(&people).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"}, "failed_load_product_funnel", err)
 		return
 	}
 
