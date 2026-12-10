@@ -131,8 +131,12 @@ func computeGoalProgress(input goalProgressInput) GoalProgress {
 	case targetMonth != nil:
 		progress.MonthNeeded = ceilDivRupees(remainingAtMonthStart, *progress.MonthsLeft)
 		if goal.MonthlyAmount != nil && *goal.MonthlyAmount > progress.MonthNeeded {
-			// The user chose to put aside more than the date needs.
+			// The user chose to put aside more than the date needs, but never
+			// more than is left.
 			progress.MonthNeeded = *goal.MonthlyAmount
+			if left := ceilDivRupees(remainingAtMonthStart, 1); progress.MonthNeeded > left {
+				progress.MonthNeeded = left
+			}
 		}
 	case goal.MonthlyAmount != nil:
 		progress.MonthNeeded = *goal.MonthlyAmount
@@ -147,6 +151,12 @@ func computeGoalProgress(input goalProgressInput) GoalProgress {
 		}
 		finish := monthFromIndex(thisMonth + months - 1)
 		progress.FinishMonth = &finish
+	}
+
+	// Reached by the 1st, then taken out of this month: ask for what is
+	// missing rather than nothing.
+	if progress.MonthNeeded == 0 && progress.Remaining > 0 {
+		progress.MonthNeeded = ceilDivRupees(progress.Remaining, 1)
 	}
 
 	if goal.Status == models.GoalStatusPaused {

@@ -337,13 +337,19 @@ func (s *Server) createGoal(c *gin.Context) {
 		if count >= maxGoalsPerUser {
 			return errGoalLimit
 		}
-		var pinned int64
-		if err := tx.Model(&models.Goal{}).Where("user_id = ? AND pinned", userID).Count(&pinned).Error; err != nil {
-			return err
-		}
-		goal.Pinned = pinned == 0
 		return tx.Create(&goal).Error
 	})
+	if err == nil {
+		// Pin it when nothing else is. One statement, so two creates at once
+		// cannot both pin; the loser simply stays unpinned.
+		result := database.DB.Exec(`UPDATE goals SET pinned = TRUE
+			WHERE id = ? AND NOT EXISTS (SELECT 1 FROM goals WHERE user_id = ? AND pinned)`, goal.ID, userID)
+		if result.Error != nil && !isUniqueViolation(result.Error) {
+			err = result.Error
+		} else if result.Error == nil && result.RowsAffected == 1 {
+			goal.Pinned = true
+		}
+	}
 	if errors.Is(err, errGoalLimit) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"error": "invalid_goal", "fields": gin.H{"name": "you have reached the limit of 50 goals"},
@@ -449,8 +455,15 @@ func (s *Server) updateGoal(c *gin.Context) {
 		return
 	}
 	input.apply(&goal)
-	if err := database.DB.Save(&goal).Error; err != nil {
+	// Only the details: a pin or pause that landed since the load stays.
+	if err := database.DB.Model(&goal).
+		Select("name", "emoji", "kind", "target_amount", "target_date", "monthly_amount", "starting_amount", "updated_at").
+		Updates(&goal).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_goal"})
+		return
+	}
+	if err := database.DB.First(&goal, goal.ID).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_goal"})
 		return
 	}
 	view, err := goalView(database.DB, userID, goal)
@@ -521,6 +534,11 @@ func (s *Server) patchGoal(c *gin.Context) {
 		}
 		return nil
 	})
+	if isUniqueViolation(err) {
+		// Another pin landed at the same moment; the app reloads and shows it.
+		c.JSON(http.StatusConflict, gin.H{"error": "goal_pin_conflict"})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_goal"})
 		return

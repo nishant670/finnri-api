@@ -512,7 +512,7 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	var invested struct{ Total float64 }
 	if err := database.DB.Model(&models.Entry{}).
 		Select("COALESCE(SUM(amount), 0) AS total").
-		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+notForFriendClause+" AND "+investmentEntryCondition,
+		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+notForFriendClause+notSavingsClause+" AND "+investmentEntryCondition,
 			userID, start, end).
 		Scan(&invested).Error; err != nil {
 		return DashboardSummary{}, err
@@ -645,8 +645,9 @@ func loadDashboardAccountSpending(userID uint, start, end string, totalSpent flo
 		Joins("LEFT JOIN accounts ON accounts.id = entries.account_id AND accounts.user_id = entries.user_id").
 		Where("entries.user_id = ? AND entries.date >= ? AND entries.date <= ? AND LOWER(entries.type) = ?", userID, start, end, "expense").
 		// Which account the user's own spending came from; a friend's EMI on
-		// the card is not that.
+		// the card is not that, nor money set aside for a goal.
 		Where(notForFriendEntriesClause).
+		Where(notSavingsEntriesClause).
 		Group(`entries.account_id,
 			CASE
 				WHEN entries.account_id IS NULL THEN 'Unassigned'

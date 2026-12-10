@@ -1917,6 +1917,11 @@ func serverOwnedPurposeType(stored, requested string) string {
 	if strings.EqualFold(strings.TrimSpace(requested), friendEMIPurposeType) {
 		return stored
 	}
+	// The rollups match 'savings' exactly; " Savings" would otherwise pass
+	// the goal check and then count as spending.
+	if strings.EqualFold(strings.TrimSpace(requested), savingsPurposeType) {
+		return savingsPurposeType
+	}
 	return requested
 }
 

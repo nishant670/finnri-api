@@ -117,6 +117,18 @@ func TestSetAsideCountsTowardsTheGoalAndIsNotSpent(t *testing.T) {
 		t.Fatalf("summary = %+v", summary)
 	}
 
+	// Any spelling of the purpose is stored as savings, so the rollups see it.
+	performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/entries", token, map[string]any{
+		"title": "Set aside again", "type": "expense", "amount": 100, "category": "Savings", "tag": "Savings",
+		"purpose_type": " Savings", "goal_id": goa.ID, "date": today, "mode": "UPI",
+	}, http.StatusCreated)
+	var spelled models.Entry
+	database.DB.Where("user_id = ? AND title = ?", user.ID, "Set aside again").First(&spelled)
+	if spelled.PurposeType != "savings" {
+		t.Fatalf("purpose stored as %q", spelled.PurposeType)
+	}
+	database.DB.Delete(&spelled)
+
 	// An overall budget is not used up by money set aside.
 	spend, err := budgetPeriodSpend(database.DB, user.ID, models.Budget{}, today, today)
 	if err != nil {

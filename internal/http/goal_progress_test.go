@@ -131,3 +131,26 @@ func TestCeilDivRupeesRoundsUpToWholeRupees(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestGoalProgressNeverAsksForMoreThanIsLeft(t *testing.T) {
+	ist := indiaLocation()
+	today := time.Date(2027, 1, 10, 0, 0, 0, 0, ist)
+	goal := models.Goal{
+		TargetAmount: goalRupees(30000), TargetDate: goalDate("2027-03-31"), MonthlyAmount: goalMoney(goalRupees(5000)),
+		Status: models.GoalStatusActive, CreatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, ist),
+	}
+	progress := computeGoalProgress(goalProgressInput{
+		Goal: goal, Contributed: goalRupees(29000), ContributedBeforeMonth: goalRupees(29000), Today: today,
+	})
+	if progress.MonthNeeded != goalRupees(1000) {
+		t.Fatalf("only 1,000 is left, asked for %v", progress.MonthNeeded)
+	}
+	// Reached by the 1st, then 4,000 taken out this month.
+	progress = computeGoalProgress(goalProgressInput{
+		Goal: goal, Contributed: goalRupees(26000), ContributedBeforeMonth: goalRupees(30000),
+		MonthSetAside: goalRupees(-4000), Today: today,
+	})
+	if progress.State == goalStateDone || progress.MonthNeeded != goalRupees(4000) {
+		t.Fatalf("after a take-out = %+v", progress)
+	}
+}
