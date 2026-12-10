@@ -284,10 +284,6 @@ func loadAffordData(userID uint, now time.Time, withCash bool) (affordLoaded, er
 			}
 		}
 	}
-	for month := first; month <= last; month++ {
-		loaded.window = append(loaded.window, summariseAffordMonth(month, entries, hints, othersShare))
-	}
-
 	// Recurring items, worked out as the Recurring tab does.
 	var subscriptions []models.Subscription
 	if err := database.DB.Where("user_id = ? AND status = ?", userID, subscriptionStatusActive).
@@ -296,21 +292,31 @@ func loadAffordData(userID uint, now time.Time, withCash bool) (affordLoaded, er
 	}
 	items := buildSubscriptionResponses(subscriptions, now)
 	loaded.recurringIncome = summariseRecurring(items, nil).MonthlyIncome
+	recurring := make([]affordRecurringItem, 0, len(items))
 	for _, item := range items {
 		monthly := item.Schedule.MonthlyEquivalent
+		recurring = append(recurring, affordRecurringItem{
+			Kind: item.Kind, Name: item.Name, Merchant: item.Merchant, Category: item.Category, Amount: item.Amount, Monthly: monthly,
+		})
 		named := affordNamedAmount{SubscriptionID: item.ID, Name: item.Name, Amount: monthly}
 		switch item.Kind {
 		case recurringKindIncome:
 		case recurringKindBill:
 			loaded.base.Fixed = append(loaded.base.Fixed, named)
 		case recurringKindLoan:
-			if item.Schedule.TotalInstalments == 0 {
-				loaded.base.Fixed = append(loaded.base.Fixed, named) // no end date: a fixed cost
+			if item.Schedule.Completed {
 				continue
 			}
 			end, ok := parseAffordMonth(affordPrefix(item.Schedule.EndDate, 7))
-			if item.Schedule.Completed || !ok || end < nowMonth {
+			if item.Schedule.TotalInstalments == 0 || !ok {
+				// No tenure, or dates that do not parse: a fixed cost.
+				loaded.base.Fixed = append(loaded.base.Fixed, named)
 				continue
+			}
+			// A stale next due date must not end a loan that still has
+			// instalments to pay.
+			if floor := nowMonth + affordMonth(item.Schedule.RemainingInstalments-1); end < floor {
+				end = floor
 			}
 			loaded.base.EMIs = append(loaded.base.EMIs, affordEMI{Name: item.Name, Amount: monthly, LastMonth: end})
 		case recurringKindInvestment:
@@ -329,7 +335,7 @@ func loadAffordData(userID uint, now time.Time, withCash bool) (affordLoaded, er
 	}
 	var friendPlans []uint
 	if err := database.DB.Model(&models.EMIPlanPayer{}).
-		Where("user_id = ? AND status IN ?", userID, []string{models.EMIPayerPending, models.EMIPayerAccepted}).
+		Where("user_id = ? AND status = ?", userID, models.EMIPayerAccepted).
 		Pluck("plan_id", &friendPlans).Error; err != nil {
 		return loaded, err
 	}
@@ -344,10 +350,26 @@ func loadAffordData(userID uint, now time.Time, withCash bool) (affordLoaded, er
 			continue
 		}
 		lastMonth := next + affordMonth(remaining-1)
-		if lastMonth < nowMonth {
-			continue
+		if floor := nowMonth + affordMonth(remaining-1); lastMonth < floor {
+			lastMonth = floor // instalments still scheduled from a past month
 		}
 		loaded.base.EMIs = append(loaded.base.EMIs, affordEMI{Name: emi.Title, Amount: emi.MonthlyAmount, LastMonth: lastMonth})
+	}
+
+	// The entries card EMI instalments wrote, for any plan: counted from the
+	// plans above, never as logged spending.
+	var instalmentEntries []uint
+	if err := database.DB.Model(&models.CardEMIInstallment{}).
+		Where("user_id = ? AND entry_id IS NOT NULL", userID).
+		Pluck("entry_id", &instalmentEntries).Error; err != nil {
+		return loaded, err
+	}
+	ctx := affordFactsContext{hints: hints, othersShare: othersShare, cardInstalments: map[uint]bool{}, recurring: recurring}
+	for _, id := range instalmentEntries {
+		ctx.cardInstalments[id] = true
+	}
+	for month := first; month <= last; month++ {
+		loaded.window = append(loaded.window, summariseAffordMonth(month, entries, ctx))
 	}
 
 	var budgets []models.Budget
@@ -531,7 +553,12 @@ func buildAfford(request affordPlanRequest, loaded affordLoaded) (affordResponse
 		usedMonths[index] = facts.Month
 	}
 
+	if len(used) == 0 && len(request.exclude) > 0 {
+		return affordResponse{}, map[string]string{"baseline.exclude_months": "keep at least one month"}
+	}
+
 	c := loaded.base
+	c.EMIs = append([]affordEMI(nil), c.EMIs...)
 	c.Fixed = append([]affordNamedAmount(nil), c.Fixed...)
 	c.Investments = append([]affordInvestment(nil), c.Investments...)
 	income, incomeSource := detectAffordIncome(request.incomeOverride, loaded.recurringIncome, used)
@@ -545,6 +572,9 @@ func buildAfford(request affordPlanRequest, loaded affordLoaded) (affordResponse
 		}
 		if extra := affordMedianOf(used, func(f affordMonthFacts) models.Money { return f.Investing }); extra > 0 {
 			c.Investments = append(c.Investments, affordInvestment{Name: "Extra investing", Amount: extra, Kind: affordPauseKindOneOff})
+		}
+		if logged := affordMedianOf(used, func(f affordMonthFacts) models.Money { return f.LoggedEMI }); logged > 0 {
+			c.EMIs = append(c.EMIs, affordEMI{Name: "EMIs you logged", Amount: logged, Open: true})
 		}
 		c.SetAside = affordMedianOf(used, func(f affordMonthFacts) models.Money { return f.SetAside })
 	}
@@ -618,7 +648,6 @@ func buildAfford(request affordPlanRequest, loaded affordLoaded) (affordResponse
 		if cash >= request.price {
 			// Cash covers it: one month, nothing to find each month.
 			timeline = buildAffordTimeline(c, request.start, 1, 0, cuts, pauses)
-			noPauses = timeline
 			spare := cash - request.price
 			verdict = affordVerdictResult{State: affordStateFits, Spare: spare}
 			if float64(spare) < affordTightPct*float64(request.price) {
@@ -626,6 +655,7 @@ func buildAfford(request affordPlanRequest, loaded affordLoaded) (affordResponse
 			}
 			start := request.start
 			firstFit = &start
+			noPauses = nil // the verdict is about cash: no last option
 			break
 		}
 		shortfall := request.price - cash
@@ -637,13 +667,13 @@ func buildAfford(request affordPlanRequest, loaded affordLoaded) (affordResponse
 		verdict = affordVerdict(timeline)
 		verdict.State, verdict.Spare = affordStateShort, 0
 		response.SaveUp = &affordSaveUpView{Monthly: need.Float64(), By: (saveStart + affordMonth(count-1)).String(), Months: count}
-		// The first month to buy in whose saving plan fits; buying needs at
-		// least one month of saving before it.
+		// The first month to buy in whose saving plan fits. The gap is the
+		// monthly saving's shortfall; cash.short_by is the cash gap.
 		buyFits := func(buy affordMonth) bool {
 			start, months, monthly := affordFullSavePlan(shortfall, now, buy)
 			return affordVerdict(buildAffordTimeline(c, start, months, monthly, cuts, nil)).State != affordStateShort
 		}
-		for buy := now + 2; buy <= horizon; buy++ {
+		for buy := now + 1; buy <= horizon; buy++ {
 			if buyFits(buy) {
 				found := buy
 				if firstFit == nil {
@@ -705,7 +735,7 @@ func buildAffordLadderView(c affordCommitments, now affordMonth) affordLadderVie
 	emis := append([]affordEMI(nil), c.EMIs...)
 	sort.SliceStable(emis, func(i, j int) bool { return emis[i].LastMonth < emis[j].LastMonth })
 	for _, emi := range emis {
-		if emi.LastMonth >= now {
+		if !emi.Open && emi.LastMonth >= now {
 			ladder.FreesUp = append(ladder.FreesUp, affordFreesUpView{Name: emi.Name, Amount: emi.Amount.Float64(), LastMonth: emi.LastMonth.String()})
 		}
 	}

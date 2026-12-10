@@ -38,12 +38,14 @@ const (
 
 var affordCutRound = models.Money(50 * 100)
 
-// affordEMI is a running EMI: a card EMI plan or a loan with a tenure.
-// LastMonth is the month of its last instalment.
+// affordEMI is a running EMI: a card EMI plan or a loan with a tenure
+// (LastMonth is the month of its last instalment), or EMIs the user logs
+// with no schedule behind them (Open: no known end).
 type affordEMI struct {
 	Name      string
 	Amount    models.Money
 	LastMonth affordMonth
+	Open      bool
 }
 
 // affordNamedAmount is a line of the fixed list or a subscription.
@@ -99,7 +101,7 @@ func (c affordCommitments) fixedTotal() models.Money {
 func (c affordCommitments) emisIn(month affordMonth) models.Money {
 	var total models.Money
 	for _, emi := range c.EMIs {
-		if month <= emi.LastMonth {
+		if emi.Open || month <= emi.LastMonth {
 			total += emi.Amount
 		}
 	}
@@ -260,8 +262,13 @@ type affordPauseInput struct {
 // naming a category the ladder does not show counts nothing.
 func applyAffordCuts(c *affordCommitments, cuts []affordCutInput) models.Money {
 	var total models.Money
+	dropped := map[uint]bool{}
 	for _, cut := range cuts {
 		if cut.SubscriptionID != nil {
+			if dropped[*cut.SubscriptionID] {
+				continue // a subscription is dropped once
+			}
+			dropped[*cut.SubscriptionID] = true
 			for _, sub := range c.Subscriptions {
 				if sub.SubscriptionID == *cut.SubscriptionID {
 					amount := sub.Amount
@@ -312,21 +319,30 @@ func (pauses affordPauses) in(index int) models.Money {
 type affordPauses []affordPause
 
 // resolveAffordPauses matches pauses to last-option items; ok is false
-// when one names nothing pausable.
+// when one names nothing pausable. An item paused twice is paused once, for
+// the longer of the two.
 func resolveAffordPauses(c affordCommitments, inputs []affordPauseInput) (affordPauses, bool) {
-	pauses := affordPauses{}
+	months := make([]int, len(c.Investments))
 	for _, input := range inputs {
 		found := false
-		for _, item := range c.Investments {
+		for index, item := range c.Investments {
 			if (input.SubscriptionID != nil && item.SubscriptionID != 0 && item.SubscriptionID == *input.SubscriptionID) ||
 				(input.SubscriptionID == nil && strings.EqualFold(input.Kind, affordPauseKindOneOff) && item.Kind == affordPauseKindOneOff) {
-				pauses = append(pauses, affordPause{Amount: item.Amount, Months: input.Months})
+				if input.Months > months[index] {
+					months[index] = input.Months
+				}
 				found = true
 				break
 			}
 		}
 		if !found {
 			return nil, false
+		}
+	}
+	pauses := affordPauses{}
+	for index, item := range c.Investments {
+		if months[index] > 0 {
+			pauses = append(pauses, affordPause{Amount: item.Amount, Months: months[index]})
 		}
 	}
 	return pauses, true
@@ -357,7 +373,7 @@ func buildAffordTimeline(c affordCommitments, start affordMonth, months int, nee
 		month := start + affordMonth(index)
 		row := affordTimelineMonth{Month: month, Room: c.room(month, cuts, pauses.in(index)), Need: need, Ending: []affordEnding{}}
 		for _, emi := range c.EMIs {
-			if emi.LastMonth == month {
+			if !emi.Open && emi.LastMonth == month {
 				row.Ending = append(row.Ending, affordEnding{Name: emi.Name, Amount: emi.Amount.Float64()})
 			}
 		}
@@ -430,14 +446,19 @@ func affordSaveMonths(amount, monthly models.Money) int {
 	return int((amount + monthly - 1) / monthly)
 }
 
-// affordFullSavePlan: paying in full in buy month with this much cash short
-// saves from the month after now up to the month before; with no such
-// month, over six months from next month.
+// affordFullSavePlan: paying in full in a later month with this much cash
+// short saves from next month up to the month before buying, never past it;
+// buying next month leaves only this month to save in. Buying this month
+// ("now") has no month before it, so it saves over six months from next
+// month.
 func affordFullSavePlan(shortfall models.Money, now, buy affordMonth) (start affordMonth, months int, monthly models.Money) {
-	start = now + 1
-	months = int(buy - start)
-	if months < 1 {
-		months = affordDefaultSaveMonths
+	switch {
+	case buy >= now+2:
+		start, months = now+1, int(buy-now-1)
+	case buy == now+1:
+		start, months = now, 1
+	default:
+		start, months = now+1, affordDefaultSaveMonths
 	}
 	return start, months, affordSaveMonthly(shortfall, months)
 }

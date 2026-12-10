@@ -104,6 +104,7 @@ type affordMonthFacts struct {
 	Investing     models.Money // one-off investing (not a recurring SIP's rows)
 	SetAside      models.Money // net money set aside for goals
 	PaidForOthers models.Money // friends' shares of bills the user paid
+	LoggedEMI     models.Money // EMIs the user logged, not from a card plan
 	// Everyday is discretionary spending per category key; Fixed is
 	// essentials (rent, bills, health, family) per key. Names keep the
 	// latest casing seen.
@@ -219,9 +220,118 @@ func affordEverydayKey(category string) (string, string) {
 	return leakCategoryKey(name), name
 }
 
-// summariseAffordMonth sorts one month's entries. othersShare is, per entry
-// id, what friends owe back on a split bill the entry paid for.
-func summariseAffordMonth(month affordMonth, entries []models.Entry, hints affordAccountHints, othersShare map[uint]models.Money) affordMonthFacts {
+// affordRecurringItem is an active recurring item as the month sorter sees
+// it: a row the user logged by hand that looks like one of these payments is
+// that payment, already counted from the schedule.
+type affordRecurringItem struct {
+	Kind     string
+	Name     string
+	Merchant string
+	Category string
+	Amount   models.Money // one payment
+	Monthly  models.Money // monthly equivalent
+}
+
+// affordFactsContext is what the month sorter needs besides the entries.
+type affordFactsContext struct {
+	hints affordAccountHints
+	// othersShare is, per entry id, what friends owe back on a split bill
+	// the entry paid for.
+	othersShare map[uint]models.Money
+	// cardInstalments are the entries card EMI instalments wrote: counted
+	// from the plans, never as logged spending.
+	cardInstalments map[uint]bool
+	recurring       []affordRecurringItem
+}
+
+const affordMatchTolerance = 0.10 // a logged payment within 10% of the plan's
+
+// affordNameWords are a label's words, for "Index fund SIP" ~ "SIP".
+func affordNameWords(value string) []string {
+	return strings.FieldsFunc(strings.ToLower(value), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+}
+
+// affordNamesMatch: every word of the shorter label is in the longer one.
+func affordNamesMatch(a, b string) bool {
+	left, right := affordNameWords(a), affordNameWords(b)
+	if len(left) == 0 || len(right) == 0 {
+		return false
+	}
+	if len(left) > len(right) {
+		left, right = right, left
+	}
+	have := map[string]bool{}
+	for _, word := range right {
+		have[word] = true
+	}
+	for _, word := range left {
+		if !have[word] {
+			return false
+		}
+	}
+	return true
+}
+
+func affordAmountClose(amount, plan models.Money) bool {
+	if plan <= 0 {
+		return false
+	}
+	diff := float64(amount - plan)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= affordMatchTolerance*float64(plan)
+}
+
+// affordRecurringKindFits: an income row can only be an income item, an
+// investment row an investment item, and a spend row any other kind.
+func affordRecurringKindFits(entry models.Entry, kind string) bool {
+	switch {
+	case strings.EqualFold(entry.Type, "income"):
+		return kind == recurringKindIncome
+	case isInvestmentEntry(entry):
+		return kind == recurringKindInvestment
+	default:
+		return kind != recurringKindIncome && kind != recurringKindInvestment
+	}
+}
+
+// affordMatcher hands out each recurring item's month once: logged rows
+// that match it are absorbed up to its monthly amount (plus the tolerance).
+type affordMatcher struct {
+	items    []affordRecurringItem
+	absorbed []models.Money
+}
+
+func newAffordMatcher(items []affordRecurringItem) *affordMatcher {
+	return &affordMatcher{items: items, absorbed: make([]models.Money, len(items))}
+}
+
+func (m *affordMatcher) take(entry models.Entry) bool {
+	if entry.Source == models.EntrySourceRecurring {
+		return false
+	}
+	for index, item := range m.items {
+		if !affordRecurringKindFits(entry, item.Kind) || !affordAmountClose(entry.Amount, item.Amount) {
+			continue
+		}
+		named := affordNamesMatch(entry.Title, item.Name) || affordNamesMatch(entry.Merchant, item.Name) ||
+			(item.Merchant != "" && affordNamesMatch(entry.Merchant, item.Merchant))
+		if !named {
+			continue
+		}
+		limit := models.Money(float64(item.Monthly) * (1 + affordMatchTolerance))
+		if m.absorbed[index]+entry.Amount > limit {
+			continue
+		}
+		m.absorbed[index] += entry.Amount
+		return true
+	}
+	return false
+}
+
+// summariseAffordMonth sorts one month's entries.
+func summariseAffordMonth(month affordMonth, entries []models.Entry, ctx affordFactsContext) affordMonthFacts {
 	facts := affordMonthFacts{
 		Month: month, Everyday: map[string]models.Money{}, Fixed: map[string]models.Money{}, Names: map[string]string{},
 	}
@@ -234,14 +344,20 @@ func summariseAffordMonth(month affordMonth, entries []models.Entry, hints affor
 		}
 	}
 	facts.Entries = len(inMonth)
+	hints := ctx.hints
 
 	isExpense := func(entry models.Entry) bool { return strings.EqualFold(entry.Type, "expense") }
-	// Everyday and essentials are what the user logged themselves: the
-	// recurring items' own rows and card EMI instalments are counted from
-	// their schedules instead, never twice.
-	isLogged := func(entry models.Entry) bool {
-		return entry.Source != models.EntrySourceRecurring && !strings.EqualFold(strings.TrimSpace(entry.Tag), emiInstallmentTag)
+	// What recurring items and card EMI plans already count: their own rows,
+	// card instalments, and rows the user logged by hand for a recurring
+	// payment (a rent bill or an SIP logged by voice).
+	matcher := newAffordMatcher(ctx.recurring)
+	scheduled := map[uint]bool{}
+	for _, entry := range inMonth {
+		if entry.Source == models.EntrySourceRecurring || ctx.cardInstalments[entry.ID] || matcher.take(entry) {
+			scheduled[entry.ID] = true
+		}
 	}
+
 	var setAside models.Money
 	for _, entry := range inMonth {
 		switch {
@@ -252,13 +368,15 @@ func summariseAffordMonth(month affordMonth, entries []models.Entry, hints affor
 				setAside -= entry.Amount
 			}
 		case isExpense(entry) && isInvestmentEntry(entry) && !isFriendEMIEntry(entry):
-			if entry.Source != models.EntrySourceRecurring {
+			if !scheduled[entry.ID] {
 				facts.Investing += entry.Amount
 			}
 		case isAffordMealCardIncome(entry, hints):
 			facts.MealCard += entry.Amount
 		case isAffordEarnedIncome(entry, hints):
-			facts.Earned += entry.Amount
+			if !scheduled[entry.ID] {
+				facts.Earned += entry.Amount
+			}
 		case isExpense(entry) && isSpendingRollupEntry(entry):
 			facts.Spend += entry.Amount
 		}
@@ -272,19 +390,28 @@ func summariseAffordMonth(month affordMonth, entries []models.Entry, hints affor
 			continue
 		}
 		tagged := entryHasTag(entry, "Split", "Lending", "Refundable")
-		if !isLogged(entry) {
-			if tagged {
+		// Money lent or to be reimbursed comes back: it informs the one-off
+		// rule, but it is neither everyday spending nor a fixed cost.
+		comesBack := entryHasTag(entry, "Lending", "Refundable") || entry.RefundableAmount != nil
+		if scheduled[entry.ID] || comesBack {
+			if tagged || comesBack {
 				facts.OneOffSpend += entry.Amount
 			}
 			continue
 		}
 		amount := entry.Amount
-		if share := othersShare[entry.ID]; share > 0 {
+		if share := ctx.othersShare[entry.ID]; share > 0 {
 			if share > amount {
 				share = amount
 			}
 			amount -= share
 			facts.PaidForOthers += share
+		}
+		// An EMI the user logged themselves (a home loan with no recurring
+		// item): a commitment, counted as an EMI.
+		if strings.EqualFold(strings.TrimSpace(entry.Tag), emiInstallmentTag) {
+			facts.LoggedEMI += amount
+			continue
 		}
 		var key, name string
 		everyday := false
@@ -428,21 +555,24 @@ func chooseAffordBaseline(window []affordMonthFacts, include, exclude map[afford
 // ---------------------------------------------------------------------------
 // Income
 
-// detectAffordIncome: the user's figure wins; then active recurring income;
-// then the median earned income of the used months (a month with none counts
-// as zero). Nothing at all is "none", and the app asks.
+// detectAffordIncome: the user's figure wins. Otherwise active recurring
+// income plus the median earned income the user logged by hand (a month
+// with none counts as zero); logged rows that are a recurring item's
+// payment were already left out of Earned. Nothing at all is "none", and
+// the app asks.
 func detectAffordIncome(override *models.Money, recurringIncome models.Money, used []affordMonthFacts) (models.Money, string) {
 	if override != nil && *override > 0 {
 		return *override, affordIncomeOverride
-	}
-	if recurringIncome > 0 {
-		return recurringIncome, affordIncomeRecurring
 	}
 	earned := make([]models.Money, len(used))
 	for index, facts := range used {
 		earned[index] = facts.Earned
 	}
-	if logged := medianMoney(earned); logged > 0 {
+	logged := medianMoney(earned)
+	switch {
+	case recurringIncome > 0:
+		return recurringIncome + logged, affordIncomeRecurring
+	case logged > 0:
 		return logged, affordIncomeLogged
 	}
 	return 0, affordIncomeNone

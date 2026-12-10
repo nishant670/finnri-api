@@ -544,7 +544,7 @@ paths:
         "400":
           description: "`invalid_json`"
         "422":
-          description: "`invalid_afford`, with `fields` (keys such as `item.price`, `pay.months`, `pauses`)"
+          description: "`invalid_afford`, with `fields` (keys such as `item.price`, `pay.months`, `pauses`; `baseline.exclude_months` when every month is excluded)"
   /v1/dashboard:
     get:
       summary: Return the deterministic spending dashboard for a date range
@@ -4562,6 +4562,10 @@ components:
               enum: [fits, tight, short]
             gap:
               type: number
+              description: >-
+                Worst month's shortfall a month. Pay in full short of cash: the
+                monthly saving's shortfall (0 when the saving fits); the cash
+                gap is `cash.short_by`.
             spare:
               type: number
             first_fit_month:
@@ -4647,6 +4651,7 @@ components:
               properties:
                 needed:
                   type: boolean
+                  description: The chosen start is still short after cuts (pauses never count). Always false for pay in full with enough cash.
                 later_start_fits:
                   type: string
                   nullable: true
