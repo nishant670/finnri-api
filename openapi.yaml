@@ -489,6 +489,12 @@ paths:
                   description: Required when decision is snoozed.
                 apply:
                   type: boolean
+                month:
+                  type: string
+                  description: YYYY-MM of the finding, with `finding`.
+                finding:
+                  type: object
+                  description: The finding as shown (same shape as GET), kept for "Done this month" when the fix makes it disappear. Optional; must have this key and a closed month.
       responses:
         "200":
           description: Saved
