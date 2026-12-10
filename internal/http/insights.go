@@ -37,7 +37,11 @@ type DashboardSummary struct {
 	TotalEarned float64 `json:"total_earned"`
 	// TotalInvested is what went into investments in the window (SIPs and
 	// anything tagged Investment). Not in TotalSpent; MoneyOut is both.
-	TotalInvested    float64 `json:"total_invested"`
+	TotalInvested float64 `json:"total_invested"`
+	// TotalSetAside is what the user logged as set aside for savings goals in
+	// the window, less what they took back out (never below zero). Not in
+	// TotalSpent, so it counts as kept; MoneyOut includes it.
+	TotalSetAside    float64 `json:"total_set_aside"`
 	MoneyOut         float64 `json:"money_out"`
 	DailyAverage     float64 `json:"daily_average"`
 	TransactionCount int     `json:"transaction_count"`
@@ -395,7 +399,23 @@ const investmentEntryCondition = "(COALESCE(purpose_type, '') = 'investment' OR 
 //
 // Nor a friend's EMI (see notForFriendClause): the instalment is on the user's
 // card, but it is somebody else's purchase and they are paying it back.
-const spendingRollupClause = notCardPaymentClause + notForFriendClause + " AND NOT " + investmentEntryCondition
+//
+// Nor money set aside for a savings goal (see savingsEntryCondition): it is
+// reported as "set aside", counted in "money out", and — because it is not
+// spent — counts as kept.
+const spendingRollupClause = notCardPaymentClause + notForFriendClause + " AND NOT " + investmentEntryCondition + notSavingsClause
+
+// savingsPurposeType marks money the user set aside for a savings goal (an
+// expense) or took back out of one (an income). Finnri never holds the money;
+// the entry records that the user moved it, from the account it left.
+const savingsPurposeType = "savings"
+
+// savingsEntryCondition recognises a set-aside or a take-out.
+const savingsEntryCondition = "COALESCE(purpose_type, '') = '" + savingsPurposeType + "'"
+
+// notSavingsClause keeps set-asides out of spending and take-outs out of
+// income. Balances still count both: the money did leave or reach the account.
+const notSavingsClause = " AND NOT " + savingsEntryCondition
 
 // notForFriendClause keeps a friend's EMI instalments out of the user's own
 // spending.
@@ -492,9 +512,13 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	var invested struct{ Total float64 }
 	if err := database.DB.Model(&models.Entry{}).
 		Select("COALESCE(SUM(amount), 0) AS total").
-		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+notForFriendClause+" AND "+investmentEntryCondition,
+		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+notForFriendClause+notSavingsClause+" AND "+investmentEntryCondition,
 			userID, start, end).
 		Scan(&invested).Error; err != nil {
+		return DashboardSummary{}, err
+	}
+	setAside, err := loadSetAsideTotal(database.DB, userID, start, end)
+	if err != nil {
 		return DashboardSummary{}, err
 	}
 	return DashboardSummary{
@@ -502,7 +526,8 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 		TotalIncome:              row.TotalIncome,
 		TotalEarned:              row.TotalEarned,
 		TotalInvested:            invested.Total,
-		MoneyOut:                 row.TotalSpent + invested.Total,
+		TotalSetAside:            setAside,
+		MoneyOut:                 row.TotalSpent + invested.Total + setAside,
 		TransactionCount:         row.TransactionCount,
 		ExpenseCount:             row.ExpenseCount,
 		LifetimeTransactionCount: int(lifetimeCount),
@@ -620,8 +645,9 @@ func loadDashboardAccountSpending(userID uint, start, end string, totalSpent flo
 		Joins("LEFT JOIN accounts ON accounts.id = entries.account_id AND accounts.user_id = entries.user_id").
 		Where("entries.user_id = ? AND entries.date >= ? AND entries.date <= ? AND LOWER(entries.type) = ?", userID, start, end, "expense").
 		// Which account the user's own spending came from; a friend's EMI on
-		// the card is not that.
+		// the card is not that, nor money set aside for a goal.
 		Where(notForFriendEntriesClause).
+		Where(notSavingsEntriesClause).
 		Group(`entries.account_id,
 			CASE
 				WHEN entries.account_id IS NULL THEN 'Unassigned'

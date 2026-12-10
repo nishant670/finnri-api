@@ -116,7 +116,7 @@ func loadAnswerComparison(userID uint, question ledgerQuestion, current float64)
 		return nil, nil
 	}
 	// The same rows the answer itself counts: the user's own money only.
-	summary, err := loadTransactionReportSummary(ownSpendingOnly(query))
+	summary, err := loadTransactionReportSummary(ownSpendingForAnswers(query))
 	if err != nil {
 		return nil, err
 	}

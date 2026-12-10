@@ -139,7 +139,9 @@ func entryFitsEvent(entryType, purposeType string) bool {
 	purpose := strings.TrimSpace(purposeType)
 	return strings.EqualFold(strings.TrimSpace(entryType), "expense") &&
 		!strings.EqualFold(purpose, cardPaymentPurposeType) &&
-		!strings.EqualFold(purpose, friendEMIPurposeType)
+		!strings.EqualFold(purpose, friendEMIPurposeType) &&
+		// Money set aside for a goal is saved, not spent on the occasion.
+		!strings.EqualFold(purpose, savingsPurposeType)
 }
 
 // entryEventMessage is the field error for an entry that cannot have an event.

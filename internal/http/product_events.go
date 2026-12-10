@@ -40,6 +40,13 @@ var productEventNames = []string{
 	// The first-week ritual (B3); the label is the step (day1, day3, day7).
 	"first_week_step_shown",
 	"first_week_step_tapped",
+	// Savings goals (B2). goal_milestone's label is the percent (25, 50, 75,
+	// 100); the rest carry none. Never a goal's name or amount.
+	"goal_created",
+	"goal_set_aside",
+	"goal_pinned",
+	"goal_milestone",
+	"goal_achieved",
 }
 
 var productEventNameSet = func() map[string]bool {

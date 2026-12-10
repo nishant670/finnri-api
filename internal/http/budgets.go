@@ -156,7 +156,8 @@ func budgetPeriodSpend(db *gorm.DB, userID uint, budget models.Budget, periodSta
 	var entries []models.Entry
 	// A friend's EMI on the user's card is not the user's spending, so it
 	// neither uses up a budget nor raises its alerts (see notForFriendClause).
-	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?"+notForFriendClause, userID, "expense", periodStart, periodEnd)
+	// Nor does money set aside for a goal: it was saved, not spent.
+	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?"+notForFriendClause+notSavingsClause, userID, "expense", periodStart, periodEnd)
 	if strings.TrimSpace(budget.Category) != "" {
 		query = query.Where("LOWER(category) = LOWER(?)", strings.TrimSpace(budget.Category))
 	}
