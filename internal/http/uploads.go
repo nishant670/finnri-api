@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -135,8 +136,33 @@ func (s *Server) handleUpload(c *gin.Context) {
 		return
 	}
 
+	upload := models.Upload{Name: name, SizeBytes: file.Size, CreatedAt: time.Now().UTC()}
+	if userID := c.GetUint("userID"); userID != 0 {
+		upload.UserID = &userID
+	}
+	switch err := reserveUpload(s.cfg, &upload); {
+	case errors.Is(err, errUploadStorageFull):
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+			"error":   errUploadStorageFull.Error(),
+			"message": "Your attachment space is full. Delete some old attachments, or save without this one.",
+		})
+		return
+	case errors.Is(err, errUploadDailyLimit):
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":   errUploadDailyLimit.Error(),
+			"message": "You have reached today's attachment limit. Try again tomorrow, or save without this one.",
+		})
+		return
+	case err != nil:
+		log.Printf("failed_save_upload stage=record err=%v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
+		return
+	}
+
 	path := filepath.Join(uploadDir, name)
 	if err := c.SaveUploadedFile(file, path); err != nil {
+		_ = os.Remove(path)
+		forgetUpload(name)
 		log.Printf("failed_save_upload stage=write path=%s err=%v", path, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
 		return

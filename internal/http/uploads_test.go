@@ -60,6 +60,8 @@ func heicBytes() []byte {
 func newUploadServer(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
+	// Every stored file is recorded.
+	useSmokeDatabase(t)
 
 	// handleUpload writes relative to the working directory.
 	t.Chdir(t.TempDir())
