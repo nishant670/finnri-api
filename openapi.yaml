@@ -755,6 +755,11 @@ paths:
           schema:
             type: integer
         - in: query
+          name: goal_id
+          description: Return only entries counting towards this goal (set-asides, take-outs, linked investments).
+          schema:
+            type: integer
+        - in: query
           name: min_amount
           schema:
             type: string
@@ -906,6 +911,11 @@ paths:
         - in: query
           name: event_id
           description: Return only entries in this owned event.
+          schema:
+            type: integer
+        - in: query
+          name: goal_id
+          description: Return only entries counting towards this goal (set-asides, take-outs, linked investments).
           schema:
             type: integer
         - in: query
@@ -1331,6 +1341,11 @@ paths:
           schema:
             type: integer
         - in: query
+          name: goal_id
+          description: Return only entries counting towards this goal (set-asides, take-outs, linked investments).
+          schema:
+            type: integer
+        - in: query
           name: min_amount
           schema:
             type: string
@@ -1605,6 +1620,112 @@ paths:
           description: Card is managed by statements; record a statement payment instead
         "422":
           description: Account is not a credit card
+  /v1/goals:
+    get:
+      summary: List the user's savings goals with progress
+      description: >-
+        Pinned first, then active, paused, done; archived only with
+        status=all. Progress is arithmetic on logged set-asides and linked
+        investment instalments; nothing is assumed about returns. Free.
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [all]
+      responses:
+        "200":
+          description: "{goals: GoalView[]}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  goals:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GoalView"
+    post:
+      summary: Create a savings goal
+      description: The first goal while none is pinned is pinned. At most 50 per user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GoalInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GoalView"
+        "422":
+          description: Invalid fields, or 50 goals already
+  /v1/goals/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: A goal with its last six months and linked investments
+      responses:
+        "200":
+          description: "{goal: GoalView, months: [{month, set_aside}], investments: [{id, name, amount, billing_interval, status}]}"
+        "404":
+          description: Missing, or another user's
+    put:
+      summary: Replace a goal's details
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GoalInput"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GoalView"
+        "422":
+          description: Invalid fields
+    patch:
+      summary: Pin, pause, resume, mark done or archive a goal
+      description: >-
+        Pinning unpins the user's other goal. Archiving the pinned goal pins
+        the newest active one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum: [active, paused, achieved, archived]
+                pinned:
+                  type: boolean
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GoalView"
+        "422":
+          description: Unknown status, nothing to change, or pinning an archived goal
+    delete:
+      summary: Delete a goal
+      description: Every entry and investment linked to it is unlinked and kept. Answers {unlinked}.
+      responses:
+        "200":
+          description: Deleted
   /v1/events:
     get:
       summary: List the user's events, newest first
@@ -3638,9 +3759,12 @@ components:
             total_invested:
               type: number
               description: Investments in the window (SIPs, anything tagged Investment). Not in total_spent.
+            total_set_aside:
+              type: number
+              description: Net set aside for savings goals in the window (purpose_type savings; set-asides less take-outs, at least 0). Not in total_spent, so it counts as kept; included in money_out.
             money_out:
               type: number
-              description: total_spent + total_invested — everything that left the account.
+              description: total_spent + total_invested + total_set_aside — everything that left the account.
             daily_average:
               type: number
             transaction_count:
@@ -4270,6 +4394,13 @@ components:
           description: >-
             The event this expense belongs to; null takes it out. Omitted keeps
             it. An entry edited into income leaves its event.
+        goal_id:
+          type: [integer, "null"]
+          description: >-
+            The savings goal this entry counts towards. Only on purpose_type
+            savings (set aside = expense, take out = income) or investment
+            entries. Null unlinks; omitted keeps it. An entry edited out of
+            savings/investment leaves its goal.
         mode:
           type: string
           enum: [Cash, Bank Account, UPI, Credit Card, Wallets]
@@ -4447,6 +4578,61 @@ components:
           items:
             type: string
           example: ["Dividend"]
+    GoalInput:
+      type: object
+      required: [name, target_amount]
+      description: A target month, a monthly amount, or both.
+      properties:
+        name:
+          type: string
+          maxLength: 60
+        emoji:
+          type: string
+          maxLength: 16
+        kind:
+          type: string
+          enum: [trip, emergency, gadget, vehicle, home, education, wedding, other]
+        target_amount:
+          type: number
+          exclusiveMinimum: 0
+        target_date:
+          type: [string, "null"]
+          description: YYYY-MM (or a date in that month); stored as the month's last day. Not before this month.
+        monthly_amount:
+          type: [number, "null"]
+          exclusiveMinimum: 0
+        starting_amount:
+          type: number
+          minimum: 0
+          description: Already put aside before the goal was made. Not an entry; never touches balances.
+    GoalView:
+      allOf:
+        - $ref: "#/components/schemas/GoalInput"
+        - type: object
+          properties:
+            id:
+              type: integer
+            status:
+              type: string
+              enum: [active, paused, achieved, archived]
+            pinned:
+              type: boolean
+            achieved_at:
+              type: [string, "null"]
+              format: date-time
+            progress:
+              type: object
+              properties:
+                saved: {type: number}
+                percent: {type: integer}
+                remaining: {type: number}
+                month: {type: string, description: YYYY-MM in IST}
+                month_needed: {type: number, description: "This month's amount, fixed on the 1st from what was saved by then. 0 once done or paused."}
+                month_set_aside: {type: number}
+                months_left: {type: integer}
+                finish_month: {type: string, description: "Monthly-amount goals: YYYY-MM it gets there at that pace."}
+                state: {type: string, enum: [on_track, behind, done, paused]}
+                behind_by: {type: number}
     EventInput:
       type: object
       required: [name]
@@ -5775,6 +5961,9 @@ components:
       type: object
       required: [name, amount, next_due_date]
       properties:
+        goal_id:
+          type: [integer, "null"]
+          description: Investments only. Links the item to a savings goal; each instalment it records counts towards it. Null unlinks; omitted keeps it.
         account_id:
           type: [integer, "null"]
           minimum: 1

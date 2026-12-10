@@ -74,6 +74,9 @@ type Entry struct {
 	// the events table and this foreign key come from runtime SQL, which runs
 	// after AutoMigrate. See migrations/0064_create_events.sql.
 	EventID *uint `gorm:"index" json:"event_id"`
+	// The savings goal this set-aside (or investment) counts towards, if any.
+	// Like EventID, the foreign key comes from runtime SQL (migrations/0092).
+	GoalID *uint `gorm:"index" json:"goal_id"`
 
 	UserID uint `gorm:"uniqueIndex:idx_entries_user_idempotency" json:"user_id"`
 	User   User `json:"-" gorm:"foreignKey:UserID"`

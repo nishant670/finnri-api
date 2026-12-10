@@ -260,6 +260,12 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/events/:id", s.deleteEvent)
 		authorized.POST("/events/:id/entries", s.addEventEntries)
 		authorized.DELETE("/events/:id/entries", s.removeEventEntries)
+		authorized.GET("/goals", s.listGoals)
+		authorized.POST("/goals", s.createGoal)
+		authorized.GET("/goals/:id", s.getGoal)
+		authorized.PUT("/goals/:id", s.updateGoal)
+		authorized.PATCH("/goals/:id", s.patchGoal)
+		authorized.DELETE("/goals/:id", s.deleteGoal)
 		authorized.GET("/reports/transactions/summary", s.getTransactionSummaryReport)
 		authorized.GET("/entries/:id", s.getEntry)
 		authorized.POST("/entry-keys/:key/cancel", s.cancelEntryKey)
@@ -504,6 +510,7 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/payment-rules") ||
 		strings.HasPrefix(path, "/v1/categories") ||
 		strings.HasPrefix(path, "/v1/events") ||
+		strings.HasPrefix(path, "/v1/goals") ||
 		strings.HasPrefix(path, "/v1/accounts") ||
 		strings.HasPrefix(path, "/v1/account-providers") ||
 		strings.HasPrefix(path, "/v1/card-products") ||
@@ -1333,6 +1340,15 @@ func (s *Server) saveEntry(c *gin.Context) {
 			return
 		}
 	}
+	if input.GoalID != nil {
+		if message, err := entryGoalProblem(userID, *input.GoalID, input.Type, input.PurposeType, input.Tag); err != nil {
+			c.JSON(500, gin.H{"error": "goal_lookup_failed"})
+			return
+		} else if message != "" {
+			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"goal_id": message}})
+			return
+		}
+	}
 
 	idempotencyKey, idempotencyFields := parseIdempotencyKey(c.GetHeader("Idempotency-Key"))
 	if len(idempotencyFields) > 0 {
@@ -1752,6 +1768,24 @@ func (s *Server) updateEntry(c *gin.Context) {
 		eventID = nil
 	}
 	entry.EventID = eventID
+	goalID := entry.GoalID
+	if input.GoalID.Set {
+		goalID = input.GoalID.Value
+		if goalID != nil {
+			if message, err := entryGoalProblem(userID, *goalID, entryType, purposeType, entryTag); err != nil {
+				c.JSON(500, gin.H{"error": "goal_lookup_failed"})
+				return
+			} else if message != "" {
+				c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"goal_id": message}})
+				return
+			}
+		}
+	} else if goalID != nil && !entryFitsGoal(entryType, purposeType, entryTag) {
+		// A set-aside edited into an ordinary expense stops counting towards
+		// its goal, the way an expense edited into income leaves its event.
+		goalID = nil
+	}
+	entry.GoalID = goalID
 	if input.Title != nil {
 		entry.Title = *input.Title
 	}
@@ -2339,6 +2373,7 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{&models.Entry{}, "entries"},
 			{&models.EntryKeyClaim{}, "entry key claims"},
 			{&models.Event{}, "events"},
+			{&models.Goal{}, "goals"},
 			{&models.Account{}, "accounts"},
 			{&models.AuthSession{}, "auth sessions"},
 		}

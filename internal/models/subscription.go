@@ -29,6 +29,10 @@ type Subscription struct {
 	TransactionTag  string   `gorm:"type:varchar(40);not null;default:Subscription" json:"transaction_tag"`
 	PurposeType     string   `gorm:"type:varchar(40);not null;default:normal_spend" json:"purpose_type"`
 	Notes           string   `gorm:"type:text" json:"notes"`
+	// GoalID links an investment (an SIP, an RD) to a savings goal: every
+	// instalment it records carries the goal, so it counts towards it. The
+	// foreign key comes from runtime SQL (migrations/0092).
+	GoalID *uint `gorm:"index" json:"goal_id"`
 	// A loan EMI ends; a streaming plan does not. TotalInstalments is how many
 	// payments the schedule has (0 = open-ended) and InstalmentsPaid how many
 	// have been taken, counting the entry the user logged when they set it up.

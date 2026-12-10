@@ -85,6 +85,10 @@ type subscriptionInput struct {
 	// SIP added on the day it was paid — or the month before its next date —
 	// left that month's instalment out. See logSubscriptionPayment.
 	LogPaymentOn string `json:"log_payment_on"`
+
+	// GoalID links an investment to a savings goal; null unlinks. Left out,
+	// an update keeps the stored link. Investments only.
+	GoalID optionalAccountID `json:"goal_id"`
 }
 
 type markSubscriptionPaidInput struct {
@@ -268,6 +272,9 @@ func (input subscriptionInput) apply(subscription *models.Subscription) {
 // applyRecurringDetails sets the kind and the loan and investment details,
 // touching only what the request names.
 func (input subscriptionInput) applyRecurringDetails(subscription *models.Subscription) {
+	if input.GoalID.Set {
+		subscription.GoalID = input.GoalID.Value
+	}
 	switch {
 	case input.Kind != nil:
 		subscription.Kind = normalizeRecurringKind(*input.Kind)

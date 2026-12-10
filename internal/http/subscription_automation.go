@@ -234,7 +234,19 @@ func newSubscriptionEntry(subscription models.Subscription, due string) models.E
 		Category: category, Merchant: subscription.Merchant, PurposeType: purpose, Tag: tag,
 		Tags: tags, Notes: subscription.Notes, Date: due,
 		Time: "9:00 AM", IdempotencyKey: &idempotencyKey,
+		// An investment linked to a goal counts each instalment towards it.
+		GoalID: occurrenceGoalID(subscription, entryType, purpose, tag),
 	}
+}
+
+// occurrenceGoalID is the goal an instalment counts towards: the item's own,
+// when the entry it writes is one a goal can hold.
+func occurrenceGoalID(subscription models.Subscription, entryType, purpose, tag string) *uint {
+	if subscription.GoalID == nil || !entryFitsGoal(entryType, purpose, tag) {
+		return nil
+	}
+	goalID := *subscription.GoalID
+	return &goalID
 }
 
 // logSubscriptionPayment records a payment the user says is already made: a
