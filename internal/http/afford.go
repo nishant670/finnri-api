@@ -1,7 +1,6 @@
 package http
 
 import (
-	"log"
 	"math"
 	"net/http"
 	"sort"
@@ -776,8 +775,7 @@ func (s *Server) checkAfford(c *gin.Context) {
 	}
 	loaded, err := loadAffordData(userID, now, request.mode == affordModeFull)
 	if err != nil {
-		log.Printf("[WARN] afford check user=%d: %v", userID, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_afford_check"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_afford_check"}, "failed_afford_check", err)
 		return
 	}
 	response, fields := buildAfford(request, loaded)

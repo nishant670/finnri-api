@@ -3,7 +3,6 @@ package http
 import (
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 const (
@@ -29,7 +29,7 @@ const (
 func startRefundAutomation(jobs *backgroundJobs) {
 	jobs.start("refund_reminders", time.Minute, func() {
 		if _, err := syncRefundReminders(time.Now()); err != nil {
-			log.Printf("refund reminder sync failed: %v", err)
+			monitoring.ReportFailure("refund_reminders", err)
 		}
 	})
 }
@@ -102,7 +102,7 @@ func (s *Server) listRefundables(c *gin.Context) {
 	}
 	var entries []models.Entry
 	if err := query.Order("refund_expected_on ASC, id ASC").Find(&entries).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_refundables"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_refundables"}, "failed_list_refundables", err)
 		return
 	}
 	c.JSON(http.StatusOK, entries)
@@ -180,7 +180,7 @@ func (s *Server) updateRefundStatus(c *gin.Context) {
 	}); errors.Is(err, errRefundChanged) {
 		// Another undo or a receive got there first; answer with where it is now.
 	} else if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_refund_status"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_refund_status"}, "failed_update_refund_status", err)
 		return
 	}
 	entry = models.Entry{}

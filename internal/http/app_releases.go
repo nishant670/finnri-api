@@ -224,7 +224,7 @@ func (s *Server) listAppReleases(c *gin.Context) {
 		Order("version_code DESC").
 		Limit(limit).
 		Find(&releases).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_releases"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_releases"}, "failed_list_releases", err)
 		return
 	}
 
@@ -236,7 +236,7 @@ func (s *Server) listAppReleases(c *gin.Context) {
 		Select("COALESCE(MAX(version_code), 0) AS latest, " +
 			"COALESCE(MAX(CASE WHEN min_supported THEN version_code END), 0) AS min_supported").
 		Scan(&bounds).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_releases"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_releases"}, "failed_list_releases", err)
 		return
 	}
 
@@ -273,7 +273,7 @@ func (s *Server) getAppRelease(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_release"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_release"}, "failed_load_release", err)
 		return
 	}
 	c.Header("Cache-Control", "public, max-age=300")
@@ -295,7 +295,7 @@ func loadAdminAppRelease(c *gin.Context) (models.AppRelease, bool) {
 		return release, false
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_release"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_release"}, "failed_load_release", err)
 		return release, false
 	}
 	return release, true
@@ -360,7 +360,7 @@ func (s *Server) listAdminAppReleases(c *gin.Context) {
 	}
 	var releases []models.AppRelease
 	if err := query.Order("platform ASC, version_code DESC").Find(&releases).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_releases"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_releases"}, "failed_list_releases", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"releases": releases})
@@ -382,7 +382,7 @@ func (s *Server) createAdminAppRelease(c *gin.Context) {
 		return
 	}
 	if taken, err := releaseVersionTaken(input.Platform, input.VersionCode, 0); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_release"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_release"}, "failed_create_release", err)
 		return
 	} else if taken {
 		c.JSON(http.StatusConflict, gin.H{"error": "release_exists", "fields": gin.H{"version_code": "this build already has release notes"}})
@@ -408,7 +408,7 @@ func (s *Server) createAdminAppRelease(c *gin.Context) {
 		return tx.Create(&release.Items).Error
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_release"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_release"}, "failed_create_release", err)
 		return
 	}
 	c.JSON(http.StatusCreated, release)
@@ -431,7 +431,7 @@ func (s *Server) updateAdminAppRelease(c *gin.Context) {
 		return
 	}
 	if taken, err := releaseVersionTaken(input.Platform, input.VersionCode, release.ID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_release"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_release"}, "failed_update_release", err)
 		return
 	} else if taken {
 		c.JSON(http.StatusConflict, gin.H{"error": "release_exists", "fields": gin.H{"version_code": "this build already has release notes"}})
@@ -457,7 +457,7 @@ func (s *Server) updateAdminAppRelease(c *gin.Context) {
 		return tx.Create(&release.Items).Error
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_release"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_release"}, "failed_update_release", err)
 		return
 	}
 	c.JSON(http.StatusOK, release)
@@ -477,7 +477,7 @@ func (s *Server) publishAdminAppRelease(c *gin.Context) {
 		release.Status = models.AppReleaseStatusPublished
 		release.PublishedAt = &now
 		if err := database.DB.Omit(clause.Associations).Save(&release).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_publish_release"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_publish_release"}, "failed_publish_release", err)
 			return
 		}
 	}
@@ -493,7 +493,7 @@ func (s *Server) unpublishAdminAppRelease(c *gin.Context) {
 		release.Status = models.AppReleaseStatusDraft
 		release.PublishedAt = nil
 		if err := database.DB.Omit(clause.Associations).Save(&release).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_unpublish_release"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_unpublish_release"}, "failed_unpublish_release", err)
 			return
 		}
 	}
@@ -519,7 +519,7 @@ func (s *Server) deleteAdminAppRelease(c *gin.Context) {
 		return tx.Delete(&models.AppRelease{}, release.ID).Error
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_release"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_release"}, "failed_delete_release", err)
 		return
 	}
 	c.Status(http.StatusNoContent)

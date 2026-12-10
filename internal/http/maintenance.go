@@ -10,6 +10,7 @@ import (
 	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 	"gorm.io/gorm/clause"
 )
 
@@ -49,7 +50,7 @@ func runMaintenanceAndLog(cfg *config.Config) {
 	if err != nil {
 		maintenanceState.LastError = err.Error()
 		maintenanceState.Unlock()
-		log.Printf("maintenance jobs failed: %v", err)
+		monitoring.ReportFailure("maintenance", err)
 		return
 	}
 	maintenanceState.LastError = ""

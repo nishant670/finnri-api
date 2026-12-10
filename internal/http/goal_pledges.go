@@ -145,7 +145,7 @@ func (s *Server) createGoalPledge(c *gin.Context) {
 	now := pledgeNow()
 	baseline, ok, err := pledgeBaseline(userID, category, now)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_pledge"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_pledge"}, "failed_create_pledge", err)
 		return
 	}
 	if !ok {
@@ -211,12 +211,12 @@ func (s *Server) createGoalPledge(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_pledge"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_pledge"}, "failed_create_pledge", err)
 		return
 	}
 	pledge, err := goalPledgeFrom(database.DB, budget, now)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_pledge"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_pledge"}, "failed_create_pledge", err)
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"budget": budget, "pledge": pledge})
@@ -263,7 +263,7 @@ func (s *Server) deleteGoalPledge(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_pledge"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_pledge"}, "failed_delete_pledge", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})

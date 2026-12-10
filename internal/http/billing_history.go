@@ -126,7 +126,7 @@ func (s *Server) listBillingPayments(c *gin.Context) {
 		Order("created_at DESC").
 		Limit(billingHistoryLimit).
 		Find(&rows).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_payments"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_payments"}, "failed_load_payments", err)
 		return
 	}
 

@@ -75,7 +75,7 @@ func (s *Server) updateUserUPIID(c *gin.Context) {
 		return
 	}
 	if err := database.DB.Model(&models.User{}).Where("id = ?", userID).Update("upi_id", upiID).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_upi_id"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_upi_id"}, "failed_update_upi_id", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"upi_id": upiID})
@@ -113,11 +113,11 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 	}
 	resolved, err := resolveMergedSplitFriendID(database.DB, userID, friendID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	if owns, err := userOwnsActiveSplitFriend(userID, resolved); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	} else if !owns {
 		c.JSON(http.StatusNotFound, gin.H{"error": "split_friend_not_found"})
@@ -135,13 +135,13 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 		return
 	}
 	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_share_link_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_share_link_lookup_failed"}, "split_share_link_lookup_failed", nil)
 		return
 	}
 
 	token, err := newSplitShareToken()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"}, "split_share_link_failed", err)
 		return
 	}
 	link := models.SplitShareLink{UserID: userID, FriendID: resolved, Token: token, ExpiresAt: now.Add(splitShareLinkLifetime)}
@@ -154,7 +154,7 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 		return tx.Create(&link).Error
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"}, "split_share_link_failed", err)
 		return
 	}
 	c.JSON(http.StatusCreated, splitShareLinkResponse{Token: link.Token, ExpiresAt: link.ExpiresAt})
@@ -175,11 +175,11 @@ func (s *Server) revokeSplitShareLink(c *gin.Context) {
 	}
 	resolved, err := resolveMergedSplitFriendID(database.DB, userID, friendID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	if err := revokeSplitShareLinks(database.DB, userID, resolved, time.Now()); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"}, "split_share_link_failed", err)
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -280,7 +280,7 @@ func loadSplitShareLink(c *gin.Context) (splitShareView, bool) {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "share_link_not_found"})
 		} else {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"}, "share_link_lookup_failed", err)
 		}
 		return view, false
 	}
@@ -295,14 +295,14 @@ func loadSplitShareLink(c *gin.Context) (splitShareView, bool) {
 	// so the link keeps working for the same person.
 	friendID, err := resolveMergedSplitFriendID(database.DB, view.link.UserID, view.link.FriendID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"}, "share_link_lookup_failed", err)
 		return view, false
 	}
 	if err := database.DB.Where("id = ? AND user_id = ?", friendID, view.link.UserID).First(&view.friend).Error; err != nil || view.friend.Archived {
 		return gone()
 	}
 	if view.owed, err = friendOwesOwner(database.DB, view.link.UserID, view.friend.ID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"}, "share_link_lookup_failed", err)
 		return view, false
 	}
 	if view.link.RevokedAt != nil && view.owed > 0 {
@@ -399,7 +399,7 @@ func (s *Server) getSplitSharePage(c *gin.Context) {
 	response.UPIID = owner.UPIID
 	var err error
 	if response.Items, err = recentSplitShareItems(database.DB, view.link.UserID, view.friend.ID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "share_link_lookup_failed"}, "share_link_lookup_failed", err)
 		return
 	}
 	_, response.ClaimPending = pendingSplitPaymentClaim(database.DB, view.link.UserID, view.friend.ID)
@@ -467,7 +467,7 @@ func (s *Server) claimSplitSharePayment(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"status": raced.Status, "amount": raced.Amount})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_payment_claim"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_payment_claim"}, "failed_create_payment_claim", err)
 		return
 	}
 	_ = createNotification(
@@ -487,7 +487,7 @@ func (s *Server) listSplitPaymentClaims(c *gin.Context) {
 	var claims []models.SplitPaymentClaim
 	if err := database.DB.Where("user_id = ? AND status = ?", userID, models.SplitPaymentClaimPending).
 		Order("created_at desc").Find(&claims).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_payment_claims"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_payment_claims"}, "failed_list_payment_claims", err)
 		return
 	}
 	for i := range claims {
@@ -518,7 +518,7 @@ func decideSplitPaymentClaim(c *gin.Context) (models.SplitPaymentClaim, bool) {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "payment_claim_not_found"})
 		} else {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "payment_claim_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "payment_claim_lookup_failed"}, "payment_claim_lookup_failed", err)
 		}
 		return claim, false
 	}
@@ -545,7 +545,7 @@ func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 	}
 	friendID, err := resolveMergedSplitFriendID(database.DB, claim.UserID, claim.FriendID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	if owns, err := userOwnsActiveSplitFriend(claim.UserID, friendID); err != nil || !owns {
@@ -623,7 +623,7 @@ func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "payment_claim_nothing_owed"})
 		return
 	case err != nil:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_payment_claim"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_record_payment_claim"}, "failed_record_payment_claim", nil)
 		return
 	}
 	if owed, err := friendOwesOwner(database.DB, claim.UserID, friendID); err == nil && owed <= 0 {
@@ -643,7 +643,7 @@ func (s *Server) dismissSplitPaymentClaim(c *gin.Context) {
 		Where("id = ? AND status = ?", claim.ID, models.SplitPaymentClaimPending).
 		Updates(map[string]any{"status": models.SplitPaymentClaimDismissed, "responded_at": now})
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_dismiss_payment_claim"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_dismiss_payment_claim"}, "failed_dismiss_payment_claim", nil)
 		return
 	}
 	if result.RowsAffected == 0 {

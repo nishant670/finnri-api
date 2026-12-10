@@ -30,7 +30,7 @@ func (s *Server) getAdminAudience(c *gin.Context) {
 	var clients []models.UserClient
 	if err := realUserRows(database.DB.Model(&models.UserClient{}), "user_id", includeTest).
 		Where("last_seen_at >= ? AND last_seen_at < ?", start, end).Find(&clients).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_audience"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_audience"}, "failed_load_audience", err)
 		return
 	}
 	type tally map[string]map[uint]struct{}

@@ -842,7 +842,7 @@ func (s *Server) answerParsedQuestion(c *gin.Context, request answeredQuestionRe
 			TotalTokens:      questionTotal,
 		})
 		log.Printf("question lookup error: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "question_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "question_lookup_failed"}, "question_lookup_failed", err)
 		return
 	}
 
@@ -860,7 +860,7 @@ func (s *Server) answerParsedQuestion(c *gin.Context, request answeredQuestionRe
 		request.reported,
 	)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return
 	}
 

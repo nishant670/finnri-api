@@ -149,12 +149,12 @@ type aiUsageListResponse struct {
 func (s *Server) listBillingPlans(c *gin.Context) {
 	plans, err := s.publicBillingPlans()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plans"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plans"}, "failed_load_billing_plans", err)
 		return
 	}
 	offer, err := s.currentLaunchOffer(time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"}, "failed_load_launch_offer", err)
 		return
 	}
 	for index := range plans {
@@ -171,7 +171,7 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 	}
 	summary, err := buildCreditSummary(subject, true)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"}, "failed_load_credit_summary", err)
 		return
 	}
 
@@ -186,7 +186,7 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 	if user != nil && !user.IsGuest {
 		subscription, found, err := currentUserSubscription(user.ID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_subscription"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_subscription"}, "failed_load_subscription", err)
 			return
 		}
 		if found {
@@ -198,14 +198,14 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 		} else {
 			lastPass, err := lastEndedPass(user.ID, time.Now().UTC())
 			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_subscription"})
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_subscription"}, "failed_load_subscription", err)
 				return
 			}
 			response.LastPass = lastPass
 		}
 		paidMonths, err := paidMonthsCompleted(user.ID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_lifetime_eligibility"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_lifetime_eligibility"}, "failed_load_lifetime_eligibility", err)
 			return
 		}
 		response.LifetimeEligibility.PaidMonthsCompleted = paidMonths
@@ -213,7 +213,7 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 	}
 	offer, err := s.currentLaunchOffer(time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"}, "failed_load_launch_offer", err)
 		return
 	}
 	if offer.Active {
@@ -228,7 +228,7 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 		if user != nil && !user.IsGuest {
 			used, err := userHasUsedLaunchOffer(user.ID)
 			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"})
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"}, "failed_load_launch_offer", err)
 				return
 			}
 			status.Eligible = !used
@@ -250,7 +250,7 @@ func (s *Server) requestLifetimeQuote(c *gin.Context) {
 	}
 	paidMonths, err := paidMonthsCompleted(user.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_lifetime_eligibility"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_lifetime_eligibility"}, "failed_load_lifetime_eligibility", err)
 		return
 	}
 	if paidMonths < lifetimeQuoteRequiredPaidMonths {
@@ -264,7 +264,7 @@ func (s *Server) requestLifetimeQuote(c *gin.Context) {
 
 	quote, err := createLifetimeQuoteRequest(user.ID, paidMonths)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_lifetime_quote_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_lifetime_quote_request"}, "failed_create_lifetime_quote_request", err)
 		return
 	}
 	c.JSON(http.StatusCreated, quote)
@@ -281,7 +281,7 @@ func (s *Server) listAIUsage(c *gin.Context) {
 	var total int64
 	query := scopeSubject(database.DB.Model(&models.AIUsageEvent{}), subject)
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_count_ai_usage"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_ai_usage"}, "failed_count_ai_usage", err)
 		return
 	}
 
@@ -291,7 +291,7 @@ func (s *Server) listAIUsage(c *gin.Context) {
 		Limit(pageSize).
 		Offset((page - 1) * pageSize).
 		Find(&events).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_ai_usage"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_ai_usage"}, "failed_list_ai_usage", err)
 		return
 	}
 
@@ -343,7 +343,7 @@ func (s *Server) getAICredits(c *gin.Context) {
 	}
 	summary, err := buildCreditSummary(subject, true)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"}, "failed_load_credit_summary", err)
 		return
 	}
 	c.JSON(http.StatusOK, summary)

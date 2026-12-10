@@ -56,7 +56,7 @@ func (s *Server) listAccountCategories(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "account_not_found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 		return
 	}
 
@@ -77,12 +77,12 @@ func (s *Server) listAccountCategories(c *gin.Context) {
 
 	current, err := accountCategoryTotals(userID, account.ID, start)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_account_categories"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_account_categories"}, "failed_account_categories", err)
 		return
 	}
 	before, err := accountCategoryTotals(userID, account.ID, previous)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_account_categories"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_account_categories"}, "failed_account_categories", err)
 		return
 	}
 
