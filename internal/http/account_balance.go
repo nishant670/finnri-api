@@ -48,6 +48,14 @@ func (s *Server) setAccountBalance(c *gin.Context) {
 		return
 	}
 
+	if account.LinkedAccountID != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"error":  "invalid_balance",
+			"fields": gin.H{"current_balance": linkedBalanceFieldMessage},
+		})
+		return
+	}
+
 	opening, err := openingForCurrentBalance(userID, account.ID, *input.CurrentBalance)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"})
@@ -71,8 +79,16 @@ func (s *Server) setAccountBalance(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"})
 		return
 	}
+	// The answer has to match what the accounts list will say next, linked
+	// debit card and UPI spends included.
+	var ways []models.Account
+	if err := database.DB.Where("user_id = ? AND linked_account_id = ?", userID, account.ID).Find(&ways).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"})
+		return
+	}
 	c.JSON(http.StatusOK, accountWithSummary{
 		Account: account,
-		Summary: summariseAccount(account, totals[account.ID], cardStatementContext{}, truncateDate(now).Format(apiDateLayout)),
+		Summary: summariseAccount(account, totals[account.ID], linkedWaysFor(account.ID, ways, totals),
+			cardStatementContext{}, truncateDate(now).Format(apiDateLayout)),
 	})
 }

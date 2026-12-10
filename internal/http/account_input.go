@@ -54,6 +54,10 @@ type accountInput struct {
 	CardNetwork   *string `json:"card_network"`
 	IsDefault     bool    `json:"is_default"`
 	AutoCreated   bool    `json:"auto_created"`
+	// The bank account a debit card or UPI account pays from. A pointer: nil
+	// leaves the link as it is, 0 clears it. Checked against the user's own
+	// accounts by resolveAccountLink, after apply.
+	LinkedAccountID *uint `json:"linked_account_id"`
 
 	// Card statement settings are pointers so that omitting them means "leave
 	// as is" rather than "reset to zero". The app sends the whole account back
@@ -129,6 +133,13 @@ func (input accountInput) validate() map[string]string {
 	}
 	if input.CurrentBalance != nil && accountType == "credit_card" {
 		fields["current_balance"] = "is not for cards; a card's statement says what is owed"
+	}
+	if input.LinkedAccountID != nil && *input.LinkedAccountID != 0 {
+		if !models.CanLinkAccountType(accountType) {
+			fields["linked_account_id"] = "is only for debit card and UPI accounts"
+		} else if input.CurrentBalance != nil {
+			fields["current_balance"] = linkedBalanceFieldMessage
+		}
 	}
 	if input.CreditKind != nil {
 		kind, ok := normalizeCreditKind(*input.CreditKind)

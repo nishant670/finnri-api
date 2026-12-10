@@ -208,3 +208,21 @@ func TestRuntimeSchemaBackfillsServerEntryModes(t *testing.T) {
 		t.Fatal("an \"other\" account implies no mode and must not be backfilled")
 	}
 }
+
+// The link from a debit card or UPI account to its bank account: the foreign
+// key must unlink on delete (GORM's own would block it), and the CHECK is
+// built from the list the handlers validate against. Pinned here because
+// SQLite applies none of it.
+func TestAccountLinkSchemaMatchesWhatTheServerWrites(t *testing.T) {
+	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS linked_account_id BIGINT",
+		"FOREIGN KEY (linked_account_id) REFERENCES accounts(id) ON DELETE SET NULL",
+		"OR (type IN ('debit_card', 'upi') AND linked_account_id <> id))",
+		"ON accounts (linked_account_id) WHERE linked_account_id IS NOT NULL",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("runtime schema must contain %q", want)
+		}
+	}
+}

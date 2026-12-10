@@ -2552,6 +2552,13 @@ func (s *Server) saveAccount(c *gin.Context) {
 		c.JSON(422, gin.H{"error": "invalid_account", "fields": fields})
 		return
 	}
+	if fields, err := resolveAccountLink(userID, &account, input); err != nil {
+		c.JSON(500, gin.H{"error": "failed_load_linked_account"})
+		return
+	} else if len(fields) > 0 {
+		c.JSON(422, gin.H{"error": "invalid_account", "fields": fields})
+		return
+	}
 	if input.CurrentBalance != nil {
 		// A new account has no entries, so today's balance is its opening.
 		account.Balance = *input.CurrentBalance
@@ -2567,11 +2574,14 @@ func (s *Server) saveAccount(c *gin.Context) {
 	}
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if account.IsDefault {
-			if err := tx.Model(&models.Account{}).Where("user_id = ?", userID).Update("is_default", false).Error; err != nil {
+			// One default per payment method, not one per user: a new default
+			// bank account leaves the default card alone.
+			if err := clearOtherDefaults(tx, userID, 0, account.Type); err != nil {
 				return err
 			}
 		}
-		return tx.Create(&account).Error
+		// A new account has no entries, so linking it moves no balance.
+		return saveAccountWithLink(tx, userID, &account, accountLinkCarry{}, true)
 	}); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -2634,7 +2644,11 @@ func (s *Server) updateAccount(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "account not found"})
 		return
 	}
-	wasDefault := account.IsDefault
+	carry, err := captureAccountLinkCarry(userID, account)
+	if err != nil {
+		c.JSON(500, gin.H{"error": "failed_load_account_activity"})
+		return
+	}
 	var input accountInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(400, gin.H{"error": "invalid_json"})
@@ -2652,7 +2666,18 @@ func (s *Server) updateAccount(c *gin.Context) {
 		c.JSON(422, gin.H{"error": "invalid_account", "fields": fields})
 		return
 	}
+	if fields, err := resolveAccountLink(userID, &account, input); err != nil {
+		c.JSON(500, gin.H{"error": "failed_load_linked_account"})
+		return
+	} else if len(fields) > 0 {
+		c.JSON(422, gin.H{"error": "invalid_account", "fields": fields})
+		return
+	}
 	if input.CurrentBalance != nil {
+		if account.LinkedAccountID != nil {
+			c.JSON(422, gin.H{"error": "invalid_account", "fields": gin.H{"current_balance": linkedBalanceFieldMessage}})
+			return
+		}
 		opening, err := openingForCurrentBalance(userID, account.ID, *input.CurrentBalance)
 		if err != nil {
 			c.JSON(500, gin.H{"error": "failed_load_account_activity"})
@@ -2664,18 +2689,15 @@ func (s *Server) updateAccount(c *gin.Context) {
 	// Reaching the edit handler means the user intentionally reviewed the
 	// account, even when they kept some optional fields empty.
 	account.AutoCreated = false
-	if wasDefault {
-		account.IsDefault = true
-	}
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if account.IsDefault {
-			if err := tx.Model(&models.Account{}).
-				Where("user_id = ? AND id <> ?", userID, id).
-				Update("is_default", false).Error; err != nil {
+			// One default per payment method. Turning the flag off is honoured:
+			// a method with no default simply offers its accounts in order.
+			if err := clearOtherDefaults(tx, userID, account.ID, account.Type); err != nil {
 				return err
 			}
 		}
-		return tx.Save(&account).Error
+		return saveAccountWithLink(tx, userID, &account, carry, false)
 	}); err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -2825,12 +2847,24 @@ func (s *Server) deleteAccount(c *gin.Context) {
 		if err := tx.Where("account_id = ? AND user_id = ?", account.ID, userID).Delete(&models.AccountRule{}).Error; err != nil {
 			return err
 		}
+		// A debit card or UPI account that paid from this one stands alone
+		// again. Its entries are its own, so nothing else moves.
+		if err := unlinkAccountsFrom(tx, userID, account.ID); err != nil {
+			return err
+		}
 		if err := tx.Delete(&account).Error; err != nil {
 			return err
 		}
 		if account.IsDefault {
+			// The default passes to the oldest account paid the same way. A
+			// method left with no account has no default to give.
 			var replacement models.Account
-			if err := tx.Where("user_id = ?", userID).Order("created_at asc").First(&replacement).Error; err != nil {
+			err := tx.Where("user_id = ? AND type IN ?", userID, models.AccountDefaultGroup(normalizeAccountType(account.Type))).
+				Order("created_at asc, id asc").First(&replacement).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if err != nil {
 				return err
 			}
 			return tx.Model(&replacement).Update("is_default", true).Error
