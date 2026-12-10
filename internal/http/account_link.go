@@ -98,7 +98,7 @@ func linkedAccountIDs(tx *gorm.DB, userID, accountID uint) ([]uint, error) {
 
 // potNet is money in less money out across an account and every way to pay
 // linked to it, in paise. For an account nothing links to, that is just its
-// own entries.
+// own entries. Transfers into and out of the pot count too.
 func potNet(tx *gorm.DB, userID, accountID uint) (models.Money, error) {
 	members, err := linkedAccountIDs(tx, userID, accountID)
 	if err != nil {
@@ -116,7 +116,11 @@ func potNet(tx *gorm.DB, userID, accountID uint) (models.Money, error) {
 		Scan(&totals).Error; err != nil {
 		return 0, err
 	}
-	return models.Money(math.Round((totals.Received - totals.Spent) * 100)), nil
+	moved, err := transferNetFor(tx, userID, members)
+	if err != nil {
+		return 0, err
+	}
+	return models.Money(math.Round((totals.Received-totals.Spent)*100)) + moved, nil
 }
 
 // accountShowsBalance says whether an account reports a running balance: the

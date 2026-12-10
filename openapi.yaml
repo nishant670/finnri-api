@@ -1758,6 +1758,132 @@ paths:
           description: Card is managed by statements; record a statement payment instead
         "422":
           description: Account is not a credit card
+  /v1/transfers:
+    get:
+      summary: List transfers between the user's own accounts
+      description: >-
+        Newest first. A transfer lowers one account's balance and raises
+        another's; it is never spending or income and is not in /v1/entries.
+        account_id keeps transfers into or out of that account and any debit
+        card or UPI account linked to it. Free.
+      parameters:
+        - in: query
+          name: account_id
+          schema:
+            type: integer
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date
+        - in: query
+          name: limit
+          description: Default 100, at most 500.
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: "{transfers: Transfer[]}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transfers:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Transfer"
+        "422":
+          description: Invalid query
+    post:
+      summary: Move money between two of the user's own accounts
+      description: >-
+        Ends must hold money. A credit card or pay-later line is refused (a
+        card bill is a card payment), and so is a debit card or UPI account
+        linked to a bank (move the bank's money). With an Idempotency-Key a
+        retried send returns the transfer already made (200) instead of
+        moving the money twice.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "200":
+          description: Replayed with the same Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "409":
+          description: idempotency_key_reused or idempotency_key_deleted
+        "422":
+          description: "invalid_transfer with fields (from_account_id, to_account_id, amount, date, note)"
+  /v1/transfers/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: One transfer
+      responses:
+        "200":
+          description: The transfer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "404":
+          description: Not found
+    put:
+      summary: Replace a transfer
+      description: >-
+        Both balances follow, since they are worked out from the transfers
+        that exist. An end that has since been linked to a bank may stay as
+        it was; a new end is checked as on create.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferInput"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Transfer"
+        "404":
+          description: Not found
+        "422":
+          description: invalid_transfer with fields
+    delete:
+      summary: Delete a transfer; both balances go back
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          description: Not found
   /v1/goals:
     get:
       summary: List the user's savings goals with progress
@@ -5256,6 +5382,51 @@ components:
           items:
             type: string
           example: ["Dividend"]
+    Transfer:
+      type: object
+      description: >-
+        Money moved between two of the user's own accounts. Lowers the from
+        account's running balance and raises the to account's; never spending
+        or income.
+      properties:
+        id:
+          type: integer
+        user_id:
+          type: integer
+        from_account_id:
+          type: integer
+        to_account_id:
+          type: integer
+        amount:
+          type: number
+        date:
+          type: string
+          format: date
+        note:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    TransferInput:
+      type: object
+      required: [from_account_id, to_account_id, amount, date]
+      properties:
+        from_account_id:
+          type: integer
+        to_account_id:
+          type: integer
+        amount:
+          type: number
+          description: Rupees, more than 0.
+        date:
+          type: string
+          format: date
+        note:
+          type: string
+          maxLength: 200
     GoalInput:
       type: object
       required: [name, target_amount]

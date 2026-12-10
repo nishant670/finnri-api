@@ -90,6 +90,9 @@ type linkedWaysSummary struct {
 	EntriesThisMonth  int     `json:"entries_this_month"`
 	LifetimeSpent     float64 `json:"lifetime_spent"`
 	LifetimeReceived  float64 `json:"lifetime_received"`
+	// Transfers into the linked ways less transfers out of them, from before
+	// they were linked (a linked account cannot be a transfer end).
+	TransferNet float64 `json:"-"`
 }
 
 // linkedWaysFor adds up the ledger totals of every account linked to the given
@@ -110,6 +113,7 @@ func linkedWaysFor(accountID uint, accounts []models.Account, totals map[uint]ac
 		linked.EntriesThisMonth += way.EntriesThisMonth
 		linked.LifetimeSpent += way.LifetimeSpent
 		linked.LifetimeReceived += way.LifetimeReceived
+		linked.TransferNet += way.TransferIn - way.TransferOut
 	}
 	return linked
 }
@@ -134,6 +138,11 @@ type accountLedgerTotals struct {
 	CardReceivedSinceReset float64
 	EntriesTotal           int
 	LastActivityDate       string
+	// Money moved in from and out to the user's other accounts (transfers).
+	// Not spending or income: only the running balance counts them. Filled
+	// from the transfers table, not the entries query.
+	TransferIn  float64 `gorm:"-"`
+	TransferOut float64 `gorm:"-"`
 }
 
 // monthToDateWindow is the range the accounts screen reports on: the 1st of the
@@ -182,6 +191,17 @@ func loadAccountLedgerTotals(userID uint, monthStart, monthEnd string) (map[uint
 	totals := make(map[uint]accountLedgerTotals, len(rows))
 	for _, row := range rows {
 		totals[row.AccountID] = row
+	}
+	moved, err := loadTransferTotals(database.DB, userID)
+	if err != nil {
+		return nil, err
+	}
+	for accountID, flow := range moved {
+		row := totals[accountID]
+		row.AccountID = accountID
+		row.TransferIn = flow.In
+		row.TransferOut = flow.Out
+		totals[accountID] = row
 	}
 	return totals, nil
 }
@@ -267,9 +287,11 @@ func summariseAccount(account models.Account, totals accountLedgerTotals, linked
 	}
 	summary.Linked = linked
 	if opening != 0 || account.BalanceTracked {
-		running := opening + totals.LifetimeReceived - totals.LifetimeSpent
+		// Transfers move the balance and nothing else: they are not in the
+		// spent or received figures above.
+		running := opening + totals.LifetimeReceived - totals.LifetimeSpent + totals.TransferIn - totals.TransferOut
 		if linked != nil {
-			running += linked.LifetimeReceived - linked.LifetimeSpent
+			running += linked.LifetimeReceived - linked.LifetimeSpent + linked.TransferNet
 		}
 		summary.RunningBalance = &running
 	}
