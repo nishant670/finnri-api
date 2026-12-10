@@ -39,13 +39,33 @@ Never apply a plan that destroys something or detaches the volume.
   volume. The server records the files already there when it starts, in the
   daily maintenance job (`MAINTENANCE_JOBS_ENABLED`). Check the first
   `upload_sweep ... recorded=N` log line against the file count on the volume.
-- `UPLOAD_SWEEP_MODE` defaults to `report`: unused files are logged
-  (`upload_sweep_unused`, up to 50 names) and nothing is removed. Before
-  choosing `delete`: take a copy of the volume, check that `DATABASE_URL` is the
-  database that belongs to this volume, and spot-check the reported names.
-- In `delete` mode the first run only marks; a file goes on a run at least 7
-  days later, at most `UPLOAD_SWEEP_MAX_DELETES` per run, each logged as
-  `upload_sweep_removed`. After restoring an older database, set the mode back
-  to `report`: files saved since that backup would look unused.
-- A `pg_trgm unavailable` warning in the migration log means file lookups are
-  unindexed. Nothing else depends on it.
+- `UPLOAD_SWEEP_MODE` defaults to `report`: nothing is marked, moved to the
+  trash or unlinked. Each run writes what it found on every row (`sweep_verdict`: `in_use`,
+  `recent` or `unused`, with `sweep_checked_at`), logs up to 50 names as
+  `upload_sweep_unused`, and says in `upload_sweep ... refusal=` whether a
+  deleting run would have refused. The full list:
+  `SELECT name, user_id, size_bytes, created_at FROM uploads WHERE sweep_verdict = 'unused' ORDER BY created_at`.
+  Before choosing `delete`: take a copy of the volume, check that
+  `DATABASE_URL` is the database that belongs to this volume, and spot-check
+  that list.
+- In `delete` mode the first run only marks (`upload_sweep_marked files=N`: the
+  line to alert on). A run at least 7 days later moves the file to
+  `uploads/.trash/` (`upload_sweep_trashed`), at most
+  `UPLOAD_SWEEP_MAX_DELETES` in any 24 hours however often the server restarts.
+  The file is unlinked 30 days after that (`upload_sweep_purged`). Until then a
+  run in any mode but `off` that finds the file named puts it back
+  (`upload_sweep_restored`); to put one back by hand, move it from
+  `uploads/.trash/` to `uploads/` and clear `trashed_at` on its row. A record
+  that names a trashed file shows a broken image until that next run.
+- A deleting run refuses to do anything (`upload_sweep_failed` in the log,
+  and `maintenance.last_error` in the admin status) when no file on the volume is named anywhere, or
+  when more than `UPLOAD_SWEEP_MAX_SHARE_PERCENT` (default 20) of the recorded
+  files look unused. The first real run may well be over that share: read the
+  list, and raise the percentage only once the list is believed.
+- A run in `report` mode clears every mark, so going back to `delete` starts the
+  7-day wait again. After restoring an older database, set the mode to `report`:
+  files saved since that backup would look unused.
+- A sweep that fails does not fail the other maintenance jobs; their counts are
+  still logged.
+- `pg_trgm_unavailable` in the migration log means file lookups are unindexed
+  (slower, still correct). Nothing else depends on it.

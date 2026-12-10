@@ -11,8 +11,10 @@ package http
 // Each creates its own database there and drops it afterwards.
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -175,14 +177,43 @@ func TestPostgresBackfillAndSweepKeepEveryMentionedFile(t *testing.T) {
 	}
 
 	report := sweep(t, uploadSweepOptions{Mode: config.UploadSweepReport, Grace: 30 * day, MaxDeletes: 100, Now: time.Now().UTC()})
-	if report.Candidates != 1 || report.Marked != 0 || report.Deleted != 0 {
+	if report.Candidates != 1 || report.Marked != 0 || report.Trashed != 0 || report.Purged != 0 {
 		t.Fatalf("report: %+v", report)
 	}
-	if result := sweepTwice(t); result.Deleted != 1 {
+	// The report is on the rows, the whole of it, not only in the log.
+	var unused []string
+	if err := db.Model(&models.Upload{}).Where("sweep_verdict = ? AND sweep_checked_at IS NOT NULL", uploadVerdictUnused).
+		Pluck("name", &unused).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(unused) != 1 || unused[0] != filepath.Base(orphan) {
+		t.Fatalf("report verdicts name %v as unused, want only the orphan", unused)
+	}
+	result := sweepTwice(t)
+	if result.Trashed != 1 {
 		t.Fatalf("%+v", result)
 	}
-	if fileExists(orphan) {
-		t.Fatal("the orphan stayed")
+	if fileExists(orphan) || !inTrash(orphan) {
+		t.Fatal("the orphan was not moved to the trash")
+	}
+	// A second run the same day is under the same cap, counted from the rows.
+	again := deleting(time.Now().UTC().Add(uploadSweepConfirmAfter + 2*time.Hour))
+	again.MaxDeletes = 1
+	second := oldFile(t, 90*day)
+	if _, err := backfillUploadRecords(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.Upload{}).Where("name = ?", filepath.Base(second)).
+		Update("unreferenced_since", time.Now().UTC().Add(-uploadSweepConfirmAfter)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if capped := sweep(t, again); capped.Trashed != 0 || capped.Deferred != 1 {
+		t.Fatalf("the cap did not hold on PostgreSQL: %+v", capped)
+	}
+	// Named again, it comes back; left alone for a month, it is unlinked.
+	entry(owner.ID, orphan, "")
+	if restored := sweep(t, deleting(time.Now().UTC().Add(uploadSweepConfirmAfter+3*time.Hour))); restored.Restored != 1 || !fileExists(orphan) {
+		t.Fatalf("a named file stayed in the trash: %+v", restored)
 	}
 	if !fileExists(young) {
 		t.Fatal("the young file was removed")
@@ -254,5 +285,104 @@ func TestPostgresReferenceLookupsUseTheTrigramIndexes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// A database that will not give pg_trgm must still deploy, without the indexes,
+// and say so in the deploy log. The warning PostgreSQL raises never got there:
+// the driver drops it.
+func TestPostgresDeploysAndSaysSoWithoutTheTrigramExtension(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if dsn == "" {
+		t.Skip("set TEST_POSTGRES_DSN to run the PostgreSQL upload tests")
+	}
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet := func() *gorm.Config { return &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)} }
+	admin, err := gorm.Open(postgres.Open(dsn), quiet())
+	if err != nil {
+		t.Fatalf("connect to test PostgreSQL: %v", err)
+	}
+	name := fmt.Sprintf("finnri_noext_test_%d_%d", os.Getpid(), time.Now().UnixNano())
+	// A role that may create tables but not extensions: creating a trusted
+	// extension needs CREATE on the database, which it is not given.
+	for _, statement := range []string{
+		"CREATE ROLE " + name + " LOGIN",
+		"CREATE DATABASE " + name,
+	} {
+		if err := admin.Exec(statement).Error; err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, statement := range []string{"DROP DATABASE " + name + " WITH (FORCE)", "DROP ROLE " + name} {
+			if err := admin.Exec(statement).Error; err != nil {
+				t.Errorf("%s: %v", statement, err)
+			}
+		}
+		if handle, err := admin.DB(); err == nil {
+			_ = handle.Close()
+		}
+	})
+
+	inDatabase := *parsed
+	inDatabase.Path = "/" + name
+	setup, err := gorm.Open(postgres.Open(inDatabase.String()), quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.Exec("GRANT ALL ON SCHEMA public TO " + name).Error; err != nil {
+		t.Fatal(err)
+	}
+	if handle, err := setup.DB(); err == nil {
+		_ = handle.Close()
+	}
+
+	asRole := inDatabase
+	asRole.User = url.User(name)
+	db, err := gorm.Open(postgres.Open(asRole.String()), quiet())
+	if err != nil {
+		t.Skipf("the test server does not let a new role sign in without a password: %v", err)
+	}
+	handle, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := database.DB
+	database.DB = db
+	var deployLog bytes.Buffer
+	log.SetOutput(&deployLog)
+	t.Cleanup(func() {
+		log.SetOutput(os.Stderr)
+		_ = handle.Close()
+		database.DB = previous
+	})
+
+	for run := 1; run <= 2; run++ {
+		if err := database.Migrate(); err != nil {
+			t.Fatalf("migration run %d without pg_trgm: %v", run, err)
+		}
+	}
+	if !strings.Contains(deployLog.String(), "pg_trgm_unavailable") {
+		t.Fatalf("the deploy log does not say the extension is missing:\n%s", deployLog.String())
+	}
+	var indexes int64
+	if err := db.Raw("SELECT COUNT(*) FROM pg_indexes WHERE indexname LIKE '%_trgm'").Scan(&indexes).Error; err != nil {
+		t.Fatal(err)
+	}
+	if indexes != 0 {
+		t.Fatalf("setup: %d trigram indexes exist, so the extension was there after all", indexes)
+	}
+	// Slower, still right.
+	owner := postgresUser(t, "owner")
+	file := strings.Repeat("ab", 16) + ".png"
+	mustCreate(t, &models.Entry{
+		UserID: owner.ID, Title: "e", Type: "expense", Amount: 100, Currency: "INR", Source: "manual",
+		Mode: "Cash", Category: "Food & Drinks", Date: "2026-11-01", Attachment: "/uploads/" + file,
+	})
+	if owners, err := uploadReferenceOwners(file); err != nil || len(owners) != 1 || owners[0] != owner.ID {
+		t.Fatalf("lookup without the index: %v %v", owners, err)
 	}
 }

@@ -8,7 +8,7 @@ import (
 )
 
 func TestRuntimeSchemaIncludesDataIntegrityConstraints(t *testing.T) {
-	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	joined := strings.Join(append(runtimeSchemaStatements(), uploadLookupIndexStatements()...), "\n")
 	required := []string{
 		"entries_amount_positive_check",
 		"entries_type_check",
@@ -212,5 +212,28 @@ func TestRuntimeSchemaBackfillsServerEntryModes(t *testing.T) {
 	}
 	if strings.Contains(backfillServerEntryModesStatement(), "'other'") {
 		t.Fatal("an \"other\" account implies no mode and must not be backfilled")
+	}
+}
+
+// Built together, the trigram indexes held a lock on every table they cover
+// until the last was done. Each has to be a statement of its own, and none may
+// ride along with the extension, whose failure is swallowed.
+func TestUploadLookupIndexesAreBuiltOneStatementAtATime(t *testing.T) {
+	statements := uploadLookupIndexStatements()
+	if len(statements) != 4 {
+		t.Fatalf("%d index statements, want one per table", len(statements))
+	}
+	for _, statement := range statements {
+		if strings.Count(statement, "CREATE INDEX") != 1 || strings.Contains(statement, ";") {
+			t.Errorf("not a single index statement:\n%s", statement)
+		}
+	}
+	for _, statement := range runtimeSchemaStatements() {
+		if strings.Contains(statement, "pg_trgm") && strings.Contains(statement, "CREATE INDEX") {
+			t.Errorf("an index is built in the same statement as the extension:\n%s", statement)
+		}
+		if strings.Contains(statement, "gin_trgm_ops") {
+			t.Errorf("a trigram index runs whether or not the extension exists:\n%s", statement)
+		}
 	}
 }

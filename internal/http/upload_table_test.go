@@ -72,7 +72,18 @@ func storedFiles(t *testing.T) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(entries)
+	files := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			files++
+		}
+	}
+	return files
+}
+
+func inTrash(url string) bool {
+	_, err := os.Stat(filepath.Join(uploadTrashDir, filepath.Base(url)))
+	return err == nil
 }
 
 func uploadRow(t *testing.T, url string) (models.Upload, bool) {
@@ -278,7 +289,9 @@ func TestBackfillRecordsEveryFileWithItsOwner(t *testing.T) {
 }
 
 func deleting(now time.Time) uploadSweepOptions {
-	return uploadSweepOptions{Mode: config.UploadSweepDelete, Grace: 30 * day, MaxDeletes: 100, Now: now}
+	// The share guard is off here: these worlds hold a handful of files, so one
+	// orphan is already a large share. It has tests of its own.
+	return uploadSweepOptions{Mode: config.UploadSweepDelete, Grace: 30 * day, MaxDeletes: 100, MaxSharePercent: 100, Now: now}
 }
 
 func sweep(t *testing.T, options uploadSweepOptions) uploadSweepResult {
@@ -295,8 +308,8 @@ func sweepTwice(t *testing.T) uploadSweepResult {
 	t.Helper()
 	now := time.Now().UTC()
 	first := sweep(t, deleting(now))
-	if first.Deleted != 0 {
-		t.Fatalf("the first sighting removed %d files", first.Deleted)
+	if first.Trashed != 0 {
+		t.Fatalf("the first sighting removed %d files", first.Trashed)
 	}
 	return sweep(t, deleting(now.Add(uploadSweepConfirmAfter+time.Hour)))
 }
@@ -317,7 +330,7 @@ func TestSweepOffAndReportRemoveNothing(t *testing.T) {
 			orphan := oldFile(t, 90*day)
 			for _, wait := range []time.Duration{0, 30 * day, 300 * day} {
 				result := sweep(t, uploadSweepOptions{Mode: mode, Grace: 30 * day, MaxDeletes: 100, Now: time.Now().UTC().Add(wait)})
-				if result.Deleted != 0 || result.Marked != 0 {
+				if result.Trashed != 0 || result.Purged != 0 || result.Marked != 0 {
 					t.Fatalf("%+v", result)
 				}
 				if mode != config.UploadSweepOff && result.Candidates != 1 {
@@ -346,14 +359,15 @@ func TestSweepRemovesOnlyOldUnreferencedFilesOnTheSecondSighting(t *testing.T) {
 	}
 
 	result := sweepTwice(t)
-	if result.Deleted != 1 {
+	if result.Trashed != 1 || result.Purged != 0 {
 		t.Fatalf("%+v", result)
 	}
 	if fileExists(orphan) {
 		t.Fatal("the orphan stayed")
 	}
-	if _, found := uploadRow(t, orphan); found {
-		t.Fatal("the removed file kept its record")
+	// Set aside, not deleted: the file and its record are kept for a month.
+	if row, found := uploadRow(t, orphan); !found || row.TrashedAt == nil || !inTrash(orphan) {
+		t.Fatalf("the orphan was not set aside: found=%v row=%+v in trash=%v", found, row, inTrash(orphan))
 	}
 	if !fileExists(kept) || !fileExists(young) {
 		t.Fatal("a file that should stay was removed")
@@ -527,7 +541,9 @@ func TestSweepNeverRemovesAFileItHasNoRecordOf(t *testing.T) {
 	}
 }
 
-func TestSweepRemovesAtMostTheCapPerRun(t *testing.T) {
+// The cap is for any 24 hours, not for one run: the sweep also runs each time
+// the server starts, and a server can start many times in a day.
+func TestSweepRemovesAtMostTheCapInADayHoweverOftenItRuns(t *testing.T) {
 	w := newUploadWorld(t)
 	w.anchor(t)
 	for range 5 {
@@ -535,13 +551,26 @@ func TestSweepRemovesAtMostTheCapPerRun(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	sweep(t, deleting(now))
-	options := deleting(now.Add(uploadSweepConfirmAfter + time.Hour))
-	options.MaxDeletes = 2
-	if result := sweep(t, options); result.Deleted != 2 {
-		t.Fatalf("%+v", result)
+	ready := now.Add(uploadSweepConfirmAfter + time.Hour)
+	capped := func(at time.Time) uploadSweepResult {
+		options := deleting(at)
+		options.MaxDeletes = 2
+		return sweep(t, options)
+	}
+	if result := capped(ready); result.Trashed != 2 || result.Deferred != 3 {
+		t.Fatalf("first run: %+v", result)
+	}
+	// A restart a minute later, and another near the end of the day.
+	for _, wait := range []time.Duration{time.Minute, 23 * time.Hour} {
+		if result := capped(ready.Add(wait)); result.Trashed != 0 || result.Deferred != 3 {
+			t.Fatalf("a run %v later removed more: %+v", wait, result)
+		}
 	}
 	if got := storedFiles(t); got != 4 {
 		t.Fatalf("%d files left, want 3 orphans and the anchor", got)
+	}
+	if result := capped(ready.Add(25 * time.Hour)); result.Trashed != 2 || result.Deferred != 1 {
+		t.Fatalf("the next day: %+v", result)
 	}
 }
 

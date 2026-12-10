@@ -65,9 +65,10 @@ func checkUploadQuota(cfg *config.Config, userID uint, now time.Time) error {
 		if limit.files <= 0 && limit.megabytes <= 0 {
 			continue
 		}
+		// A file a sweep has set aside no longer counts against its owner.
 		query := database.DB.Model(&models.Upload{}).
 			Select("COUNT(*) AS files, COALESCE(SUM(size_bytes), 0) AS bytes").
-			Where("user_id = ?", userID)
+			Where("user_id = ? AND trashed_at IS NULL", userID)
 		if !limit.since.IsZero() {
 			query = query.Where("created_at > ?", limit.since)
 		}

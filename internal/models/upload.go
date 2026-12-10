@@ -21,4 +21,13 @@ type Upload struct {
 	// UnreferencedSince is when a deleting sweep first found nothing naming the
 	// file. Cleared if something names it again.
 	UnreferencedSince *time.Time `json:"-"`
+	// TrashedAt is when a deleting sweep moved the file to uploads/.trash. It is
+	// unlinked 30 days later; until then a sweep that finds it named puts it
+	// back. A trashed file does not count against its owner.
+	TrashedAt *time.Time `json:"-"`
+	// SweepVerdict is what the last sweep found, in report mode as well as
+	// delete: in_use, recent (unused but inside the grace period) or unused.
+	// SweepCheckedAt is when. See migrations/0092_add_upload_sweep_quarantine.sql.
+	SweepVerdict   string     `gorm:"type:varchar(16);not null;default:''" json:"-"`
+	SweepCheckedAt *time.Time `json:"-"`
 }

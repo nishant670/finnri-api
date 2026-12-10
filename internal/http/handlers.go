@@ -2421,6 +2421,10 @@ func localUploadPathFromAttachment(raw string) (string, bool) {
 
 // deleteLocalUploadFiles removes the files no record names any more. Call it
 // after the change that dropped the references has committed.
+//
+// It acts only on uploads/<name>. A value that points deeper is left alone: the
+// lookups below go by the last part of the path, so a deeper path ending in a
+// real file's name once had that file's record dropped while the file stayed.
 func deleteLocalUploadFiles(attachments []string) {
 	seen := make(map[string]struct{}, len(attachments))
 	for _, attachment := range attachments {
@@ -2432,24 +2436,35 @@ func deleteLocalUploadFiles(attachments []string) {
 			continue
 		}
 		seen[path] = struct{}{}
-		if isRespelledUpload(filepath.Base(path)) {
+		base := filepath.Base(path)
+		if path != filepath.Join(uploadDir, base) || strings.HasPrefix(base, ".") {
+			continue
+		}
+		if isRespelledUpload(base) {
 			continue
 		}
 		// When that cannot be checked the file stays: an orphan can be swept
 		// later, a removed receipt cannot be brought back.
-		owners, err := uploadReferenceOwners(filepath.Base(path))
+		owners, err := uploadReferenceOwners(base)
 		if err != nil {
-			log.Printf("failed_delete_upload file=%s stage=references err=%v", filepath.Base(path), err)
+			log.Printf("failed_delete_upload file=%s stage=references err=%v", base, err)
 			continue
 		}
 		if len(owners) > 0 {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("failed_delete_upload file=%s err=%v", filepath.Base(path), err)
+			log.Printf("failed_delete_upload file=%s err=%v", base, err)
 			continue
 		}
-		forgetUpload(filepath.Base(path))
+		// A sweep may have set the file aside already; that copy goes too.
+		if name, ok := safeUploadName(base); ok {
+			if err := os.Remove(filepath.Join(uploadTrashDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("failed_delete_upload file=%s stage=trash err=%v", base, err)
+				continue
+			}
+		}
+		forgetUpload(base)
 	}
 }
 

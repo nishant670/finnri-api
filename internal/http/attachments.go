@@ -96,13 +96,23 @@ func namesUpload(value, name string) bool {
 // after they left. So a file is theirs to use when they uploaded it or a record
 // of theirs already names it. When no record names it, only its uploader may
 // take it; one whose uploader is unknown is open for ownerlessUploadWindow.
-// Values that are not files on this server grant nothing and pass through.
+// Values that are not files on this server grant nothing and pass through; a
+// value that points below uploads/ at anything but uploads/<name> is refused.
 func userMayAttach(userID uint, value string) (bool, error) {
 	path, ok := localUploadPathFromAttachment(value)
 	if !ok {
 		return true, nil
 	}
 	base := filepath.Base(path)
+	// Only where the server puts files: uploads/<name>, nothing deeper. A deeper
+	// path with a real file's name at the end named that file to every lookup
+	// here, which go by the last part, while the delete went by the whole path:
+	// it found no file, called that removed and dropped the file's record, so
+	// the file stopped counting against its uploader. It also keeps a record
+	// from naming anything in uploads/.trash.
+	if path != filepath.Join(uploadDir, base) {
+		return false, nil
+	}
 	name, ok := safeUploadName(strings.ToLower(base))
 	if !ok {
 		return true, nil

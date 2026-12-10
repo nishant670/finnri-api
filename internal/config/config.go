@@ -75,10 +75,16 @@ type Config struct {
 	UploadDailyQuotaFiles int64
 	// UploadSweepMode is off, report or delete. Anything else is report: a
 	// file is only ever removed when the setting says delete.
-	UploadSweepMode       string
-	UploadSweepGraceDays  int
+	UploadSweepMode      string
+	UploadSweepGraceDays int
+	// UploadSweepMaxDeletes is the most files a deleting sweep sets aside in any
+	// 24 hours, however many times the server restarts in them.
 	UploadSweepMaxDeletes int
-	MaxTranscriptChars    int
+	// UploadSweepMaxSharePercent stops a deleting sweep that finds more than
+	// this share of the recorded files unused: that many at once is more likely
+	// a database that has lost its records than a volume full of rubbish.
+	UploadSweepMaxSharePercent int
+	MaxTranscriptChars         int
 	// MaxTranscriptCharsBatch replaces MaxTranscriptChars for multi=1
 	// requests: a spoken day of ten items runs to 800–1,500 characters.
 	MaxTranscriptCharsBatch int
@@ -291,6 +297,7 @@ func Load() *Config {
 		UploadSweepMode:                 uploadSweepMode(getenv("UPLOAD_SWEEP_MODE", "")),
 		UploadSweepGraceDays:            atoi("UPLOAD_SWEEP_GRACE_DAYS", 30),
 		UploadSweepMaxDeletes:           atoi("UPLOAD_SWEEP_MAX_DELETES", 100),
+		UploadSweepMaxSharePercent:      atoi("UPLOAD_SWEEP_MAX_SHARE_PERCENT", 20),
 		MaxTranscriptChars:              atoi("MAX_TRANSCRIPT_CHARS", 1000),
 		MaxTranscriptCharsBatch:         atoi("MAX_TRANSCRIPT_CHARS_BATCH", 3000),
 		AIParseDisabled:                 atob("AI_PARSE_DISABLED", false),
