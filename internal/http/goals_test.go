@@ -228,3 +228,35 @@ func TestLinkedInvestmentInstalmentsCountTowardsTheGoal(t *testing.T) {
 		t.Fatal("the SIP still points at a deleted goal")
 	}
 }
+
+func TestEditingASplitExpenseIntoASetAsideMustDropTheSplit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+	_, today := goalTestMonth()
+
+	performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/entries", token, map[string]any{
+		"title": "Dinner", "type": "expense", "amount": 900, "category": "Food & Drinks", "date": today, "mode": "UPI",
+		"split": map[string]any{"participants": []map[string]any{{"friend": map[string]any{"name": "Asha"}, "share_amount": 450, "direction": "friend_owes_user"}}},
+	}, http.StatusCreated)
+	var dinner models.Entry
+	database.DB.Where("user_id = ? AND title = ?", user.ID, "Dinner").First(&dinner)
+	path := fmt.Sprintf("/v1/entries/%d", dinner.ID)
+
+	// Without dropping the split, Asha would still owe half of a set-aside.
+	refused := performJSONRequest[map[string]any](t, router, http.MethodPut, path, token,
+		map[string]any{"purpose_type": "savings", "tag": "Savings", "category": "Savings"}, http.StatusUnprocessableEntity)
+	if _, ok := refused["fields"].(map[string]any)["split"]; !ok {
+		t.Fatalf("refused for another reason: %v", refused)
+	}
+
+	// What the app sends: the split goes in the same request.
+	performJSONRequest[map[string]any](t, router, http.MethodPut, path, token,
+		map[string]any{"purpose_type": "savings", "tag": "Savings", "category": "Savings", "split": nil}, http.StatusOK)
+	var bills int64
+	database.DB.Model(&models.SplitBill{}).Where("entry_id = ?", dinner.ID).Count(&bills)
+	if bills != 0 {
+		t.Fatalf("split bills left on the set-aside: %d", bills)
+	}
+}
