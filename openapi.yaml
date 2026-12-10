@@ -1750,10 +1750,38 @@ paths:
         schema:
           type: integer
     get:
-      summary: A goal with its last six months and linked investments
+      summary: A goal with its last six months, linked investments, pledges and leaks
+      description: >-
+        leaks are last closed month's money-check findings of kind
+        category_creep, repeat_spends, freed_money or left_over that name this
+        goal in their action or goal_share: up to five, biggest first, none
+        already decided.
       responses:
         "200":
-          description: "{goal: GoalView, months: [{month, set_aside}], investments: [{id, name, amount, billing_interval, status}]}"
+          description: "{goal: GoalView, months: [{month, set_aside}], investments: [{id, name, amount, billing_interval, status}], pledges: GoalPledge[], leaks: MoneyCheckFinding[]}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  goal:
+                    $ref: "#/components/schemas/GoalView"
+                  months:
+                    type: array
+                    items:
+                      type: object
+                  investments:
+                    type: array
+                    items:
+                      type: object
+                  pledges:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GoalPledge"
+                  leaks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MoneyCheckFinding"
         "404":
           description: Missing, or another user's
     put:
@@ -1801,10 +1829,91 @@ paths:
           description: Unknown status, nothing to change, or pinning an archived goal
     delete:
       summary: Delete a goal
-      description: Every entry and investment linked to it is unlinked and kept. Answers {unlinked}.
+      description: Every entry and investment linked to it is unlinked and kept, and its pledge budgets stay as ordinary budgets. Answers {unlinked}.
       responses:
         "200":
           description: Deleted
+  /v1/goals/{id}/pledges:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Pledge to spend less on a category each month for a goal
+      description: >-
+        Free, rules only. The baseline is the median of the category's last
+        three closed months (months with no entries at all are left out; at
+        least one is needed). The limit is baseline − pledge_amount. An active
+        monthly budget for the category is lowered to the smaller of its limit
+        and that, and linked to the goal; otherwise a budget named after the
+        category is made. Existing budget alerts do the reminding.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [category, pledge_amount]
+              properties:
+                category:
+                  type: string
+                  maxLength: 80
+                pledge_amount:
+                  type: number
+                  exclusiveMinimum: 0
+                usual:
+                  type: number
+                  description: The usual month the user was shown with the leak. Optional; the budget starts from the lower of it and the server baseline.
+      responses:
+        "201":
+          description: "{budget: Budget, pledge: GoalPledge}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  budget:
+                    $ref: "#/components/schemas/Budget"
+                  pledge:
+                    $ref: "#/components/schemas/GoalPledge"
+        "404":
+          description: Missing goal, or another user's
+        "409":
+          description: The category is already pledged to another goal (`pledged_to_another_goal`).
+        "422":
+          description: >-
+            fields.category "not enough history" (no closed month with
+            entries, or no spend in the category), fields.pledge_amount (not
+            positive, or not below the baseline), fields.goal (archived or
+            achieved)
+  /v1/goals/{id}/pledges/{budgetId}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+      - in: path
+        name: budgetId
+        required: true
+        schema:
+          type: integer
+    delete:
+      summary: Drop a pledge
+      description: Unlinks the budget from the goal and clears its pledge fields; keep_budget=false also deletes the budget. Answers {ok:true}.
+      parameters:
+        - in: query
+          name: keep_budget
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Done
+        "404":
+          description: No such pledge on this goal
   /v1/events:
     get:
       summary: List the user's events, newest first
@@ -4269,10 +4378,12 @@ components:
           description: >-
             dup:<lowId>:<highId>, fee:<yyyy-mm>, price:sub:<subId>:<newAmount>,
             price:rec:<recurringKey>:<newAmount>, missing:<recurringKey>:<yyyy-mm>,
-            refund:<entryId>, owed:<friendId>:<oldestBillId>
+            refund:<entryId>, owed:<friendId>:<oldestBillId>,
+            creep:<category-lower>:<yyyy-mm>, repeat:<label-lower>:<yyyy-mm>,
+            freed:<budgetId>:<yyyy-mm>, leftover:<yyyy-mm>
         kind:
           type: string
-          enum: [possible_duplicate, fees, price_rise, missing_bill, refund_waiting, friends_owe]
+          enum: [possible_duplicate, fees, price_rise, missing_bill, refund_waiting, friends_owe, category_creep, repeat_spends, freed_money, left_over]
         severity:
           type: string
           enum: [warning, info]
@@ -4294,9 +4405,24 @@ components:
             type is resolve_duplicate, review_entries, update_plan
             (subscription_id, new_amount, old_amount), open_history (merchant),
             log_missing (prefill: title, amount, category, mode, account_id, date (YYYY-MM-DD, when it was due),
-            merchant), open_entry (entry_id) or remind_friend (friend_id,
-            friend_name).
+            merchant), open_entry (entry_id), remind_friend (friend_id,
+            friend_name), pledge (category, usual, this_month,
+            suggested_amount, goal_id|null, goal_name|null) or set_aside
+            (goal_id, goal_name, amount).
           additionalProperties: true
+        goal_share:
+          type: object
+          description: >-
+            category_creep and repeat_spends only, when the pinned goal is
+            active and needs money that month: the amount as a percent of the
+            goal's month (rounded, at most 999).
+          properties:
+            goal_id:
+              type: integer
+            goal_name:
+              type: string
+            percent:
+              type: integer
         decision:
           type: string
           enum: [fixed, dismissed, snoozed]
@@ -5373,6 +5499,30 @@ components:
             updated_at:
               type: string
               format: date-time
+            goal_id:
+              type: [integer, "null"]
+              description: Set when the budget is a pledge for a savings goal.
+            pledge_amount:
+              type: [number, "null"]
+            pledge_baseline:
+              type: [number, "null"]
+              description: The category's usual when the pledge was made; limit = baseline − pledge.
+    GoalPledge:
+      type: object
+      required: [budget_id, category, pledge_amount, baseline, limit_amount, spent_this_month]
+      properties:
+        budget_id:
+          type: integer
+        category:
+          type: string
+        pledge_amount:
+          type: number
+        baseline:
+          type: number
+        limit_amount:
+          type: number
+        spent_this_month:
+          type: number
     StatementAlertInput:
       type: object
       required: [text, channel]

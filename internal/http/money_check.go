@@ -63,7 +63,7 @@ const (
 )
 
 // moneyCheckChecked is what the empty state says was looked at.
-var moneyCheckChecked = []string{"duplicates", "fees", "price_rises", "missing_bills", "refunds", "owed"}
+var moneyCheckChecked = []string{"duplicates", "fees", "price_rises", "missing_bills", "refunds", "owed", "leaks"}
 
 type MoneyCheckFinding struct {
 	Key      string         `json:"key"`
@@ -75,6 +75,9 @@ type MoneyCheckFinding struct {
 	Amount   float64        `json:"amount"`
 	EntryIDs []uint         `json:"entry_ids"`
 	Action   map[string]any `json:"action"`
+	// Leaks (creep, repeat) as a share of the pinned goal's month; see
+	// money_check_leaks.go.
+	GoalShare *MoneyCheckGoalShare `json:"goal_share,omitempty"`
 	// Only on findings in `done`.
 	Decision string `json:"decision,omitempty"`
 }
@@ -218,6 +221,11 @@ func moneyCheckDecisionActive(decision models.MoneyCheckDecision, today string) 
 
 func sortMoneyCheckFindings(findings []MoneyCheckFinding) {
 	sort.SliceStable(findings, func(i, j int) bool {
+		// "Left over" is a prompt, not a problem: it would top every list
+		// once a salary is logged, so it goes after the real findings.
+		if (findings[i].Kind == moneyCheckKindLeftOver) != (findings[j].Kind == moneyCheckKindLeftOver) {
+			return findings[j].Kind == moneyCheckKindLeftOver
+		}
 		if findings[i].Amount != findings[j].Amount {
 			return findings[i].Amount > findings[j].Amount
 		}
@@ -254,6 +262,10 @@ func runMoneyChecks(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 		checkMoneyPatterns,
 		checkMoneyRefunds,
 		checkMoneyOwed,
+		checkMoneyCreep,
+		checkMoneyRepeats,
+		checkMoneyFreed,
+		checkMoneyLeftOver,
 	}
 	all := []MoneyCheckFinding{}
 	for _, check := range checks {
@@ -277,7 +289,15 @@ func countOpenMoneyCheckFindings(userID uint, month string, location *time.Locat
 	if err != nil {
 		return 0, err
 	}
-	return len(check.Findings), nil
+	// The push says things are "worth a look"; money left over or freed by
+	// a pledge is a prompt, not a problem, and must not inflate it (P3).
+	open := 0
+	for _, finding := range check.Findings {
+		if finding.Kind != moneyCheckKindLeftOver && finding.Kind != moneyCheckKindFreed {
+			open++
+		}
+	}
+	return open, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1191,12 +1211,17 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
+// moneyCheckKeyHasMonth: key prefixes that end in the finding's month.
+var moneyCheckKeyHasMonth = map[string]bool{
+	"fee": true, "missing": true, "creep": true, "repeat": true, "freed": true, "leftover": true,
+}
+
 // findMoneyCheckFinding looks for the key in the month it names (fee and
 // missing-bill keys carry one), else in the last three closed months.
 func findMoneyCheckFinding(userID uint, key string, location *time.Location, now time.Time) (string, *string) {
 	months := []string{}
 	parts := strings.Split(key, ":")
-	if last := parts[len(parts)-1]; (parts[0] == "fee" || parts[0] == "missing") && len(last) == 7 {
+	if last := parts[len(parts)-1]; moneyCheckKeyHasMonth[parts[0]] && len(last) == 7 {
 		months = append(months, last)
 	}
 	closed := mostRecentClosedMonth(now)

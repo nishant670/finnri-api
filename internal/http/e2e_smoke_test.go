@@ -308,6 +308,8 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized.PUT("/goals/:id", server.updateGoal)
 	authorized.PATCH("/goals/:id", server.patchGoal)
 	authorized.DELETE("/goals/:id", server.deleteGoal)
+	authorized.POST("/goals/:id/pledges", server.createGoalPledge)
+	authorized.DELETE("/goals/:id/pledges/:budgetId", server.deleteGoalPledge)
 	authorized.GET("/money-check", server.getMoneyCheck)
 	authorized.POST("/money-check/decisions", server.saveMoneyCheckDecision)
 	authorized.GET("/reports/transactions/summary", server.getTransactionSummaryReport)
