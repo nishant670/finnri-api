@@ -1,0 +1,53 @@
+package http
+
+import (
+	"strings"
+	"unicode"
+)
+
+// The words that mark a fee or interest, in one place. The card statement
+// matcher (classifyLine) and the money check (C2) read the same lists, so the
+// two can never disagree about what a fee is — the lesson of the category
+// drift in categories.go.
+//
+// Every marker is compared as whole words (see descriptionWords and
+// hasFeeMarker): COFFEE holds FEE, RECHARGE holds CHARGE, TAXI holds TAX.
+
+// interestWords mark interest and finance charges.
+var interestWords = []string{"INTEREST", "FINANCE CHARGE", "FINANCE CHARGES", "FIN CHARGE", "FIN CHARGES"}
+
+// statementFeeWords mark a fee line on a bank's statement. A bank row is
+// written by the bank, so bare CHARGE and TAX are safe there.
+var statementFeeWords = []string{
+	"FEE", "FEES", "CHARGE", "CHARGES", "GST", "IGST", "CGST", "SGST", "TAX", "TAXES",
+	"SURCHARGE", "PENALTY", "LATE PAY", "LATE PAYMENT", "MARKUP",
+}
+
+// loggedFeeWords mark a fee in an entry the user wrote. Narrower than the
+// statement list: people log "Electricity charges", "Income tax" and
+// "Delivery charge" as ordinary spending, so bare CHARGE and TAX are left
+// out. FEE covers late, convenience, annual and processing fees.
+var loggedFeeWords = []string{
+	"FEE", "FEES", "GST", "SURCHARGE", "PENALTY", "LATE PAY", "LATE PAYMENT", "MARKUP",
+	"BOUNCE", "BOUNCED", "MIN BALANCE", "MINIMUM BALANCE", "NON MAINTENANCE",
+}
+
+// descriptionWords splits a bank description into upper-case words. Markers
+// are compared as whole words because merchant names contain them: COFFEE
+// holds FEE, RECHARGE holds CHARGE, TAXI holds TAX, PREMIUM holds EMI.
+func descriptionWords(description string) []string {
+	return strings.FieldsFunc(strings.ToUpper(description), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+}
+
+// hasFeeMarker reports whether text holds any marker as whole words.
+func hasFeeMarker(text string, markers []string) bool {
+	normalized := " " + strings.Join(descriptionWords(text), " ") + " "
+	for _, marker := range markers {
+		if strings.Contains(normalized, " "+marker+" ") {
+			return true
+		}
+	}
+	return false
+}

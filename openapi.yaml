@@ -430,6 +430,79 @@ paths:
                   sent:
                     type: boolean
                     description: False when the month was already reviewed, or held too little to review.
+  /v1/money-check:
+    get:
+      summary: The money check for a closed month (free, no AI)
+      description: >-
+        "Anything I'm missing?" over what the user logged: possible duplicates,
+        fees and interest, regular bills that went up, regular bills not logged,
+        refunds still waiting and friends who owe. Rule-based and free. Open
+        findings are ranked by rupees at stake, at most 5 and at most 2
+        missing bills; `done` holds findings for the month the user fixed,
+        dismissed or snoozed (snooze still running).
+      parameters:
+        - in: query
+          name: month
+          description: "`YYYY-MM`. Defaults to the last closed month in IST; the current or a future month is 422."
+          schema:
+            type: string
+            pattern: "^[0-9]{4}-[0-9]{2}$"
+        - in: query
+          name: tz
+          schema:
+            type: string
+            default: Asia/Kolkata
+      responses:
+        "200":
+          description: The month's findings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MoneyCheck"
+        "422":
+          description: "`invalid_month`: malformed, or not finished yet"
+  /v1/money-check/decisions:
+    post:
+      summary: Record what the user did about a money-check finding
+      description: >-
+        Upserts the decision for the key (one per user and key). `apply: true`
+        is only valid for `price:sub:<id>:<amount>` keys: it sets that
+        subscription's amount to the new amount and records `fixed`.
+        Snoozed findings come back after `snooze_until`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key, decision]
+              properties:
+                key:
+                  type: string
+                  maxLength: 255
+                decision:
+                  type: string
+                  enum: [fixed, dismissed, snoozed]
+                snooze_until:
+                  type: string
+                  format: date
+                  description: Required when decision is snoozed.
+                apply:
+                  type: boolean
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "404":
+          description: "`apply` named a subscription the user does not own"
+        "422":
+          description: "`invalid_money_check_decision`, with `fields`"
   /v1/dashboard:
     get:
       summary: Return the deterministic spending dashboard for a date range
@@ -4160,6 +4233,68 @@ components:
           type: number
           minimum: 0
           maximum: 1
+    MoneyCheck:
+      type: object
+      properties:
+        month:
+          type: string
+        label:
+          type: string
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/MoneyCheckFinding"
+        done:
+          type: array
+          items:
+            $ref: "#/components/schemas/MoneyCheckFinding"
+        fees_ytd:
+          type: number
+          description: Fees and interest from 1 January to the end of the month.
+        checked:
+          type: array
+          items:
+            type: string
+    MoneyCheckFinding:
+      type: object
+      properties:
+        key:
+          type: string
+          description: >-
+            dup:<lowId>:<highId>, fee:<yyyy-mm>, price:sub:<subId>:<newAmount>,
+            price:rec:<recurringKey>:<newAmount>, missing:<recurringKey>:<yyyy-mm>,
+            refund:<entryId>, owed:<friendId>:<oldestBillId>
+        kind:
+          type: string
+          enum: [possible_duplicate, fees, price_rise, missing_bill, refund_waiting, friends_owe]
+        severity:
+          type: string
+          enum: [warning, info]
+        title:
+          type: string
+        body:
+          type: string
+        why:
+          type: string
+        amount:
+          type: number
+        entry_ids:
+          type: array
+          items:
+            type: integer
+        action:
+          type: object
+          description: >-
+            type is resolve_duplicate, review_entries, update_plan
+            (subscription_id, new_amount, old_amount), open_history (merchant),
+            log_missing (prefill: title, amount, category, mode, account_id,
+            merchant), open_entry (entry_id) or remind_friend (friend_id,
+            friend_name).
+          additionalProperties: true
+        decision:
+          type: string
+          enum: [fixed, dismissed, snoozed]
+          description: Only on findings in `done`.
     MonthlyReview:
       type: object
       required: [month, label, previous_label, start_date, end_date, available, summary]

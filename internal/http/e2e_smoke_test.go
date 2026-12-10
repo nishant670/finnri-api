@@ -308,6 +308,8 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized.PUT("/goals/:id", server.updateGoal)
 	authorized.PATCH("/goals/:id", server.patchGoal)
 	authorized.DELETE("/goals/:id", server.deleteGoal)
+	authorized.GET("/money-check", server.getMoneyCheck)
+	authorized.POST("/money-check/decisions", server.saveMoneyCheckDecision)
 	authorized.GET("/reports/transactions/summary", server.getTransactionSummaryReport)
 	authorized.GET("/entries/:id", server.getEntry)
 	authorized.POST("/entry-keys/:key/cancel", server.cancelEntryKey)
@@ -445,6 +447,7 @@ func useSmokeDatabase(t *testing.T) {
 		&models.CardProduct{},
 		&models.Event{},
 		&models.Goal{},
+		&models.MoneyCheckDecision{},
 		&models.AppRelease{},
 		&models.AppReleaseItem{},
 		&models.PushDevice{},

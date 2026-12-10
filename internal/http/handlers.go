@@ -348,6 +348,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		// Insights
 		authorized.GET("/monthly-review", s.getMonthlyReview)
 		authorized.POST("/monthly-review/send", s.sendMonthlyReviewNow)
+		authorized.GET("/money-check", s.getMoneyCheck)
+		authorized.POST("/money-check/decisions", s.saveMoneyCheckDecision)
 		authorized.GET("/dashboard", s.getDashboard)
 		authorized.GET("/insights", s.getInsights)
 		authorized.POST("/recurring-candidates/decision", s.saveRecurringCandidateDecision)
@@ -511,6 +513,7 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/categories") ||
 		strings.HasPrefix(path, "/v1/events") ||
 		strings.HasPrefix(path, "/v1/goals") ||
+		strings.HasPrefix(path, "/v1/money-check") ||
 		strings.HasPrefix(path, "/v1/accounts") ||
 		strings.HasPrefix(path, "/v1/account-providers") ||
 		strings.HasPrefix(path, "/v1/card-products") ||
@@ -2387,6 +2390,7 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{&models.EntryKeyClaim{}, "entry key claims"},
 			{&models.Event{}, "events"},
 			{&models.Goal{}, "goals"},
+			{&models.MoneyCheckDecision{}, "money check decisions"},
 			{&models.Account{}, "accounts"},
 			{&models.AuthSession{}, "auth sessions"},
 		}
