@@ -61,7 +61,7 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 		// absorbed it, as on every other split write.
 		resolved, err := resolveMergedSplitFriendID(database.DB, userID, input.FriendID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 			return
 		}
 		err = database.DB.Where("id = ? AND user_id = ? AND archived = ?", resolved, userID, false).
@@ -70,7 +70,7 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 		case errors.Is(err, gorm.ErrRecordNotFound):
 			fields["friend_id"] = "must belong to the current user"
 		case err != nil:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", nil)
 			return
 		case friend.LinkedUserID != nil && *friend.LinkedUserID == userID:
 			fields["friend_id"] = "cannot be yourself"
@@ -217,7 +217,7 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_emi_payer"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_emi_payer"}, "failed_save_emi_payer", err)
 		return
 	}
 
@@ -257,7 +257,7 @@ func (s *Server) deleteEMIPlanPayer(c *gin.Context) {
 	}
 	payer, err := loadEMIPayerForPlan(database.DB, plan.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"}, "emi_payer_lookup_failed", err)
 		return
 	}
 	if payer == nil || payer.Status == models.EMIPayerEnded {
@@ -269,7 +269,7 @@ func (s *Server) deleteEMIPlanPayer(c *gin.Context) {
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		return endEMIPayer(tx, payer)
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_remove_emi_payer"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_remove_emi_payer"}, "failed_remove_emi_payer", err)
 		return
 	}
 	if wasAsked {
@@ -434,7 +434,7 @@ func (s *Server) respondWithEMIPlan(c *gin.Context, userID, planID uint, status 
 	}
 	response, err := s.emiPlanResponse(plan)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"}, "emi_payer_lookup_failed", err)
 		return
 	}
 	c.JSON(status, response)
@@ -669,7 +669,7 @@ func respondEMISettlementError(c *gin.Context, err error) {
 			"message": "This Idempotency-Key was already used for a different payment.",
 		})
 	default:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"}, "failed_create_split_settlement", nil)
 	}
 }
 
@@ -712,7 +712,7 @@ func (s *Server) markEMIPayerDueReceived(c *gin.Context) {
 	}
 	response, err := s.emiPlanResponse(plan)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"}, "emi_payer_lookup_failed", err)
 		return
 	}
 	c.JSON(moneyWriteStatus(c, replayed), gin.H{"settlement": settlement, "plan": response})
@@ -734,7 +734,7 @@ func (s *Server) markEMIPayerDueNudged(c *gin.Context) {
 	}
 	if err := database.DB.Model(&models.EMIPayerDue{}).Where("id = ?", due.ID).
 		Update("nudged_at", time.Now()).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_emi_payer_due"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_emi_payer_due"}, "failed_update_emi_payer_due", err)
 		return
 	}
 	// The suggestion has been acted on.
@@ -768,7 +768,7 @@ func respondWithEMIRequest(c *gin.Context, payerID, viewerID uint, status int) {
 	}
 	view, err := buildEMIRequestView(database.DB, payer, viewerID, time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"}, "emi_request_lookup_failed", err)
 		return
 	}
 	c.JSON(status, view)
@@ -784,7 +784,7 @@ func (s *Server) listEMIRequests(c *gin.Context) {
 			[]string{models.EMIPayerPending, models.EMIPayerAccepted}).
 		Order("created_at DESC").
 		Find(&payers).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_emi_requests"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_requests"}, "failed_list_emi_requests", err)
 		return
 	}
 	now := time.Now()
@@ -792,7 +792,7 @@ func (s *Server) listEMIRequests(c *gin.Context) {
 	for _, payer := range payers {
 		view, err := buildEMIRequestView(database.DB, payer, userID, now)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_emi_requests"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_requests"}, "failed_list_emi_requests", err)
 			return
 		}
 		requests = append(requests, view)
@@ -809,7 +809,7 @@ func (s *Server) getEMIRequest(c *gin.Context) {
 	}
 	if err := database.DB.Model(&models.EMIPlanPayer{}).Where("id = ?", payer.ID).
 		Update("last_viewed_at", time.Now()).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"}, "emi_request_lookup_failed", err)
 		return
 	}
 	respondWithEMIRequest(c, payer.ID, userID, http.StatusOK)
@@ -846,7 +846,7 @@ func (s *Server) acceptEMIRequest(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_accept_emi_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_accept_emi_request"}, "failed_accept_emi_request", err)
 		return
 	}
 	resolveNotifications(database.DB.
@@ -906,7 +906,7 @@ func (s *Server) declineEMIRequest(c *gin.Context) {
 		declined = changed
 		return err
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_decline_emi_request"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_decline_emi_request"}, "failed_decline_emi_request", err)
 		return
 	}
 	if !declined {
@@ -945,7 +945,7 @@ func (s *Server) muteEMIRequest(c *gin.Context) {
 	if muted != payer.RemindersMuted {
 		if err := database.DB.Model(&models.EMIPlanPayer{}).Where("id = ?", payer.ID).
 			Update("reminders_muted", muted).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_emi_request"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_emi_request"}, "failed_update_emi_request", err)
 			return
 		}
 		if muted {
@@ -1003,7 +1003,7 @@ func (s *Server) markEMIPayerDuePaid(c *gin.Context) {
 		Update("last_viewed_at", time.Now()).Error
 	view, err := buildEMIRequestView(database.DB, payer, userID, time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"}, "emi_request_lookup_failed", err)
 		return
 	}
 	c.JSON(moneyWriteStatus(c, replayed), gin.H{"settlement": settlement, "request": view})

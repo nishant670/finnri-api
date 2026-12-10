@@ -35,7 +35,7 @@ func listCardProducts(c *gin.Context) {
 	}
 	var products []models.CardProduct
 	if err := query.Order("issuer_id ASC, sort_order ASC, name ASC").Find(&products).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_card_products"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_card_products"}, "failed_list_card_products", err)
 		return
 	}
 	c.JSON(http.StatusOK, products)
@@ -308,7 +308,7 @@ func (s *Server) listAdminCardProducts(c *gin.Context) {
 	}
 	var products []models.CardProduct
 	if err := query.Order("issuer_id ASC, sort_order ASC, name ASC").Find(&products).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_card_products"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_card_products"}, "failed_list_card_products", err)
 		return
 	}
 	var linked []struct {
@@ -320,7 +320,7 @@ func (s *Server) listAdminCardProducts(c *gin.Context) {
 		Where("card_product_id IS NOT NULL").
 		Group("card_product_id").
 		Scan(&linked).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_card_products"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_card_products"}, "failed_list_card_products", err)
 		return
 	}
 	cardsByProduct := map[string]int64{}
@@ -345,11 +345,11 @@ func (s *Server) createAdminCardProduct(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "card_product_exists", "fields": gin.H{"id": "is already in the catalogue"}})
 		return
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"}, "failed_save_card_product", nil)
 		return
 	}
 	if err := database.DB.Create(&product).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"}, "failed_save_card_product", err)
 		return
 	}
 	c.JSON(http.StatusCreated, product)
@@ -364,7 +364,7 @@ func (s *Server) updateAdminCardProduct(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"}, "failed_save_card_product", err)
 		return
 	}
 	var input cardProductInput
@@ -386,7 +386,7 @@ func (s *Server) updateAdminCardProduct(c *gin.Context) {
 	if product.IssuerID != existing.IssuerID {
 		var linked int64
 		if err := database.DB.Model(&models.Account{}).Where("card_product_id = ?", existing.ID).Count(&linked).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"}, "failed_save_card_product", err)
 			return
 		}
 		if linked > 0 {
@@ -398,12 +398,12 @@ func (s *Server) updateAdminCardProduct(c *gin.Context) {
 	// Select("*") writes false and NULL too: an unticked box and a cleared fee
 	// are edits, not omissions.
 	if err := database.DB.Model(&existing).Select("*").Omit("id", "created_at").Updates(&product).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"}, "failed_save_card_product", err)
 		return
 	}
 	saved, err := loadCardProduct(existing.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_card_product"}, "failed_save_card_product", err)
 		return
 	}
 	c.JSON(http.StatusOK, saved)

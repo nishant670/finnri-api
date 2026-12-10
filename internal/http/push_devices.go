@@ -38,11 +38,11 @@ func (s *Server) registerPushDevice(c *gin.Context) {
 		Columns:   []clause.Column{{Name: "token"}},
 		DoUpdates: clause.Assignments(map[string]any{"user_id": userID, "platform": platform, "active": true}),
 	}).Create(&device).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_register_push_device"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_register_push_device"}, "failed_register_push_device", err)
 		return
 	}
 	if err := database.DB.Where("token = ?", token).First(&device).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_push_device"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_push_device"}, "failed_load_push_device", err)
 		return
 	}
 	c.JSON(http.StatusOK, device)
@@ -59,7 +59,7 @@ func (s *Server) unregisterPushDevice(c *gin.Context) {
 		Where("user_id = ? AND token = ?", userID, strings.TrimSpace(input.Token)).
 		Update("active", false)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_unregister_push_device"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_unregister_push_device"}, "failed_unregister_push_device", nil)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"updated": result.RowsAffected})

@@ -286,7 +286,7 @@ func (s *Server) mergeSplitFriend(c *gin.Context) {
 		case errors.Is(err, errSplitFriendMergeConflict):
 			c.JSON(http.StatusConflict, gin.H{"error": errSplitFriendMergeConflict.Error()})
 		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_merge_split_friend"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_merge_split_friend"}, "failed_merge_split_friend", err)
 		}
 		return
 	}

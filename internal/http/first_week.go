@@ -284,7 +284,7 @@ func (s *Server) getFirstWeek(c *gin.Context) {
 	}
 	facts, err := loadFirstWeekFacts(user, now, location)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "first_week_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "first_week_failed"}, "first_week_failed", err)
 		return
 	}
 	response.Active = true
@@ -326,7 +326,7 @@ func (s *Server) updateFirstWeekSetting(c *gin.Context) {
 		return
 	}
 	if err := database.DB.Model(&models.User{}).Where("id = ?", userID).Update("first_week_off", *payload.Off).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_first_week"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_first_week"}, "failed_update_first_week", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"off": *payload.Off})

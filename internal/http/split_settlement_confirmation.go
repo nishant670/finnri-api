@@ -154,7 +154,7 @@ func (s *Server) listPendingSplitSettlements(c *gin.Context) {
 		Where("counterparty_user_id = ? AND status = ?", userID, models.SplitSettlementPending).
 		Order("created_at desc").
 		Find(&settlements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_settlements"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_settlements"}, "failed_list_pending_split_settlements", err)
 		return
 	}
 	decorateSettlementsForCounterparty(database.DB, settlements)
@@ -238,7 +238,7 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_settlement_not_found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_settlement_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_settlement_lookup_failed"}, "split_settlement_lookup_failed", err)
 		return
 	}
 	// A settlement the caller is not the counterparty of is not theirs to know
@@ -264,7 +264,7 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
 		Where("id = ? AND counterparty_user_id = ? AND status = ?", settlement.ID, userID, models.SplitSettlementPending).
 		Updates(map[string]any{"status": status, "responded_at": now})
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_split_settlement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_settlement"}, "failed_update_split_settlement", nil)
 		return
 	}
 	if result.RowsAffected == 0 {

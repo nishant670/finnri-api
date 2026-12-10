@@ -253,7 +253,7 @@ func (s *Server) getDashboard(c *gin.Context) {
 
 	dashboard, err := buildDashboardFromDB(userID, dateRange)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"}, "failed_load_dashboard", err)
 		return
 	}
 	var budgets []models.Budget
@@ -261,7 +261,7 @@ func (s *Server) getDashboard(c *gin.Context) {
 		Where("user_id = ? AND active = ? AND period = ?", userID, true, budgetPeriodMonthly).
 		Order("category asc, name asc").
 		Find(&budgets).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"}, "failed_load_dashboard", err)
 		return
 	}
 
@@ -271,7 +271,7 @@ func (s *Server) getDashboard(c *gin.Context) {
 		dateRange.End.Format("2006-01-02"),
 	)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"}, "failed_load_dashboard", err)
 		return
 	}
 	dashboard.ReviewItems = dashboardReviewItems(
@@ -280,14 +280,14 @@ func (s *Server) getDashboard(c *gin.Context) {
 	)
 	applyBudgetStatuses(postProcessingEntries, budgets, dateRange, &dashboard)
 	if err := suppressReviewedRecurringCandidates(userID, &dashboard, dateRange.End); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"}, "failed_load_dashboard", err)
 		return
 	}
 	// Built from "now" rather than from the selected range: the point of the
 	// overview is to be the thing that is still true when the range is empty.
 	overview, err := loadDashboardOverview(userID, time.Now().In(location))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_dashboard"}, "failed_load_dashboard", err)
 		return
 	}
 	dashboard.Overview = overview
