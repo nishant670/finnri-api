@@ -1,6 +1,7 @@
 package database
 
 import (
+	"sort"
 	"strings"
 
 	"finnri/internal/models"
@@ -177,6 +178,35 @@ func sqlList(values []string) string {
 		quoted[index] = "'" + value + "'"
 	}
 	return "(" + strings.Join(quoted, ", ") + ")"
+}
+
+// backfillServerEntryModesStatement is migration 0088, built from
+// models.AccountTypePaymentModes so the backfill and the HTTP layer agree.
+func backfillServerEntryModesStatement() string {
+	types := make([]string, 0, len(models.AccountTypePaymentModes))
+	for accountType := range models.AccountTypePaymentModes {
+		types = append(types, accountType)
+	}
+	sort.Strings(types)
+	var cases strings.Builder
+	for _, accountType := range types {
+		cases.WriteString("\n\t\t\t\t\tWHEN '" + accountType + "' THEN '" +
+			models.AccountTypePaymentModes[accountType] + "'")
+	}
+	return `DO $$
+		BEGIN
+			IF EXISTS (SELECT 1 FROM schema_repairs WHERE name = '0088_backfill_server_entry_modes') THEN
+				RETURN;
+			END IF;
+			UPDATE entries SET mode = CASE accounts.type` + cases.String() + `
+				END
+				FROM accounts
+				WHERE entries.account_id = accounts.id
+					AND COALESCE(entries.mode, '') = ''
+					AND accounts.type IN ` + sqlList(types) + `;
+			INSERT INTO schema_repairs (name) VALUES ('0088_backfill_server_entry_modes');
+		END
+		$$`
 }
 
 func EnsureRuntimeSchema() error {
@@ -1215,6 +1245,62 @@ func runtimeSchemaStatements() []string {
 			DROP CONSTRAINT IF EXISTS credit_requests_credits_check`,
 		`ALTER TABLE credit_requests
 			ADD CONSTRAINT credit_requests_credits_check CHECK (credits > 0 AND credits_granted >= 0)`,
+		// See migrations/0090_add_first_week.sql (B3).
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS first_week_off BOOLEAN NOT NULL DEFAULT FALSE`,
+		`CREATE TABLE IF NOT EXISTS first_week_steps (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			step VARCHAR(8) NOT NULL,
+			kind VARCHAR(16) NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_first_week_steps_user_step ON first_week_steps (user_id, step)`,
+		`ALTER TABLE first_week_steps DROP CONSTRAINT IF EXISTS first_week_steps_step_check`,
+		`ALTER TABLE first_week_steps ADD CONSTRAINT first_week_steps_step_check
+			CHECK (step IN ` + sqlList(models.FirstWeekSteps) + `)`,
+		// See migrations/0089_add_split_money_back.sql (B5).
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
+		`CREATE TABLE IF NOT EXISTS split_share_links (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			friend_id BIGINT NOT NULL REFERENCES split_friends(id) ON DELETE CASCADE,
+			token VARCHAR(64) NOT NULL,
+			expires_at TIMESTAMPTZ NOT NULL,
+			revoked_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_share_links_token ON split_share_links (token)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_share_links_user_friend ON split_share_links (user_id, friend_id)`,
+		`CREATE TABLE IF NOT EXISTS split_payment_claims (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			friend_id BIGINT NOT NULL REFERENCES split_friends(id) ON DELETE CASCADE,
+			share_link_id BIGINT NOT NULL REFERENCES split_share_links(id) ON DELETE CASCADE,
+			amount NUMERIC(19,2) NOT NULL,
+			status VARCHAR(16) NOT NULL DEFAULT 'pending',
+			settlement_id BIGINT,
+			responded_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_payment_claims_user_status ON split_payment_claims (user_id, status)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_payment_claims_one_pending_friend
+			ON split_payment_claims (user_id, friend_id) WHERE status = 'pending'`,
+		`ALTER TABLE split_payment_claims
+			DROP CONSTRAINT IF EXISTS split_payment_claims_status_check`,
+		`ALTER TABLE split_payment_claims
+			ADD CONSTRAINT split_payment_claims_status_check
+			CHECK (status IN ` + sqlList(models.SplitPaymentClaimStatuses) + `)`,
+		`ALTER TABLE split_payment_claims
+			DROP CONSTRAINT IF EXISTS split_payment_claims_amount_check`,
+		`ALTER TABLE split_payment_claims
+			ADD CONSTRAINT split_payment_claims_amount_check CHECK (amount > 0)`,
+		// See migrations/0091_add_split_bill_split_with_group.sql.
+		`ALTER TABLE split_bills ADD COLUMN IF NOT EXISTS split_with_group BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
@@ -2070,6 +2156,12 @@ func runtimeSchemaStatements() []string {
 				AND o.status IN ('confirmed', 'reverted')
 				AND (notifications.id = o.notification_id
 					OR notifications.action_url = '/subscription-occurrences/' || o.id)`,
+		// See migrations/0088_backfill_server_entry_modes.sql. Entries the server
+		// wrote onto an account (card EMIs, statement lines, card-bill payments)
+		// had no mode; they take the one their account implies. Once only: a
+		// builder that forgets the mode again should show up, not be quietly
+		// filled on the next deploy.
+		backfillServerEntryModesStatement(),
 		// See migrations/0079_tag_test_users.sql. Accounts that are not real
 		// customers stay usable but drop out of the admin console's numbers.
 		`ALTER TABLE users

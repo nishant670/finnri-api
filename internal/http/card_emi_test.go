@@ -192,6 +192,11 @@ func TestBillingMovesPrincipalOutOfBlocked(t *testing.T) {
 	if entry.Date != "2026-08-10" {
 		t.Fatalf("instalment entry dated %s, want 2026-08-10", entry.Date)
 	}
+	// On the card and paid by card: a blank mode read "Not set" beside the
+	// card and made Edit offer Cash (9 Dec).
+	if entry.Mode != "Credit Card" {
+		t.Fatalf("instalment entry mode = %q, want Credit Card", entry.Mode)
+	}
 }
 
 // The job runs every minute; billing must not repeat.

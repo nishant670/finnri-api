@@ -138,6 +138,21 @@ func TestImportedCreditBecomesIncome(t *testing.T) {
 	if entry.AccountID == nil || *entry.AccountID != statement.AccountID {
 		t.Fatal("imported entry is not on the card")
 	}
+	if entry.Mode != "Credit Card" {
+		t.Fatalf("imported entry mode = %q, want Credit Card", entry.Mode)
+	}
+}
+
+// The bank side of a card bill is paid from that bank, not left blank.
+func TestCardPaymentEntryTakesTheSourceAccountMode(t *testing.T) {
+	from := uint(7)
+	entry := newCardPaymentEntry(1, &from, accountTypeMode("bank"), rupees(500), "INR", "2026-12-09", "")
+	if entry.Mode != "Bank Account" {
+		t.Fatalf("card payment mode = %q, want Bank Account", entry.Mode)
+	}
+	if accountTypeMode("other") != "" {
+		t.Fatal("an \"other\" account must not invent a mode")
+	}
 }
 
 // The bucket is Finnri's own placeholder, not a transaction the bank billed.

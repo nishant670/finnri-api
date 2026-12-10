@@ -19,12 +19,29 @@ type SplitFriend struct {
 	Phone           string `json:"phone"`
 	PhoneNormalized string `gorm:"type:varchar(10);index" json:"phone_normalized,omitempty"`
 	Archived        bool   `gorm:"not null;default:false" json:"archived"`
+	// UPIID is the friend's UPI ID, when the user saved one, so "Settle up"
+	// can open the user's UPI app to pay them (B5). Optional.
+	//
+	// It is never written to JSON from here. Friend rows are loaded into group
+	// rosters, bills and activity that every member of a shared group reads,
+	// and a UPI ID (often phone@bank) is for the person who saved it alone.
+	// The friend endpoints, which only ever answer a row's owner, call
+	// ShowUPIID.
+	UPIID string `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"-"`
+	// OwnerUPIID is UPIID on a response to the row's owner; empty otherwise.
+	OwnerUPIID string `gorm:"-" json:"upi_id,omitempty"`
 	// Set when the person behind this friend row has their own Finnri account.
 	// A friend row belongs to whoever wrote it, so this is the only link that
 	// lets a shared group say "this member is you" to the right viewer.
 	LinkedUserID *uint     `gorm:"index" json:"linked_user_id,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// ShowUPIID puts the saved UPI ID on the JSON form. Call it only where the
+// reader owns the row.
+func (friend *SplitFriend) ShowUPIID() {
+	friend.OwnerUPIID = friend.UPIID
 }
 
 func (friend *SplitFriend) BeforeSave(_ *gorm.DB) error {
@@ -311,20 +328,27 @@ type SplitBill struct {
 	Time       string `gorm:"not null;default:''" json:"time"`
 	Attachment string `gorm:"not null;default:''" json:"attachment"`
 
-	ID              uint               `gorm:"primaryKey" json:"id"`
-	UserID          uint               `gorm:"index;not null" json:"user_id"`
-	EntryID         *uint              `gorm:"index" json:"entry_id"`
-	Entry           *Entry             `json:"entry,omitempty" gorm:"foreignKey:EntryID;constraint:OnDelete:SET NULL"`
-	GroupID         *uint              `gorm:"index" json:"group_id"`
-	Group           *SplitGroup        `json:"group,omitempty" gorm:"foreignKey:GroupID;constraint:OnDelete:SET NULL"`
-	Title           string             `gorm:"not null" json:"title"`
-	TotalAmount     Money              `gorm:"type:numeric(19,2);not null" json:"total_amount"`
-	Currency        string             `gorm:"type:char(3);not null;default:INR" json:"currency"`
-	Date            string             `gorm:"not null" json:"date"`
-	Notes           string             `json:"notes"`
-	Participants    []SplitParticipant `json:"participants,omitempty" gorm:"foreignKey:BillID"`
-	ViewerCanEdit   bool               `gorm:"-" json:"viewer_can_edit,omitempty"`
-	ViewerCanDelete bool               `gorm:"-" json:"viewer_can_delete,omitempty"`
+	ID           uint               `gorm:"primaryKey" json:"id"`
+	UserID       uint               `gorm:"index;not null" json:"user_id"`
+	EntryID      *uint              `gorm:"index" json:"entry_id"`
+	Entry        *Entry             `json:"entry,omitempty" gorm:"foreignKey:EntryID;constraint:OnDelete:SET NULL"`
+	GroupID      *uint              `gorm:"index" json:"group_id"`
+	Group        *SplitGroup        `json:"group,omitempty" gorm:"foreignKey:GroupID;constraint:OnDelete:SET NULL"`
+	Title        string             `gorm:"not null" json:"title"`
+	TotalAmount  Money              `gorm:"type:numeric(19,2);not null" json:"total_amount"`
+	Currency     string             `gorm:"type:char(3);not null;default:INR" json:"currency"`
+	Date         string             `gorm:"not null" json:"date"`
+	Notes        string             `json:"notes"`
+	Participants []SplitParticipant `json:"participants,omitempty" gorm:"foreignKey:BillID"`
+	// SplitWithGroup marks an expense split equally with everybody in its
+	// group, whoever that turns out to be. It is how an owner records costs in
+	// a group nobody has joined yet: the bill starts with no shares, and each
+	// time somebody is added the shares are worked out again across the whole
+	// roster. Editing the split by hand, or anybody settling up in the group,
+	// fixes the shares where they stand.
+	SplitWithGroup  bool `gorm:"not null;default:false" json:"split_with_group"`
+	ViewerCanEdit   bool `gorm:"-" json:"viewer_can_edit,omitempty"`
+	ViewerCanDelete bool `gorm:"-" json:"viewer_can_delete,omitempty"`
 	// This bill restated for whoever is reading it. Response-only.
 	//
 	// `Participants` is unreadable by anybody but the person who wrote it: the

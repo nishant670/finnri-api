@@ -115,16 +115,19 @@ func billEMIInstallment(installment *models.CardEMIInstallment) error {
 		dueDate := dateOnly(installment.DueDate)
 
 		entry := models.Entry{
-			Title:     plan.Title,
-			Type:      "expense",
-			Amount:    installment.Amount,
-			Currency:  plan.Currency,
-			Source:    "manual",
-			Category:  emiEntryCategory(plan.Category),
-			Merchant:  plan.Merchant,
-			Tag:       emiInstallmentTag,
-			Notes:     emiInstallmentNote(plan, *installment),
-			Date:      dueDate,
+			Title:    plan.Title,
+			Type:     "expense",
+			Amount:   installment.Amount,
+			Currency: plan.Currency,
+			Source:   "manual",
+			Category: emiEntryCategory(plan.Category),
+			Merchant: plan.Merchant,
+			Tag:      emiInstallmentTag,
+			Notes:    emiInstallmentNote(plan, *installment),
+			Date:     dueDate,
+			// A card EMI is charged to the card. Without the mode the entry read
+			// "Paid with: Not set" beside the card, and Edit offered Cash (9 Dec).
+			Mode:      cardMode,
 			AccountID: &installment.AccountID,
 			UserID:    installment.UserID,
 		}

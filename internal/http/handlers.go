@@ -147,6 +147,18 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	// name, inviter display name, member count and expiry.
 	r.GET("/v1/split/invites/:token/preview", jsonRequestLimits(cfg), rateLimit(cfg, "split-invite-preview"), s.previewSplitGroupInvite)
 
+	// A friend's private link to what they owe (B5). Read by finnri.app's
+	// /settle page for someone without an account: it exposes one balance
+	// between two people, the recent shared expenses behind it and the
+	// owner's UPI ID for the Pay button, and stops working once settled.
+	// Two limits: per link (one link can't be hammered), and a coarse one per
+	// address that stops unknown tokens being sprayed at the database. It is
+	// generous because the web page's visitors share the web server's address.
+	splitShareLimit := splitShareTokenRateLimit()
+	splitShareAddressLimit := rateLimitAt(splitShareAddressRPS, splitShareAddressBurst, "split-share")
+	r.GET("/v1/split/share/:token", jsonRequestLimits(cfg), splitShareAddressLimit, splitShareLimit, s.getSplitSharePage)
+	r.POST("/v1/split/share/:token/paid", jsonRequestLimits(cfg), splitShareAddressLimit, splitShareLimit, s.claimSplitSharePayment)
+
 	// Release notes for the update card and "What's new". Public: the app
 	// checks for updates before sign-in, and guests update too.
 	appPublic := r.Group("/v1/app")
@@ -261,6 +273,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.PUT("/quick-prompts/:id", s.updateQuickPrompt)
 		authorized.DELETE("/quick-prompts/:id", s.deleteQuickPrompt)
 		authorized.PUT("/user", s.updateProfile)
+		authorized.PUT("/user/upi-id", s.updateUserUPIID)
+		authorized.PUT("/user/first-week", s.updateFirstWeekSetting)
+		authorized.GET("/first-week", s.getFirstWeek)
 		authorized.DELETE("/user", s.deleteUser)
 		authorized.POST("/auth/logout", s.authLogout)
 		authorized.POST("/auth/sessions/revoke-all", s.authRevokeAllSessions)
@@ -391,6 +406,11 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			split.PUT("/friends/:id", s.updateSplitFriend)
 			split.POST("/friends/:id/merge-into/:target", s.mergeSplitFriend)
 			split.DELETE("/friends/:id", s.archiveSplitFriend)
+			split.POST("/friends/:id/share-link", s.createSplitShareLink)
+			split.DELETE("/friends/:id/share-link", s.revokeSplitShareLink)
+			split.GET("/payment-claims", s.listSplitPaymentClaims)
+			split.POST("/payment-claims/:id/record", s.recordSplitPaymentClaim)
+			split.POST("/payment-claims/:id/dismiss", s.dismissSplitPaymentClaim)
 			split.POST("/groups", s.createSplitGroup)
 			split.GET("/groups", s.listSplitGroups)
 			split.PUT("/groups/:id", s.updateSplitGroup)
@@ -465,6 +485,8 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/user") ||
 		strings.HasPrefix(path, "/v1/insights") ||
 		strings.HasPrefix(path, "/v1/dashboard") ||
+		// The first-week state Home reads (B3).
+		strings.HasPrefix(path, "/v1/first-week") ||
 		// The dashboard hands the app recurring candidates, so the endpoints
 		// that answer for them belong to the same session-authenticated
 		// surface. Without this the static bearer gates them and every
@@ -1678,7 +1700,8 @@ func (s *Server) updateEntry(c *gin.Context) {
 			for _, participant := range input.Split.Value.Participants {
 				totalShares += participant.ShareAmount
 			}
-			if totalShares > splitLimit {
+			// Split with the group: the server works out the shares.
+			if !input.Split.Value.SplitWithGroup && totalShares > splitLimit {
 				if splitLimit < amount {
 					splitFields["split.participants"] = "shares must not exceed the bill after the refund"
 				} else {
@@ -2281,6 +2304,9 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			model any
 			name  string
 		}{
+			{&models.FirstWeekStep{}, "first week steps"},
+			{&models.SplitPaymentClaim{}, "split payment claims"},
+			{&models.SplitShareLink{}, "split share links"},
 			{&models.SplitSettlement{}, "split settlements"},
 			{&models.SplitParticipant{}, "split participants"},
 			{&models.SplitBill{}, "split bills"},
@@ -2447,8 +2473,18 @@ func logging() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := timepkg.Now()
 		c.Next()
-		log.Printf("%s %s %d %s", c.Request.Method, c.Request.URL.Path, c.Writer.Status(), timepkg.Since(start))
+		log.Printf("%s %s %d %s", c.Request.Method, loggedPath(c), c.Writer.Status(), timepkg.Since(start))
 	}
+}
+
+// loggedPath is the request path as the access log may keep it. A share or
+// invite link's token is the only key to what it opens (names, amounts, a UPI
+// ID), so those routes are logged as their pattern, `/v1/split/share/:token`.
+func loggedPath(c *gin.Context) string {
+	if route := c.FullPath(); strings.Contains(route, ":token") {
+		return route
+	}
+	return c.Request.URL.Path
 }
 
 func loadLocationOrIndia(requested, fallback string) *timepkg.Location {
@@ -2707,18 +2743,24 @@ func (s *Server) markCardPaidOff(c *gin.Context) {
 			c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "cannot be the card being paid"}})
 			return
 		}
-		if ok, err := userOwnsAccount(userID, *input.FromAccountID); err != nil {
+		// One read: it proves the account is the user's and gives its type, which
+		// decides the payment entry's mode.
+		var source models.Account
+		if err := database.DB.Select("type").
+			Where("id = ? AND user_id = ?", *input.FromAccountID, userID).
+			First(&source).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "account not found"}})
+				return
+			}
 			c.JSON(500, gin.H{"error": "failed_mark_card_paid_off"})
-			return
-		} else if !ok {
-			c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "account not found"}})
 			return
 		}
 		paidOn := strings.TrimSpace(input.PaidOn)
 		if paidOn == "" {
 			paidOn = truncateDate(timepkg.Now()).Format(apiDateLayout)
 		}
-		entry := newCardPaymentEntry(userID, input.FromAccountID, input.Amount, "INR", paidOn, input.Note)
+		entry := newCardPaymentEntry(userID, input.FromAccountID, accountTypeMode(source.Type), input.Amount, "INR", paidOn, input.Note)
 		paymentEntry = &entry
 	}
 
