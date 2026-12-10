@@ -3,7 +3,6 @@ package http
 import (
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 const (
@@ -29,7 +29,7 @@ const (
 func startRefundAutomation(jobs *backgroundJobs) {
 	jobs.start("refund_reminders", time.Minute, func() {
 		if _, err := syncRefundReminders(time.Now()); err != nil {
-			log.Printf("refund reminder sync failed: %v", err)
+			monitoring.ReportFailure("refund_reminders", err)
 		}
 	})
 }

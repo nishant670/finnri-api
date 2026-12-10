@@ -15,6 +15,7 @@ import (
 	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 // The first-week ritual (B3, finnri/docs/first-week/PLAN_2026-12-09.md):
@@ -346,7 +347,7 @@ func startFirstWeekJob(jobs *backgroundJobs, cfg *config.Config) {
 	jobs.start("first_week", 10*time.Minute, func() {
 		sent, err := runFirstWeekOnce(cfg, time.Now(), location)
 		if err != nil {
-			log.Printf("first week job failed: %v", err)
+			monitoring.ReportFailure("first_week", err)
 			return
 		}
 		if sent > 0 {

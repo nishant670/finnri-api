@@ -15,6 +15,7 @@ import (
 	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 // The monthly review is the app's only closed retention loop: one message a
@@ -356,7 +357,7 @@ func startMonthlyReviewJob(jobs *backgroundJobs, cfg *config.Config) {
 	jobs.start("monthly_review", time.Hour, func() {
 		sent, err := runMonthlyReviewOnce(time.Now().In(location), location)
 		if err != nil {
-			log.Printf("monthly review job failed: %v", err)
+			monitoring.ReportFailure("monthly_review", err)
 			return
 		}
 		if sent > 0 {

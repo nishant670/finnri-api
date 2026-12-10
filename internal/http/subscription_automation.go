@@ -15,6 +15,7 @@ import (
 	"finnri/internal/billing"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -35,13 +36,13 @@ var expoPushURL = "https://exp.host/--/api/v2/push/send"
 func startSubscriptionAutomation(jobs *backgroundJobs) {
 	jobs.start("subscription_automation", time.Minute, func() {
 		if _, err := syncAllSubscriptionAutomation(time.Now()); err != nil {
-			log.Printf("subscription automation sync failed: %v", err)
+			monitoring.ReportFailure("subscription_automation", err)
 		}
 		if _, err := syncPaidSubscriptionCreditTranches(time.Now().UTC()); err != nil {
-			log.Printf("paid subscription credit tranche sync failed: %v", err)
+			monitoring.ReportFailure("subscription_credit_tranches", err)
 		}
 		if _, err := billing.NewCreditService(database.DB).ExpireCredits(); err != nil {
-			log.Printf("credit expiry sync failed: %v", err)
+			monitoring.ReportFailure("subscription_credit_expiry", err)
 		}
 	})
 }
