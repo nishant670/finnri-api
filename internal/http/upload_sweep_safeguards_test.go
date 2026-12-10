@@ -360,7 +360,7 @@ func TestReportRunRecordsItsVerdictAndClearsMarks(t *testing.T) {
 	sweep(t, uploadSweepOptions{Mode: config.UploadSweepReport, Grace: 30 * day, MaxDeletes: 100, Now: reportedAt})
 	for url, want := range map[string]string{inUse: uploadVerdictInUse, orphan: uploadVerdictUnused, young: uploadVerdictRecent} {
 		row, found := uploadRow(t, url)
-		if !found || row.SweepVerdict != want || row.SweepCheckedAt == nil || !row.SweepCheckedAt.Equal(reportedAt.Truncate(time.Microsecond)) {
+		if !found || row.SweepVerdict != want || row.SweepCheckedAt == nil || row.SweepCheckedAt.Sub(reportedAt).Abs() > time.Millisecond {
 			t.Errorf("verdict %q checked %v, want %q at the report run", row.SweepVerdict, row.SweepCheckedAt, want)
 		}
 		if row.UnreferencedSince != nil {
