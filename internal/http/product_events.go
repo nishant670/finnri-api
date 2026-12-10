@@ -287,7 +287,7 @@ func (s *Server) getAdminProductFunnel(c *gin.Context) {
 	}
 	installs, err := loadInstallFunnel(start, end)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_product_funnel"}, "failed_load_product_funnel", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"start": start, "end": end, "people": people, "steps": steps, "installs": installs})

@@ -65,7 +65,7 @@ func (s *Server) recordInstallEvent(c *gin.Context) {
 		return
 	}
 	if err := upsertProductInstall(database.DB.WithContext(c.Request.Context()), install); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_install_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_record_install_event"}, "failed_record_install_event", err)
 		return
 	}
 	c.Status(http.StatusNoContent)
