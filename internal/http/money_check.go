@@ -387,11 +387,11 @@ func duplicateFinding(first, second models.Entry, sameDay bool, now time.Time) M
 	}
 	label := moneyCheckLabel(first)
 	body := fmt.Sprintf("Two expenses of %s on %s.", rupeesForCopy(amount), dateForCopy(first.Date, now))
-	why := "Same amount on the same day. " + moneyCheckBasedOn
+	why := "Same name or merchant and the same amount, on the same day. " + moneyCheckBasedOn
 	if !sameDay {
 		body = fmt.Sprintf("Two expenses of %s, on %s and %s.", rupeesForCopy(amount),
 			dateForCopy(first.Date, now), dateForCopy(second.Date, now))
-		why = "Same amount on back-to-back days, with the same name, merchant or account. " + moneyCheckBasedOn
+		why = "Same name or merchant and the same amount, on back-to-back days. " + moneyCheckBasedOn
 	}
 	return MoneyCheckFinding{
 		Key:      fmt.Sprintf("dup:%d:%d", low.ID, high.ID),
