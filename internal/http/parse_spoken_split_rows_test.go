@@ -70,7 +70,7 @@ func TestFoldPaymentOnlyRowSaidInDevanagari(t *testing.T) {
 }
 
 func TestFoldKeepsRowsThatNameTheirOwnThing(t *testing.T) {
-	known := ai.KnownNames{Groups: []string{"Bubu Dudu Daily"}, Friends: []string{"Rahul"}}
+	known := ai.KnownNames{Groups: []string{"Bubu Dudu Daily"}, Friends: []string{"Rahul", "Kartik"}}
 	cases := []struct {
 		name       string
 		transcript string
@@ -95,6 +95,27 @@ func TestFoldKeepsRowsThatNameTheirOwnThing(t *testing.T) {
 		{"a cab with no amount, split", "dinner 2400 on card, and a cab home, split with Rahul", []map[string]any{
 			{"type": "expense", "title": "Dinner", "amount": float64(2400), "source_text": "dinner 2400 on card"},
 			{"type": "expense", "title": "Split", "amount": nil, "source_text": "and a cab home, split with Rahul"},
+		}},
+		// Review of api#156.
+		{"two Ubers, the second split", "Uber 300 aur Uber 300 split kar do", []map[string]any{
+			{"type": "expense", "title": "Uber", "amount": float64(300), "source_text": "Uber 300"},
+			{"type": "expense", "title": "Uber", "amount": float64(300), "source_text": "Uber 300 split kar do"},
+		}},
+		{"chai and auto, both पचास", "चाय पचास और ऑटो पचास स्प्लिट कर दो", []map[string]any{
+			{"type": "expense", "title": "Chai", "amount": float64(50), "source_text": "चाय पचास"},
+			{"type": "expense", "title": "Auto", "amount": float64(50), "source_text": "ऑटो पचास स्प्लिट कर दो"},
+		}},
+		{"a cab trip is a ride", "dinner 900, and a cab trip, split it", []map[string]any{
+			{"type": "expense", "title": "Dinner", "amount": float64(900), "source_text": "dinner 900"},
+			{"type": "expense", "title": "Cab", "amount": nil, "source_text": "and a cab trip, split it"},
+		}},
+		{"no instruction in it", "dinner 900, Rahul ko bhi diya", []map[string]any{
+			{"type": "expense", "title": "Dinner", "amount": float64(900), "source_text": "dinner 900"},
+			{"type": "expense", "title": "Rahul", "amount": nil, "source_text": "Rahul ko bhi diya"},
+		}},
+		{"kurti is not Kartik", "dinner 900 और कुर्ती भी स्प्लिट कर दो", []map[string]any{
+			{"type": "expense", "title": "Dinner", "amount": float64(900), "source_text": "dinner 900"},
+			{"type": "expense", "title": "Kurti", "amount": nil, "source_text": "और कुर्ती भी स्प्लिट कर दो"},
 		}},
 		{"an empty row", "breakfast 180, something", []map[string]any{
 			{"type": "expense", "title": "Breakfast", "amount": float64(180), "source_text": "breakfast 180"},
@@ -131,5 +152,43 @@ func TestParseBatchFoldsTheGrocerySplitRow(t *testing.T) {
 	details, _ := body["split_candidate_details"].(map[string]any)
 	if details["group_name"] != "Bubu Dudu Daily" {
 		t.Fatalf("group = %v, want Bubu Dudu Daily", details["group_name"])
+	}
+}
+
+func TestFoldAnInstructionSaidForTwoPayments(t *testing.T) {
+	transcript := "rent 32500 split kar do group mein aur maid 2000 bhi split kar do group mein"
+	items := []map[string]any{
+		{"type": "expense", "title": "Rent", "amount": float64(32500), "source_text": "rent 32500"},
+		{"type": "expense", "title": "Rent split", "amount": float64(32500), "source_text": "split kar do group mein"},
+		{"type": "expense", "title": "Maid", "amount": float64(2000), "source_text": "aur maid 2000 bhi split kar do group mein"},
+	}
+	got := foldInstructionItems(items, transcript, ai.KnownNames{})
+	if len(got) != 2 || got[0]["split_candidate"] != true || got[1]["title"] != "Maid" {
+		t.Fatalf("rows = %v", got)
+	}
+}
+
+func TestFoldASplitBookedAsIncomeJudgedByItsOwnWords(t *testing.T) {
+	transcript := "got groceries for 611, split it in Bubu Dudu Daily"
+	items := []map[string]any{
+		{"type": "expense", "title": "Groceries", "amount": float64(611), "source_text": "got groceries for 611"},
+		{"type": "income", "title": "From Bubu Dudu", "amount": float64(305.5), "source_text": transcript},
+	}
+	got := foldInstructionItems(items, transcript, ai.KnownNames{Groups: []string{"Bubu Dudu Daily"}})
+	if len(got) != 1 || got[0]["split_candidate"] != true {
+		t.Fatalf("rows = %v", got)
+	}
+}
+
+func TestFoldAnInstructionThatPointsAtThePayment(t *testing.T) {
+	transcript := "Uber 300 aur Uber 300 dono, doosra wala split kar do bubu dudu group mein"
+	items := []map[string]any{
+		{"type": "expense", "title": "Uber", "amount": float64(300), "source_text": "Uber 300"},
+		{"type": "expense", "title": "Uber", "amount": float64(300), "source_text": "Uber 300 dono"},
+		{"type": "expense", "title": "Uber split", "amount": float64(300), "source_text": "doosra wala split kar do bubu dudu group mein"},
+	}
+	got := foldInstructionItems(items, transcript, ai.KnownNames{Groups: []string{"Bubu Dudu Daily"}})
+	if len(got) != 2 || got[0]["split_candidate"] == true || got[1]["split_candidate"] != true {
+		t.Fatalf("rows = %v", got)
 	}
 }
