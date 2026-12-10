@@ -23,13 +23,20 @@ var statementFeeWords = []string{
 	"SURCHARGE", "PENALTY", "LATE PAY", "LATE PAYMENT", "MARKUP",
 }
 
-// loggedFeeWords mark a fee in an entry the user wrote. Narrower than the
-// statement list: people log "Electricity charges", "Income tax" and
-// "Delivery charge" as ordinary spending, so bare CHARGE and TAX are left
-// out. FEE covers late, convenience, annual and processing fees.
+// loggedFeeWords mark a fee in an entry the user wrote. Much narrower than
+// the statement list, because people log ordinary spending with these words
+// in it: "School fees", "Doctor fee", "Electricity charges", "Income tax",
+// and a dinner noted "incl GST" is a dinner, not a fee. So a bare FEE, CHARGE,
+// TAX or GST never counts; only the kinds of fee that are a leak do.
 var loggedFeeWords = []string{
-	"FEE", "FEES", "GST", "SURCHARGE", "PENALTY", "LATE PAY", "LATE PAYMENT", "MARKUP",
-	"BOUNCE", "BOUNCED", "MIN BALANCE", "MINIMUM BALANCE", "NON MAINTENANCE",
+	"LATE FEE", "LATE FEES", "LATE PAYMENT", "LATE PAY", "LATE CHARGE", "LATE CHARGES",
+	"CONVENIENCE FEE", "CONVENIENCE FEES", "CONVENIENCE CHARGE", "PLATFORM FEE", "PLATFORM FEES",
+	"HANDLING FEE", "HANDLING CHARGE", "SERVICE FEE", "TRANSACTION FEE", "TRANSACTION FEES",
+	"PROCESSING FEE", "PROCESSING FEES", "ANNUAL FEE", "ANNUAL FEES", "JOINING FEE", "RENEWAL FEE",
+	"CANCELLATION FEE", "CANCELLATION CHARGE", "FORECLOSURE CHARGE", "FORECLOSURE CHARGES",
+	"ATM FEE", "ATM FEES", "ATM CHARGE", "ATM CHARGES", "SURCHARGE", "FUEL SURCHARGE",
+	"PENALTY", "TRAFFIC FINE", "PARKING FINE", "CHALLAN", "BOUNCE", "BOUNCED", "BOUNCE CHARGE",
+	"MIN BALANCE", "MINIMUM BALANCE", "NON MAINTENANCE", "MARKUP", "FOREX MARKUP",
 }
 
 // descriptionWords splits a bank description into upper-case words. Markers

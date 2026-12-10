@@ -175,6 +175,11 @@ func TestMoneyCheckFees(t *testing.T) {
 		{"logged late fee", func(t *testing.T, u uint) {
 			mcEntry(t, u, "2026-11-12", "Card late fee", 500)
 		}, 500, 500, true},
+		{"school fees, a doctor's fee and GST on a bill are spending, not fees", func(t *testing.T, u uint) {
+			mcEntry(t, u, "2026-11-12", "School fees", 25000)
+			mcEntry(t, u, "2026-11-13", "Doctor fee", 800)
+			mcEntry(t, u, "2026-11-14", "Dinner", 2360, func(e *models.Entry) { e.Notes = "incl GST" })
+		}, 0, 0, false},
 		{"coffee is not a fee", func(t *testing.T, u uint) {
 			mcEntry(t, u, "2026-11-12", "Coffee", 300)
 			mcEntry(t, u, "2026-11-12", "Mobile recharge", 300)
@@ -695,7 +700,11 @@ func TestLoggedFeeWordsAreWholeWords(t *testing.T) {
 		"Cheque bounce":       true,
 		"Min balance penalty": true,
 		"Loan interest":       true,
-		"GST":                 true,
+		"GST":                 false,
+		"School fees":         false,
+		"Convenience fee":     true,
+		"Fine dining":         false,
+		"Traffic challan":     true,
 	} {
 		entry := models.Entry{Title: text}
 		if got := isLoggedFeeEntry(entry); got != want {
