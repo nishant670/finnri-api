@@ -426,6 +426,7 @@ func useSmokeDatabase(t *testing.T) {
 		&models.Account{},
 		&models.Entry{},
 		&models.EntryKeyClaim{},
+		&models.MoneyWriteClaim{},
 		&models.QuickPrompt{},
 		&models.Notification{},
 		&models.Feedback{},
@@ -471,6 +472,10 @@ func useSmokeDatabase(t *testing.T) {
 		&models.PaymentWebhookEvent{},
 	); err != nil {
 		t.Fatalf("failed to migrate smoke database: %v", err)
+	}
+
+	if err := db.Exec("CREATE UNIQUE INDEX idx_split_settlements_user_idempotency ON split_settlements (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL").Error; err != nil {
+		t.Fatal(err)
 	}
 
 	database.DB = db

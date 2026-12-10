@@ -1610,6 +1610,14 @@ func (s *Server) createSplitBill(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": fields})
 		return
 	}
+	key, ok := moneyWriteKey(c, "invalid_split_bill")
+	if !ok {
+		return
+	}
+	// Validation can rewrite participant IDs, but a retry's digest is based
+	// on what the client sent.
+	request := input
+	request.Participants = append([]splitParticipantInput(nil), input.Participants...)
 	if !ensureAttachable(c, userID, "invalid_split_bill", "attachment", optionalValue(input.Attachment)) {
 		return
 	}
@@ -1647,8 +1655,23 @@ func (s *Server) createSplitBill(c *gin.Context) {
 		return
 	}
 
+	const operation = "split_bill"
 	var bill models.SplitBill
+	replayed := false
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		previousID, err := claimMoneyWrite(tx, userID, operation, key, request)
+		if err != nil {
+			return err
+		}
+		if previousID != 0 {
+			replayed = true
+			err := tx.Preload("Group").Preload("Participants.Friend").
+				Where("id = ? AND user_id = ?", previousID, userID).First(&bill).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errMoneyKeyDeleted
+			}
+			return err
+		}
 		bill = input.toModel(userID)
 		if err := tx.Create(&bill).Error; err != nil {
 			return err
@@ -1660,16 +1683,24 @@ func (s *Server) createSplitBill(c *gin.Context) {
 		if err := tx.Create(&participants).Error; err != nil {
 			return err
 		}
-		return tx.Preload("Group").Preload("Participants.Friend").First(&bill, bill.ID).Error
+		if err := tx.Preload("Group").Preload("Participants.Friend").First(&bill, bill.ID).Error; err != nil {
+			return err
+		}
+		return recordMoneyWriteResult(tx, userID, operation, key, bill.ID)
 	}); err != nil {
+		if respondMoneyKeyError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_bill"})
 		return
 	}
-	checkSplitGroupBalanceAlerts(database.DB, derefUint(bill.GroupID))
+	if !replayed {
+		checkSplitGroupBalanceAlerts(database.DB, derefUint(bill.GroupID))
+	}
 
 	applySplitBillViewerPermissions(&bill, userID)
 	decorateSplitBillForViewer(database.DB, &bill, userID)
-	c.JSON(http.StatusCreated, bill)
+	c.JSON(moneyWriteStatus(c, replayed), bill)
 }
 
 func (s *Server) listSplitBills(c *gin.Context) {
@@ -1972,6 +2003,10 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_settlement", "fields": fields})
 		return
 	}
+	key, ok := moneyWriteKey(c, "invalid_split_settlement")
+	if !ok {
+		return
+	}
 	// Checked before the friend, because whether the caller can reach the group
 	// decides which rule the friend is judged by.
 	if input.GroupID != nil {
@@ -2031,6 +2066,9 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	}
 
 	settlement := input.toModel(userID)
+	if key != "" {
+		settlement.IdempotencyKey = &key
+	}
 	// Who, if anybody, has to agree this payment happened. A settlement moves
 	// somebody else's ledger as well as the caller's, and until this lookup
 	// existed that person was neither asked nor told.
@@ -2051,6 +2089,18 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		// Shares paid against stop following the group's roster.
 		return freezeSharedSplitsForSettlement(tx, settlement)
 	}); err != nil {
+		if key != "" {
+			prior, found, lookupErr := findSplitSettlementByKey(database.DB, userID, key)
+			if lookupErr == nil && found {
+				if !matchesSplitSettlement(prior, settlement) {
+					respondMoneyKeyError(c, errMoneyKeyReused)
+					return
+				}
+				_ = database.DB.Preload("Friend").First(&prior, prior.ID).Error
+				c.JSON(moneyWriteStatus(c, true), prior)
+				return
+			}
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
 		return
 	}
@@ -2066,6 +2116,14 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	// from: a month that is now covered stops reminding.
 	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
 	c.JSON(http.StatusCreated, settlement)
+}
+
+func matchesSplitSettlement(existing, request models.SplitSettlement) bool {
+	return existing.FriendID == request.FriendID &&
+		derefUint(existing.GroupID) == derefUint(request.GroupID) &&
+		existing.Amount == request.Amount && existing.Direction == request.Direction &&
+		existing.Date == request.Date && existing.Notes == request.Notes &&
+		existing.PaymentMode == request.PaymentMode
 }
 
 func (s *Server) listSplitSettlements(c *gin.Context) {
