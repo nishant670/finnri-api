@@ -106,7 +106,7 @@ func ensureAttachable(c *gin.Context, userID uint, errorCode, field string, valu
 		allowed, err := userMayAttach(userID, value)
 		if err != nil {
 			log.Printf("failed_attachment_lookup err=%v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "attachment_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "attachment_lookup_failed"}, "attachment_lookup_failed", err)
 			return false
 		}
 		if !allowed {

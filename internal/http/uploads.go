@@ -122,7 +122,7 @@ func (s *Server) handleUpload(c *gin.Context) {
 	name, err := randomUploadName(extension)
 	if err != nil {
 		log.Printf("failed_save_upload stage=name err=%v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed to save file"}, "failed to save file", err)
 		return
 	}
 
@@ -131,14 +131,14 @@ func (s *Server) handleUpload(c *gin.Context) {
 	// all — and the error alone cannot tell them apart.
 	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
 		log.Printf("failed_save_upload stage=mkdir path=%s err=%v", uploadDir, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed to save file"}, "failed to save file", err)
 		return
 	}
 
 	path := filepath.Join(uploadDir, name)
 	if err := c.SaveUploadedFile(file, path); err != nil {
 		log.Printf("failed_save_upload stage=write path=%s err=%v", path, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save file"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed to save file"}, "failed to save file", err)
 		return
 	}
 
