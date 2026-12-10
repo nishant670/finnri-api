@@ -3,6 +3,7 @@ package http
 import (
 	"encoding/json"
 	"fmt"
+	"gorm.io/gorm"
 	"log"
 	"math"
 	"net/http"
@@ -95,6 +96,9 @@ type moneyCheckScope struct {
 	end      time.Time // last day, midnight
 	now      time.Time
 	location *time.Location
+	// countOnly skips what only the screen shows (fees this year), for the
+	// monthly review job, which needs just the number of open findings.
+	countOnly bool
 }
 
 func (scope moneyCheckScope) startDay() string { return scope.start.Format(apiDateLayout) }
@@ -152,12 +156,14 @@ func buildMoneyCheck(scope moneyCheckScope) (MoneyCheckResponse, error) {
 		return MoneyCheckResponse{}, err
 	}
 
-	yearStart := time.Date(scope.start.Year(), time.January, 1, 0, 0, 0, 0, scope.location)
-	feesYTD, _, _, err := loadMoneyCheckFees(scope, yearStart, scope.end)
-	if err != nil {
-		return MoneyCheckResponse{}, err
+	if !scope.countOnly {
+		yearStart := time.Date(scope.start.Year(), time.January, 1, 0, 0, 0, 0, scope.location)
+		feesYTD, _, _, err := loadMoneyCheckFees(scope, yearStart, scope.end)
+		if err != nil {
+			return MoneyCheckResponse{}, err
+		}
+		response.FeesYTD = rupeesFloat(feesYTD)
 	}
-	response.FeesYTD = rupeesFloat(feesYTD)
 
 	var decisions []models.MoneyCheckDecision
 	if err := database.DB.Where("user_id = ?", scope.userID).Find(&decisions).Error; err != nil {
@@ -266,6 +272,7 @@ func countOpenMoneyCheckFindings(userID uint, month string, location *time.Locat
 	if err != nil {
 		return 0, err
 	}
+	scope.countOnly = true
 	check, err := buildMoneyCheck(scope)
 	if err != nil {
 		return 0, err
@@ -294,29 +301,41 @@ func checkMoneyDuplicates(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 	}
 	used := map[uint]bool{}
 	findings := []MoneyCheckFinding{}
+	// A habit is not a double entry: the canteen lunch at ₹120 every working
+	// day, the auto there and back. A name and amount seen three or more
+	// times in the month is never paired.
+	habit := map[string]int{}
+	habitKey := func(entry models.Entry) string {
+		return moneyCheckLabelKey(entry) + "|" + strconv.FormatInt(roundedRupees(entry.Amount), 10)
+	}
+	for _, entry := range entries {
+		habit[habitKey(entry)]++
+	}
 	pair := func(first, second models.Entry, sameDay bool) {
 		used[first.ID], used[second.ID] = true, true
 		findings = append(findings, duplicateFinding(first, second, sameDay, scope.now))
 	}
 
-	// Same day, same amount to the rupee.
+	// Same day, same amount to the rupee, and the same name or merchant: a
+	// maid and a cook both paid ₹2,000 on the 1st are two payments.
 	for i := range entries {
-		if used[entries[i].ID] || entries[i].Amount < moneyCheckMinDuplicate {
+		if used[entries[i].ID] || entries[i].Amount < moneyCheckMinDuplicate || habit[habitKey(entries[i])] >= 3 {
 			continue
 		}
 		for j := i + 1; j < len(entries); j++ {
 			if entries[j].Date != entries[i].Date {
 				break
 			}
-			if !used[entries[j].ID] && roundedRupees(entries[j].Amount) == roundedRupees(entries[i].Amount) {
+			if !used[entries[j].ID] && roundedRupees(entries[j].Amount) == roundedRupees(entries[i].Amount) &&
+				entriesLookAlike(entries[i], entries[j]) {
 				pair(entries[i], entries[j], true)
 				break
 			}
 		}
 	}
-	// Back-to-back days, when the name, merchant or account also matches.
+	// Back-to-back days, when the name or merchant also matches.
 	for i := range entries {
-		if used[entries[i].ID] || entries[i].Amount < moneyCheckMinDuplicate {
+		if used[entries[i].ID] || entries[i].Amount < moneyCheckMinDuplicate || habit[habitKey(entries[i])] >= 3 {
 			continue
 		}
 		day, err := time.Parse(apiDateLayout, entries[i].Date)
@@ -345,10 +364,16 @@ func entriesLookAlike(a, b models.Entry) bool {
 		x, y = normalizeRecurringKeyPart(x), normalizeRecurringKeyPart(y)
 		return x != "" && x == y
 	}
-	if same(a.Title, b.Title) || same(a.Merchant, b.Merchant) {
-		return true
+	// Not the account alone: most people pay everything from one UPI account.
+	return same(a.Title, b.Title) || same(a.Merchant, b.Merchant)
+}
+
+// moneyCheckLabelKey is what an entry is called, for spotting habits.
+func moneyCheckLabelKey(entry models.Entry) string {
+	if merchant := normalizeRecurringKeyPart(entry.Merchant); merchant != "" {
+		return merchant
 	}
-	return a.AccountID != nil && b.AccountID != nil && *a.AccountID == *b.AccountID
+	return normalizeRecurringKeyPart(entry.Title)
 }
 
 func duplicateFinding(first, second models.Entry, sameDay bool, now time.Time) MoneyCheckFinding {
@@ -403,7 +428,7 @@ func isLoggedFeeEntry(entry models.Entry) bool {
 		return kind == lineKindFee || kind == lineKindInterest
 	}
 	text := entry.Title + " " + entry.Merchant + " " + entry.Notes
-	return hasFeeMarker(text, interestWords) || hasFeeMarker(text, loggedFeeWords)
+	return hasFeeMarker(text, loggedInterestWords) || hasFeeMarker(text, loggedFeeWords)
 }
 
 // loadMoneyCheckFees totals fees and interest from start to end (both
@@ -533,7 +558,7 @@ func checkMoneyFees(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 		Severity: "warning",
 		Title:    fmt.Sprintf("%s in fees and interest", rupeesForCopy(total)),
 		Body:     body,
-		Why:      "Entries that mention a fee, penalty, GST or interest, plus interest and fees on your saved card EMIs, loans and cards. " + moneyCheckBasedOn,
+		Why:      "Entries that name a fee you paid (late, convenience, processing, annual and the like), a penalty or interest charged, plus interest and fees on your saved card EMIs, loans and cards. " + moneyCheckBasedOn,
 		Amount:   rupeesFloat(total),
 		EntryIDs: entryIDs,
 		Action:   map[string]any{"type": "review_entries"},
@@ -576,7 +601,15 @@ func checkMoneyPlanRises(scope moneyCheckScope) ([]MoneyCheckFinding, error) {
 		Where("subscription_occurrences.user_id = ? AND subscriptions.user_id = ? AND entries.user_id = ?", scope.userID, scope.userID, scope.userID).
 		Where("subscription_occurrences.status = ?", subscriptionOccurrenceConfirmed).
 		Where("subscription_occurrences.due_date >= ? AND subscription_occurrences.due_date <= ?", scope.startDay(), scope.endDay()).
-		Where("subscriptions.status IN ? AND subscriptions.kind <> ?", []string{subscriptionStatusActive, subscriptionStatusPaused}, "investment").
+		Where("subscriptions.status IN ?", []string{subscriptionStatusActive, subscriptionStatusPaused}).
+		// Only bills and subscriptions can "go up": a salary rise is good
+		// news, an SIP is not a price, and a loan EMI that changed is a
+		// prepayment or a rate reset, which "update plan" would get wrong.
+		Where("subscriptions.kind NOT IN ?", []string{recurringKindIncome, recurringKindInvestment, recurringKindLoan}).
+		Where("LOWER(entries.type) = ?", "expense").
+		// Card bill payments, set-asides, friends' EMIs and investments are
+		// not prices either (see spendingRollupClause).
+		Where("COALESCE(entries.purpose_type, '') NOT IN ?", []string{cardPaymentPurposeType, friendEMIPurposeType, savingsPurposeType, "investment"}).
 		Order("subscription_occurrences.due_date asc").
 		Scan(&rows).Error; err != nil {
 		return nil, err
@@ -828,6 +861,9 @@ func missingBillFinding(scope moneyCheckScope, group *recurringGroup) (MoneyChec
 				"mode":       last.Mode,
 				"account_id": accountID,
 				"merchant":   last.Merchant,
+				// The day it was due, so the bill lands in the month it was
+				// missing from rather than in the month it was noticed.
+				"date": expected.Format(apiDateLayout),
 			},
 		},
 	}, true
@@ -1000,6 +1036,40 @@ type moneyCheckDecisionInput struct {
 	Decision    string `json:"decision"`
 	SnoozeUntil string `json:"snooze_until"`
 	Apply       bool   `json:"apply"`
+	// The finding as the app showed it, and its month. Stored for "Done this
+	// month" so a fix that makes the finding disappear (a deleted duplicate,
+	// a logged bill) still shows as done. Optional: without it the server
+	// looks the finding up itself.
+	Month   string          `json:"month"`
+	Finding json.RawMessage `json:"finding"`
+}
+
+// maxMoneyCheckSnapshotBytes bounds a client snapshot: a finding is a few
+// hundred bytes.
+const maxMoneyCheckSnapshotBytes = 4096
+
+// clientMoneyCheckSnapshot accepts the app's copy of the finding when it is
+// for this key and a closed month, else nil.
+func clientMoneyCheckSnapshot(input moneyCheckDecisionInput, key string, now time.Time) (string, *string) {
+	month := strings.TrimSpace(input.Month)
+	if len(input.Finding) == 0 || len(input.Finding) > maxMoneyCheckSnapshotBytes {
+		return "", nil
+	}
+	start, err := time.ParseInLocation("2006-01", month, now.Location())
+	if err != nil || !monthHasEnded(dashboardRange{Start: start}, now) {
+		return "", nil
+	}
+	var finding MoneyCheckFinding
+	if err := json.Unmarshal(input.Finding, &finding); err != nil || finding.Key != key {
+		return "", nil
+	}
+	finding.Decision = ""
+	encoded, err := json.Marshal(finding)
+	if err != nil {
+		return "", nil
+	}
+	text := string(encoded)
+	return month, &text
 }
 
 // parsePlanRiseKey reads price:sub:<subscriptionId>:<newAmountRupees>.
@@ -1055,6 +1125,9 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 		day, err := time.Parse(apiDateLayout, strings.TrimSpace(input.SnoozeUntil))
 		if err != nil {
 			fields["snooze_until"] = "must use YYYY-MM-DD"
+		} else if day.Format(apiDateLayout) <= monthlyReviewNow().In(loadLocationOrIndia(c.Query("tz"), s.cfg.TZDefault)).Format(apiDateLayout) {
+			// A snooze that has already ended would do nothing.
+			fields["snooze_until"] = "must be after today"
 		} else {
 			value := day.Format(apiDateLayout)
 			snoozeUntil = &value
@@ -1083,15 +1156,11 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 	// The finding as it stands now, so "Done this month" can still show it
 	// once the fix has made it go away. Best effort: a decision is saved
 	// whether or not it is found.
-	month, snapshot := findMoneyCheckFinding(userID, key, location, now)
-
-	if input.Apply {
-		if err := database.DB.Model(&models.Subscription{}).
-			Where("id = ? AND user_id = ?", subscriptionID, userID).
-			Update("amount", newAmount).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_subscription"})
-			return
-		}
+	// The app's copy is preferred: it is what the user saw, and it saves
+	// re-running every check for up to four months.
+	month, snapshot := clientMoneyCheckSnapshot(input, key, now)
+	if snapshot == nil {
+		month, snapshot = findMoneyCheckFinding(userID, key, location, now)
 	}
 
 	row := models.MoneyCheckDecision{
@@ -1102,10 +1171,20 @@ func (s *Server) saveMoneyCheckDecision(c *gin.Context) {
 	if snapshot != nil {
 		columns = append(columns, "month", "finding")
 	}
-	if err := database.DB.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "user_id"}, {Name: "finding_key"}},
-		DoUpdates: clause.AssignmentColumns(columns),
-	}).Create(&row).Error; err != nil {
+	// The new price and the decision land together or not at all.
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if input.Apply {
+			if err := tx.Model(&models.Subscription{}).
+				Where("id = ? AND user_id = ?", subscriptionID, userID).
+				Update("amount", newAmount).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "user_id"}, {Name: "finding_key"}},
+			DoUpdates: clause.AssignmentColumns(columns),
+		}).Create(&row).Error
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_money_check_decision"})
 		return
 	}

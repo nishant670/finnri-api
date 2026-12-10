@@ -4287,7 +4287,7 @@ components:
           description: >-
             type is resolve_duplicate, review_entries, update_plan
             (subscription_id, new_amount, old_amount), open_history (merchant),
-            log_missing (prefill: title, amount, category, mode, account_id,
+            log_missing (prefill: title, amount, category, mode, account_id, date (YYYY-MM-DD, when it was due),
             merchant), open_entry (entry_id) or remind_friend (friend_id,
             friend_name).
           additionalProperties: true

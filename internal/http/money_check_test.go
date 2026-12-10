@@ -97,11 +97,11 @@ func TestMoneyCheckDuplicates(t *testing.T) {
 		{"same day same amount", func(t *testing.T, u uint) []models.Entry {
 			return []models.Entry{
 				mcEntry(t, u, "2026-11-03", "Swiggy", 486, withMerchant("Swiggy")),
-				mcEntry(t, u, "2026-11-03", "Dinner", 486),
+				mcEntry(t, u, "2026-11-03", "Dinner", 486, withMerchant("swiggy")),
 			}
 		}, 1},
 		{"rounded to the rupee", func(t *testing.T, u uint) []models.Entry {
-			return []models.Entry{mcEntry(t, u, "2026-11-03", "A", 486.20), mcEntry(t, u, "2026-11-03", "B", 486.40)}
+			return []models.Entry{mcEntry(t, u, "2026-11-03", "Groceries", 486.20), mcEntry(t, u, "2026-11-03", "Groceries", 486.40)}
 		}, 1},
 		{"under ₹100 is noise", func(t *testing.T, u uint) []models.Entry {
 			return []models.Entry{mcEntry(t, u, "2026-11-03", "Chai", 80), mcEntry(t, u, "2026-11-03", "Chai", 80)}
@@ -133,11 +133,15 @@ func TestMoneyCheckDuplicates(t *testing.T) {
 				mcEntry(t, u, "2026-11-03", "Phone EMI", 2500, withPurpose(friendEMIPurposeType)),
 			}
 		}, 0},
-		{"three of a kind make one pair", func(t *testing.T, u uint) []models.Entry {
+		{"a habit is not a double entry", func(t *testing.T, u uint) []models.Entry {
 			return []models.Entry{
-				mcEntry(t, u, "2026-11-05", "Auto", 150), mcEntry(t, u, "2026-11-05", "Auto", 150), mcEntry(t, u, "2026-11-05", "Auto", 150),
+				mcEntry(t, u, "2026-11-05", "Canteen lunch", 120), mcEntry(t, u, "2026-11-06", "Canteen lunch", 120),
+				mcEntry(t, u, "2026-11-07", "Canteen lunch", 120), mcEntry(t, u, "2026-11-07", "Canteen lunch", 120),
 			}
-		}, 1},
+		}, 0},
+		{"two people paid the same on one day", func(t *testing.T, u uint) []models.Entry {
+			return []models.Entry{mcEntry(t, u, "2026-11-01", "Maid", 2000), mcEntry(t, u, "2026-11-01", "Cook", 2000)}
+		}, 0},
 		{"another month is not this one", func(t *testing.T, u uint) []models.Entry {
 			return []models.Entry{mcEntry(t, u, "2026-10-03", "A", 500), mcEntry(t, u, "2026-10-03", "B", 500)}
 		}, 0},
@@ -428,7 +432,7 @@ func TestMoneyCheckMissingBills(t *testing.T) {
 			prefill, _ := f.Action["prefill"].(map[string]any)
 			if f.Key != "missing:airtel|bills:2026-11" || f.Action["type"] != "log_missing" || prefill["amount"] != 799.0 ||
 				prefill["category"] != "Bills" || prefill["mode"] != "Card" || prefill["merchant"] != "Airtel" ||
-				prefill["title"] != "Airtel broadband" || prefill["account_id"] != nil ||
+				prefill["title"] != "Airtel broadband" || prefill["account_id"] != nil || prefill["date"] == nil ||
 				f.Title != "Airtel not logged in November?" {
 				t.Fatalf("finding = %+v", f)
 			}
@@ -610,9 +614,13 @@ func TestMoneyCheckEndpointAndDecisions(t *testing.T) {
 	if updated.Amount != mcRupees(649) {
 		t.Fatalf("plan amount = %v", updated.Amount)
 	}
-	// Snoozed until a day already gone: back in the list.
+	// A snooze into the past is refused; one that has since ended puts the
+	// finding back in the list.
 	performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/money-check/decisions", token,
-		map[string]any{"key": "fee:2026-11", "decision": "snoozed", "snooze_until": "2026-12-01"}, http.StatusOK)
+		map[string]any{"key": "fee:2026-11", "decision": "snoozed", "snooze_until": "2026-12-01"}, http.StatusUnprocessableEntity)
+	performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/money-check/decisions", token,
+		map[string]any{"key": "fee:2026-11", "decision": "snoozed", "snooze_until": "2027-01-01"}, http.StatusOK)
+	database.DB.Model(&models.MoneyCheckDecision{}).Where("finding_key = ?", "fee:2026-11").Update("snooze_until", "2026-12-01")
 
 	check = performJSONRequest[MoneyCheckResponse](t, router, http.MethodGet, "/v1/money-check?month=2026-11", token, nil, http.StatusOK)
 	if strings.Join(mcKeys(check.Findings), ",") != "fee:2026-11" {
@@ -655,12 +663,12 @@ func TestMonthlyReviewCopyMentionsMoneyCheck(t *testing.T) {
 		t.Fatalf("no findings, no clause: %q", body)
 	}
 	review.MoneyCheckOpen = 1
-	if _, body := monthlyReviewCopy(review); body != "₹450 across 1 transaction. And 1 thing worth a look." {
+	if _, body := monthlyReviewCopy(review); body != "₹450 across 1 transaction. Your money check found 1 thing worth a look." {
 		t.Fatalf("one: %q", body)
 	}
 	review.MoneyCheckOpen = 3
 	review.Summary.TotalSetAside = 2000
-	if _, body := monthlyReviewCopy(review); body != "₹450 across 1 transaction. You set aside ₹2,000 for your goals. And 3 things worth a look." {
+	if _, body := monthlyReviewCopy(review); body != "₹450 across 1 transaction. You set aside ₹2,000 for your goals. Your money check found 3 things worth a look." {
 		t.Fatalf("three: %q", body)
 	}
 }
@@ -672,8 +680,8 @@ func TestMonthlyReviewPushCountsOpenFindings(t *testing.T) {
 	for day := 1; day <= 6; day++ {
 		mcEntry(t, user.ID, fmt.Sprintf("2026-11-%02d", day+10), fmt.Sprintf("Spend %d", day), float64(200+day*37))
 	}
-	mcEntry(t, user.ID, "2026-11-03", "A", 486)
-	mcEntry(t, user.ID, "2026-11-03", "B", 486)
+	mcEntry(t, user.ID, "2026-11-03", "Groceries", 486)
+	mcEntry(t, user.ID, "2026-11-03", "Groceries", 486)
 	dateRange, err := monthlyReviewRange("2026-11", indiaLocation())
 	if err != nil {
 		t.Fatal(err)
@@ -686,7 +694,7 @@ func TestMonthlyReviewPushCountsOpenFindings(t *testing.T) {
 	if err := database.DB.Where("user_id = ? AND type = ?", user.ID, monthlyReviewNotificationType).First(&notification).Error; err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(notification.Body, " And 1 thing worth a look.") {
+	if !strings.HasSuffix(notification.Body, " Your money check found 1 thing worth a look.") {
 		t.Fatalf("body = %q", notification.Body)
 	}
 }
@@ -699,7 +707,10 @@ func TestLoggedFeeWordsAreWholeWords(t *testing.T) {
 		"Late fee":            true,
 		"Cheque bounce":       true,
 		"Min balance penalty": true,
-		"Loan interest":       true,
+		"Loan interest":       false,
+		"Zero interest EMI":   false,
+		"Interest charged":    true,
+		"Bounce scooter":      false,
 		"GST":                 false,
 		"School fees":         false,
 		"Convenience fee":     true,
@@ -710,5 +721,35 @@ func TestLoggedFeeWordsAreWholeWords(t *testing.T) {
 		if got := isLoggedFeeEntry(entry); got != want {
 			t.Errorf("%q: got %v, want %v", text, got, want)
 		}
+	}
+}
+
+// A salary that went up, a card bill, a loan EMI and an SIP are not prices.
+func TestMoneyCheckPlanRisesSkipWhatIsNotAPrice(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(subscription *models.Subscription, entry *models.Entry)
+	}{
+		{"salary rise", func(s *models.Subscription, e *models.Entry) { s.Kind = recurringKindIncome; e.Type = "income" }},
+		{"card bill payment", func(_ *models.Subscription, e *models.Entry) { e.PurposeType = cardPaymentPurposeType }},
+		{"loan EMI prepayment", func(s *models.Subscription, _ *models.Entry) { s.Kind = recurringKindLoan }},
+		{"SIP stepped up", func(s *models.Subscription, _ *models.Entry) { s.Kind = recurringKindInvestment }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useSmokeDatabase(t)
+			user := moneyCheckTestUser(t)
+			subscription := mcSubscriptionWithPayment(t, user.ID, 80000, 85000, subscriptionOccurrenceConfirmed)
+			var occurrence models.SubscriptionOccurrence
+			database.DB.Where("subscription_id = ?", subscription.ID).First(&occurrence)
+			var entry models.Entry
+			database.DB.First(&entry, occurrence.EntryID)
+			tc.setup(&subscription, &entry)
+			database.DB.Save(&subscription)
+			database.DB.Save(&entry)
+			if findings := mcFindings(t, user.ID, checkMoneyPlanRises); len(findings) != 0 {
+				t.Fatalf("flagged as a price rise: %+v", findings)
+			}
+		})
 	}
 }

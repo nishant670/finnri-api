@@ -35,8 +35,20 @@ var loggedFeeWords = []string{
 	"PROCESSING FEE", "PROCESSING FEES", "ANNUAL FEE", "ANNUAL FEES", "JOINING FEE", "RENEWAL FEE",
 	"CANCELLATION FEE", "CANCELLATION CHARGE", "FORECLOSURE CHARGE", "FORECLOSURE CHARGES",
 	"ATM FEE", "ATM FEES", "ATM CHARGE", "ATM CHARGES", "SURCHARGE", "FUEL SURCHARGE",
-	"PENALTY", "TRAFFIC FINE", "PARKING FINE", "CHALLAN", "BOUNCE", "BOUNCED", "BOUNCE CHARGE",
+	// Not a bare BOUNCE: Bounce is also a scooter rental.
+	"PENALTY", "TRAFFIC FINE", "PARKING FINE", "CHALLAN", "BOUNCED", "BOUNCE CHARGE", "BOUNCE CHARGES",
+	"CHEQUE BOUNCE", "ECS BOUNCE", "EMI BOUNCE",
 	"MIN BALANCE", "MINIMUM BALANCE", "NON MAINTENANCE", "MARKUP", "FOREX MARKUP",
+}
+
+// loggedInterestWords mark interest charged in an entry the user wrote. A
+// bare INTEREST is everywhere in ordinary notes ("No cost EMI, zero
+// interest", "Home loan EMI, interest 8.5%"), so only interest that was
+// charged counts. Loan and card EMI payments are left out by their tag, and
+// their interest comes from the schedules instead.
+var loggedInterestWords = []string{
+	"INTEREST CHARGED", "INTEREST CHARGE", "INTEREST CHARGES", "LATE INTEREST", "OVERDUE INTEREST",
+	"PENAL INTEREST", "FINANCE CHARGE", "FINANCE CHARGES", "FIN CHARGE", "FIN CHARGES",
 }
 
 // descriptionWords splits a bank description into upper-case words. Markers
