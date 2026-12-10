@@ -11,7 +11,7 @@ import (
 	"finnri/internal/models"
 )
 
-// On real PostgreSQL (TEST_POSTGRES_DSN): migration 0092's column, CHECK and
+// On real PostgreSQL (TEST_POSTGRES_DSN): migration 0093's column, CHECK and
 // foreign key apply, the handlers' writes satisfy them, and the database
 // itself refuses what the handlers refuse. SQLite applies none of these.
 func TestPostgresAccountLinkSchemaAndFlow(t *testing.T) {

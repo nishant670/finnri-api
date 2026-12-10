@@ -1,5 +1,7 @@
 -- Linked ways to pay, and one default per payment method.
 --
+-- Numbered 0093: 0092 is taken by the savings-goals work in progress.
+--
 -- linked_account_id: the bank account a debit card or UPI account pays from.
 -- Before this every account was its own pot. A user's ICICI bank account and
 -- its debit card each carried the same balance and Money added them together
