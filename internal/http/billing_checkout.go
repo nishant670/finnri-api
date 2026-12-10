@@ -120,7 +120,7 @@ func (s *Server) createBillingCheckout(c *gin.Context) {
 
 	plan, found, err := s.findPublicBillingPlan(planCode)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"}, "failed_load_billing_plan", err)
 		return
 	}
 	if !found {
@@ -150,7 +150,7 @@ func (s *Server) createBillingCheckout(c *gin.Context) {
 
 	unlock, err := lockCheckoutFor(c.Request.Context(), user.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_lock_checkout"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_lock_checkout"}, "failed_lock_checkout", err)
 		return
 	}
 	defer unlock()
@@ -162,13 +162,13 @@ func (s *Server) createBillingCheckout(c *gin.Context) {
 	if launchOfferApplies(plan.BillingInterval) {
 		offer, err := s.currentLaunchOfferFor(time.Now(), user.ID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"}, "failed_load_launch_offer", err)
 			return
 		}
 		if offer.Active {
 			used, err := userHasUsedLaunchOffer(user.ID)
 			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"})
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_launch_offer"}, "failed_load_launch_offer", err)
 				return
 			}
 			if !used {
@@ -189,12 +189,12 @@ func (s *Server) createBillingCheckout(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "plan_not_seeded", "plan_code": plan.Code})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"}, "failed_load_billing_plan", err)
 		return
 	}
 
 	if existing, ok, err := reusableCheckoutOrder(user.ID, planModel.ID, amountMinor, time.Now().UTC()); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_payment"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_payment"}, "failed_load_payment", err)
 		return
 	} else if ok {
 		c.JSON(http.StatusOK, s.checkoutResponse(existing, plan))
@@ -244,7 +244,7 @@ func (s *Server) createBillingCheckout(c *gin.Context) {
 		// arrive at a webhook with nothing to match, and the person would be
 		// charged with no subscription to show for it.
 		log.Printf("[ERROR] billing checkout could not record order user=%d order=%s: %v", user.ID, order.ID, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_payment"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_payment"}, "failed_create_payment", err)
 		return
 	}
 
@@ -286,7 +286,7 @@ func (s *Server) getBillingCheckoutOrder(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_payment"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_payment"}, "failed_load_payment", err)
 		return
 	}
 
@@ -300,7 +300,7 @@ func (s *Server) getBillingCheckoutOrder(c *gin.Context) {
 
 	var plan models.Plan
 	if err := database.DB.First(&plan, payment.PlanID).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"}, "failed_load_billing_plan", err)
 		return
 	}
 

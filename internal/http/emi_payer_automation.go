@@ -11,6 +11,7 @@ import (
 
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 /*
@@ -143,7 +144,7 @@ func emiGroupActionURL(groupID uint) string {
 func startEMIPayerAutomation(jobs *backgroundJobs) {
 	jobs.start("emi_payer_reminders", time.Minute, func() {
 		if _, err := syncEMIPayerReminders(time.Now()); err != nil {
-			log.Printf("emi payer reminder sync failed: %v", err)
+			monitoring.ReportFailure("emi_payer_reminders", err)
 		}
 	})
 }

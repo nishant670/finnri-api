@@ -76,7 +76,7 @@ func (s *Server) listAdminFeedback(c *gin.Context) {
 	_ = query.Count(&total).Error
 	var rows []models.Feedback
 	if err := query.Preload("User").Order("created_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_feedback"})
+		fail(c, 500, gin.H{"error": "failed_list_feedback"}, "failed_list_feedback", err)
 		return
 	}
 	items := make([]gin.H, 0, len(rows))
@@ -89,7 +89,7 @@ func (s *Server) listAdminFeedback(c *gin.Context) {
 func (s *Server) getAdminFeedbackStats(c *gin.Context) {
 	var rows []models.Feedback
 	if err := database.DB.Find(&rows).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_feedback_stats"})
+		fail(c, 500, gin.H{"error": "failed_load_feedback_stats"}, "failed_load_feedback_stats", err)
 		return
 	}
 	byStatus := map[string]int{}

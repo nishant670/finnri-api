@@ -219,7 +219,7 @@ func (s *Server) respondParsedBatch(c *gin.Context, req batchParseRequest) {
 		req.reported,
 	)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "credit_finalization_failed"})
+		fail(c, 500, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return
 	}
 	var overCapValue any

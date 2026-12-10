@@ -240,7 +240,7 @@ func (s *Server) updateCardStatement(c *gin.Context) {
 		if err := database.DB.Model(&models.CardStatement{}).
 			Where("user_id = ? AND account_id = ? AND statement_date = ? AND id <> ?", userID, account.ID, newDate, statement.ID).
 			Count(&clash).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 			return
 		}
 		if clash > 0 {
@@ -250,7 +250,7 @@ func (s *Server) updateCardStatement(c *gin.Context) {
 		previous, prevErr := previousStatement(userID, account.ID, statement.ID, oldDate)
 		next, nextErr := nextStatement(userID, account.ID, statement.ID, oldDate)
 		if prevErr != nil || nextErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", nil)
 			return
 		}
 		if (previous.ID != 0 && newDate <= previous.StatementDate) || (next.ID != 0 && newDate >= next.StatementDate) {
@@ -261,7 +261,7 @@ func (s *Server) updateCardStatement(c *gin.Context) {
 
 	cycleStart, cycleEnd, err := cardStatementCycle(userID, account.ID, statement.ID, statementDate, account.StatementDay)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 		return
 	}
 	dueDate := input.DueDate
@@ -296,7 +296,7 @@ func (s *Server) updateCardStatement(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "statement_date_taken"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 		return
 	}
 	retileNextStatement(account, statement.ID, newDate)

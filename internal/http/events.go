@@ -169,7 +169,7 @@ func loadOwnedEvent(c *gin.Context, userID uint) (models.Event, bool) {
 		return event, false
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_event"}, "failed_load_event", err)
 		return event, false
 	}
 	return event, true
@@ -182,7 +182,7 @@ func (s *Server) listEvents(c *gin.Context) {
 	if err := database.DB.Where("user_id = ?", userID).
 		Order("created_at desc, id desc").
 		Find(&events).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_events"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_events"}, "failed_list_events", err)
 		return
 	}
 
@@ -190,7 +190,7 @@ func (s *Server) listEvents(c *gin.Context) {
 	if err := database.DB.Select("id", "amount", "event_id").
 		Where("user_id = ? AND event_id IS NOT NULL", userID).
 		Find(&entries).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_events"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_events"}, "failed_list_events", err)
 		return
 	}
 	var bills []models.SplitBill
@@ -200,7 +200,7 @@ func (s *Server) listEvents(c *gin.Context) {
 		if err := database.DB.Preload("Participants").
 			Where("user_id = ? AND entry_id IN (?)", userID, eventEntryIDs).
 			Find(&bills).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_events"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_events"}, "failed_list_events", err)
 			return
 		}
 	}
@@ -249,7 +249,7 @@ func (s *Server) createEvent(c *gin.Context) {
 
 	var count int64
 	if err := database.DB.Model(&models.Event{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_event"}, "failed_create_event", err)
 		return
 	}
 	if count >= maxEventsPerUser {
@@ -263,7 +263,7 @@ func (s *Server) createEvent(c *gin.Context) {
 	event := models.Event{UserID: userID}
 	input.apply(&event)
 	if err := database.DB.Create(&event).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_event"}, "failed_create_event", err)
 		return
 	}
 	c.JSON(http.StatusCreated, EventResponse{Event: event, Summary: emptyEventSummary(event)})
@@ -277,7 +277,7 @@ func (s *Server) getEvent(c *gin.Context) {
 	}
 	summary, err := summarizeEvent(database.DB, userID, event)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_event"}, "failed_load_event", err)
 		return
 	}
 	c.JSON(http.StatusOK, EventResponse{Event: event, Summary: summary})
@@ -302,12 +302,12 @@ func (s *Server) updateEvent(c *gin.Context) {
 
 	input.apply(&event)
 	if err := database.DB.Save(&event).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_event"}, "failed_update_event", err)
 		return
 	}
 	summary, err := summarizeEvent(database.DB, userID, event)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_event"}, "failed_load_event", err)
 		return
 	}
 	c.JSON(http.StatusOK, EventResponse{Event: event, Summary: summary})
@@ -335,7 +335,7 @@ func (s *Server) deleteEvent(c *gin.Context) {
 		unlinked = result.RowsAffected
 		return tx.Where("id = ? AND user_id = ?", event.ID, userID).Delete(&models.Event{}).Error
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_event"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_event"}, "failed_delete_event", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"unlinked": unlinked})
@@ -394,7 +394,7 @@ func (s *Server) addEventEntries(c *gin.Context) {
 	if err := database.DB.Select("id", "type", "purpose_type", "event_id").
 		Where("user_id = ? AND id IN ?", userID, ids).
 		Find(&entries).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_event_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_event_entries"}, "failed_update_event_entries", err)
 		return
 	}
 	found := make(map[uint]models.Entry, len(entries))
@@ -429,7 +429,7 @@ func (s *Server) addEventEntries(c *gin.Context) {
 		Where("user_id = ? AND id IN ?", userID, ids).
 		Update("event_id", event.ID)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_event_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_event_entries"}, "failed_update_event_entries", nil)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"added": len(ids), "moved": moved})
@@ -452,7 +452,7 @@ func (s *Server) removeEventEntries(c *gin.Context) {
 		Where("user_id = ? AND event_id = ? AND id IN ?", userID, event.ID, ids).
 		Update("event_id", nil)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_event_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_event_entries"}, "failed_update_event_entries", nil)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"removed": result.RowsAffected})

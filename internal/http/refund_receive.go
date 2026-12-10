@@ -170,7 +170,7 @@ func (s *Server) receiveRefund(c *gin.Context) {
 		var account models.Account
 		if err := database.DB.Where("user_id = ? AND id = ?", userID, *input.AccountID).First(&account).Error; err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"})
+				fail(c, http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 				return
 			}
 			fields["account_id"] = "must belong to the current user"
@@ -246,7 +246,7 @@ func (s *Server) receiveRefund(c *gin.Context) {
 		}})
 		return
 	case err != nil:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_receive_refund"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_receive_refund"}, "failed_receive_refund", nil)
 		return
 	}
 

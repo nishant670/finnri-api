@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+const (
+	UploadSweepOff    = "off"
+	UploadSweepReport = "report"
+	UploadSweepDelete = "delete"
+)
+
 type Config struct {
 	Port               string
 	AllowOrigins       string
@@ -62,7 +68,23 @@ type Config struct {
 	UploadRateLimitBurst int
 	MaxJSONKB            int64
 	MaxUploadMB          int64
-	MaxTranscriptChars   int
+	// Per-account limits on stored files. Zero means no limit.
+	UploadQuotaMB         int64
+	UploadQuotaFiles      int64
+	UploadDailyQuotaMB    int64
+	UploadDailyQuotaFiles int64
+	// UploadSweepMode is off, report or delete. Anything else is report: a
+	// file is only ever removed when the setting says delete.
+	UploadSweepMode      string
+	UploadSweepGraceDays int
+	// UploadSweepMaxDeletes is the most files a deleting sweep sets aside in any
+	// 24 hours, however many times the server restarts in them.
+	UploadSweepMaxDeletes int
+	// UploadSweepMaxSharePercent stops a deleting sweep that finds more than
+	// this share of the recorded files unused: that many at once is more likely
+	// a database that has lost its records than a volume full of rubbish.
+	UploadSweepMaxSharePercent int
+	MaxTranscriptChars         int
 	// MaxTranscriptCharsBatch replaces MaxTranscriptChars for multi=1
 	// requests: a spoken day of ten items runs to 800–1,500 characters.
 	MaxTranscriptCharsBatch int
@@ -153,6 +175,16 @@ func webBaseURL(raw string) string {
 		return ""
 	}
 	return value
+}
+
+// uploadSweepMode reads UPLOAD_SWEEP_MODE.
+func uploadSweepMode(value string) string {
+	switch mode := strings.ToLower(strings.TrimSpace(value)); mode {
+	case UploadSweepOff, UploadSweepDelete:
+		return mode
+	default:
+		return UploadSweepReport
+	}
 }
 
 func atoi(key string, def int) int {
@@ -258,6 +290,14 @@ func Load() *Config {
 		UploadRateLimitBurst:            atoi("UPLOAD_RATE_LIMIT_BURST", 12),
 		MaxJSONKB:                       int64(atoi("MAX_JSON_KB", 64)),
 		MaxUploadMB:                     int64(atoi("MAX_UPLOAD_MB", 15)),
+		UploadQuotaMB:                   atoi64("UPLOAD_QUOTA_MB", 500),
+		UploadQuotaFiles:                atoi64("UPLOAD_QUOTA_FILES", 2000),
+		UploadDailyQuotaMB:              atoi64("UPLOAD_DAILY_QUOTA_MB", 150),
+		UploadDailyQuotaFiles:           atoi64("UPLOAD_DAILY_QUOTA_FILES", 100),
+		UploadSweepMode:                 uploadSweepMode(getenv("UPLOAD_SWEEP_MODE", "")),
+		UploadSweepGraceDays:            atoi("UPLOAD_SWEEP_GRACE_DAYS", 30),
+		UploadSweepMaxDeletes:           atoi("UPLOAD_SWEEP_MAX_DELETES", 100),
+		UploadSweepMaxSharePercent:      atoi("UPLOAD_SWEEP_MAX_SHARE_PERCENT", 20),
 		MaxTranscriptChars:              atoi("MAX_TRANSCRIPT_CHARS", 1000),
 		MaxTranscriptCharsBatch:         atoi("MAX_TRANSCRIPT_CHARS_BATCH", 3000),
 		AIParseDisabled:                 atob("AI_PARSE_DISABLED", false),

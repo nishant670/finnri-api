@@ -74,7 +74,7 @@ func (s *Server) createAdminGiftPass(c *gin.Context) {
 	if err := database.DB.Where("code = ?", strings.TrimSpace(input.PlanCode)).First(&plan).Error; errors.Is(err, gorm.ErrRecordNotFound) {
 		fields["plan_code"] = "is not a known plan"
 	} else if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_billing_plan"}, "failed_load_billing_plan", err)
 		return
 	} else if period, ok = subscriptionPeriodFor(plan.BillingInterval); !ok {
 		fields["plan_code"] = "has no fixed period to gift"
@@ -89,7 +89,7 @@ func (s *Server) createAdminGiftPass(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user_not_found"})
 		return
 	} else if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_user"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_user"}, "failed_load_user", err)
 		return
 	}
 	if user.IsGuest {
@@ -104,10 +104,10 @@ func (s *Server) createAdminGiftPass(c *gin.Context) {
 	}
 	subscriptions, created, err := giftPassTo(user, plan, period, input.Periods, key, nil)
 	if errors.Is(err, errGiftPassCredits) {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_grant_gift_pass_credits"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_grant_gift_pass_credits"}, "failed_grant_gift_pass_credits", nil)
 		return
 	} else if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_gift_pass"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_gift_pass"}, "failed_create_gift_pass", err)
 		return
 	}
 
@@ -223,7 +223,7 @@ func (s *Server) revokeAdminGiftPass(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "paid_pass_queued_after", "message": "A paid pass is queued after this gift. Revoking it would leave a gap before the paid pass starts."})
 		return
 	case err != nil:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_revoke_gift_pass"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_revoke_gift_pass"}, "failed_revoke_gift_pass", nil)
 		return
 	}
 

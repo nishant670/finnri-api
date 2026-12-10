@@ -32,7 +32,7 @@ func (s *Server) ensureEntitlement(c *gin.Context, feature billing.FeatureCode) 
 		return false
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "entitlement_check_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "entitlement_check_failed"}, "entitlement_check_failed", err)
 		return false
 	}
 	if result.Allowed {

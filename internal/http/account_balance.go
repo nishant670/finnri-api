@@ -58,13 +58,13 @@ func (s *Server) setAccountBalance(c *gin.Context) {
 
 	opening, err := openingForCurrentBalance(userID, account.ID, *input.CurrentBalance)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"}, "failed_load_account_activity", err)
 		return
 	}
 	if err := database.DB.Model(&account).Updates(map[string]any{
 		"balance": opening, "balance_tracked": true,
 	}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_balance"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_balance"}, "failed_save_balance", err)
 		return
 	}
 	account.Balance = opening
@@ -76,7 +76,7 @@ func (s *Server) setAccountBalance(c *gin.Context) {
 	monthStart, monthEnd := monthToDateWindow(now)
 	totals, err := loadAccountLedgerTotals(userID, monthStart, monthEnd)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"}, "failed_load_account_activity", err)
 		return
 	}
 	// The answer has to match what the accounts list will say next, linked

@@ -121,14 +121,14 @@ func (s *Server) uploadCardStatementScreenshots(c *gin.Context) {
 		_, _ = creditService.FinalizeUsage(usageEvent.ID, billing.ProviderUsage{
 			Status: billing.UsageStatusFailedAfterProvider, ErrorCode: "failed_build_statement_diff", FinalCredits: statementReadNoCharge(), ResponseBytes: &responseBytes,
 		})
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_cycle_entries"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_cycle_entries"}, "failed_load_cycle_entries", err)
 		return
 	}
 
 	responseBytes := len(parsed)
 	credits, err := s.finalizeParseSuccess(creditService, usageEvent.ID, subject, action.Code, 0, responseBytes, 0, visionUsage)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return
 	}
 
