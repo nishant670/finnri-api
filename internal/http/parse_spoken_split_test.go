@@ -68,7 +68,9 @@ func TestFoldInstructionItemsKeepsRealPayments(t *testing.T) {
 		{"पचास is an amount", []map[string]any{item("Chai", 50, "चाय 50"), item("Auto", 50, "ऑटो पचास स्प्लिट कर दो")}, 2},
 		{"titled with the payment's own words", []map[string]any{item("Rent", 32500, "बत्तीस हज़ार पाँच सौ मंथली रेंट फॉर नोएडा होम"), item("Monthly Noida Rent Split", 32500, "स्प्लिट कर दो बूबू डुडू ग्रुप में")}, 1},
 		{"ke saath is not sixty", []map[string]any{item("Rent", 20000, "rent 20000"), item("Rent split", 20000, "Rahul ke saath split kar do")}, 1},
-		{"income is not folded into an expense", []map[string]any{item("Rent", 20000, "rent 20000"), {"type": "income", "title": "Ria", "amount": float64(20000), "source_text": "split it with Ria"}}, 2},
+		{"money back is not folded into an expense", []map[string]any{item("Rent", 20000, "rent 20000"), {"type": "income", "title": "Ria", "amount": float64(10000), "source_text": "and Ria paid me back her half, the split"}}, 2},
+		{"a split booked as income is folded", []map[string]any{item("Rent", 32500, "रेंट"), {"type": "income", "title": "From Bubu Dudu", "amount": float64(16250), "source_text": "स्प्लिट कर दो बूबू डुडू ग्रुप में पेड बाय कैश टुडे"}}, 1},
+		{"income said as income stays", []map[string]any{item("Rent", 20000, "rent 20000"), {"type": "income", "title": "Salary", "amount": float64(20000), "source_text": "salary credited"}}, 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
