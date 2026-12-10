@@ -99,6 +99,7 @@ func (s *Server) handleBillingWebhook(c *gin.Context) {
 	})
 	if err != nil {
 		if errors.Is(err, errWebhookDedupe) {
+			log.Printf("[ERROR] webhook dedupe failed event=%s: %v", eventID, err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "webhook_dedupe_failed"})
 			return
 		}
@@ -108,6 +109,7 @@ func (s *Server) handleBillingWebhook(c *gin.Context) {
 			Provider: payments.ProviderRazorpay, EventID: eventID, EventType: envelope.Event,
 			PayloadHash: hashHex, Status: models.WebhookStatusFailed, Detail: "processing failed",
 		}).Error
+		log.Printf("[ERROR] webhook processing failed event=%s type=%s: %v", eventID, envelope.Event, err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "webhook_processing_failed"})
 		return
 	}

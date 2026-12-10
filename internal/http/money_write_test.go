@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -221,8 +222,18 @@ func TestWebhookCreditGrantFailureRollsBackCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := captureBody(order.OrderID, "pay_retry", 14900)
-	if response := postWebhook(t, router, body, "evt_retry"); response.Code != 500 {
-		t.Fatalf("expected failed grant, got %d %s", response.Code, response.Body)
+	var logs bytes.Buffer
+	func() {
+		previous := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(previous)
+		if response := postWebhook(t, router, body, "evt_retry"); response.Code != 500 {
+			t.Fatalf("expected failed grant, got %d %s", response.Code, response.Body)
+		}
+	}()
+	const message = "[ERROR] webhook processing failed event=evt_retry type=payment.captured:"
+	if strings.Count(logs.String(), message) != 1 || !strings.Contains(logs.String(), "test grant insert failure") {
+		t.Fatalf("expected one processing failure log with event ID and cause, got %q", logs.String())
 	}
 	if payment := loadPayment(t, order.OrderID); payment.Status != models.PaymentStatusCreated {
 		t.Fatal("capture survived a rolled back credit grant")
