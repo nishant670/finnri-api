@@ -147,6 +147,18 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	// name, inviter display name, member count and expiry.
 	r.GET("/v1/split/invites/:token/preview", jsonRequestLimits(cfg), rateLimit(cfg, "split-invite-preview"), s.previewSplitGroupInvite)
 
+	// A friend's private link to what they owe (B5). Read by finnri.app's
+	// /settle page for someone without an account: it exposes one balance
+	// between two people, the recent shared expenses behind it and the
+	// owner's UPI ID for the Pay button, and stops working once settled.
+	// Two limits: per link (one link can't be hammered), and a coarse one per
+	// address that stops unknown tokens being sprayed at the database. It is
+	// generous because the web page's visitors share the web server's address.
+	splitShareLimit := splitShareTokenRateLimit()
+	splitShareAddressLimit := rateLimitAt(splitShareAddressRPS, splitShareAddressBurst, "split-share")
+	r.GET("/v1/split/share/:token", jsonRequestLimits(cfg), splitShareAddressLimit, splitShareLimit, s.getSplitSharePage)
+	r.POST("/v1/split/share/:token/paid", jsonRequestLimits(cfg), splitShareAddressLimit, splitShareLimit, s.claimSplitSharePayment)
+
 	// Release notes for the update card and "What's new". Public: the app
 	// checks for updates before sign-in, and guests update too.
 	appPublic := r.Group("/v1/app")
@@ -189,6 +201,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		admin.PUT("/plans/:code", requireAdminRole(models.AdminRoleOwner), s.updateAdminPlan)
 		admin.GET("/billing/lifetime-quotes", s.listLifetimeQuoteRequests)
 		admin.PATCH("/billing/lifetime-quotes/:id", requireAdminRole(models.AdminRoleSupport), s.updateLifetimeQuoteRequest)
+		admin.GET("/credit-requests", s.listAdminCreditRequests)
+		admin.POST("/credit-requests/:id/approve", requireAdminRole(models.AdminRoleSupport), s.approveAdminCreditRequest)
+		admin.POST("/credit-requests/:id/decline", requireAdminRole(models.AdminRoleSupport), s.declineAdminCreditRequest)
 		admin.GET("/ai/abuse-blocks", s.listAIAbuseBlocks)
 		admin.POST("/ai/abuse-blocks", requireAdminRole(models.AdminRoleSupport), s.createAIAbuseBlock)
 		admin.PATCH("/ai/abuse-blocks/:id", requireAdminRole(models.AdminRoleSupport), s.updateAIAbuseBlock)
@@ -252,11 +267,15 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/entries/:id", s.deleteEntry)
 		authorized.GET("/refundables", s.listRefundables)
 		authorized.PATCH("/refundables/:id", s.updateRefundStatus)
+		authorized.POST("/refundables/:id/receive", s.receiveRefund)
 		authorized.GET("/quick-prompts", s.listQuickPrompts)
 		authorized.POST("/quick-prompts", s.saveQuickPrompt)
 		authorized.PUT("/quick-prompts/:id", s.updateQuickPrompt)
 		authorized.DELETE("/quick-prompts/:id", s.deleteQuickPrompt)
 		authorized.PUT("/user", s.updateProfile)
+		authorized.PUT("/user/upi-id", s.updateUserUPIID)
+		authorized.PUT("/user/first-week", s.updateFirstWeekSetting)
+		authorized.GET("/first-week", s.getFirstWeek)
 		authorized.DELETE("/user", s.deleteUser)
 		authorized.POST("/auth/logout", s.authLogout)
 		authorized.POST("/auth/sessions/revoke-all", s.authRevokeAllSessions)
@@ -271,6 +290,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.GET("/billing/payments", s.listBillingPayments)
 		authorized.POST("/billing/checkout", s.createBillingCheckout)
 		authorized.POST("/billing/lifetime-quote/request", s.requestLifetimeQuote)
+		authorized.GET("/billing/credit-requests", s.listCreditRequests)
+		authorized.POST("/billing/credit-requests", s.createCreditRequest)
+		authorized.POST("/billing/credit-requests/:id/cancel", s.cancelCreditRequest)
 		authorized.GET("/ai/usage", s.listAIUsage)
 		authorized.GET("/ai/credits", s.getAICredits)
 
@@ -308,6 +330,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.GET("/emi-plans/:id", s.getCardEMIPlan)
 		authorized.POST("/emi-plans/:id/foreclose", s.forecloseCardEMIPlan)
 		authorized.DELETE("/emi-plans/:id", s.deleteCardEMIPlan)
+		// Friend's EMI, the owner's side: who pays this plan back.
+		authorized.PUT("/emi-plans/:id/payer", s.putEMIPlanPayer)
+		authorized.DELETE("/emi-plans/:id/payer", s.deleteEMIPlanPayer)
+		// One month of it. "received" and "nudged" are the owner's; "paid" is
+		// the friend's. Both payments are ordinary split settlements.
+		authorized.POST("/emi-payer-dues/:id/received", s.markEMIPayerDueReceived)
+		authorized.POST("/emi-payer-dues/:id/nudged", s.markEMIPayerDueNudged)
+		authorized.POST("/emi-payer-dues/:id/paid", s.markEMIPayerDuePaid)
 
 		// Insights
 		authorized.GET("/monthly-review", s.getMonthlyReview)
@@ -358,6 +388,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			invites.GET("/pending-invites", s.listPendingSplitGroupInvites)
 			invites.GET("/invites/:token", s.getSplitGroupInvite)
 			invites.POST("/invites/:token/accept", s.acceptSplitGroupInvite)
+			// Friend's EMI, the payer's side. Being asked to pay an EMI back
+			// is an invitation like the ones above, so it sits outside the
+			// split entitlement with them.
+			invites.GET("/emi-requests", s.listEMIRequests)
+			invites.GET("/emi-requests/:id", s.getEMIRequest)
+			invites.POST("/emi-requests/:id/accept", s.acceptEMIRequest)
+			invites.POST("/emi-requests/:id/decline", s.declineEMIRequest)
+			invites.POST("/emi-requests/:id/mute", s.muteEMIRequest)
 		}
 
 		// Split ledger
@@ -368,6 +406,11 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			split.PUT("/friends/:id", s.updateSplitFriend)
 			split.POST("/friends/:id/merge-into/:target", s.mergeSplitFriend)
 			split.DELETE("/friends/:id", s.archiveSplitFriend)
+			split.POST("/friends/:id/share-link", s.createSplitShareLink)
+			split.DELETE("/friends/:id/share-link", s.revokeSplitShareLink)
+			split.GET("/payment-claims", s.listSplitPaymentClaims)
+			split.POST("/payment-claims/:id/record", s.recordSplitPaymentClaim)
+			split.POST("/payment-claims/:id/dismiss", s.dismissSplitPaymentClaim)
 			split.POST("/groups", s.createSplitGroup)
 			split.GET("/groups", s.listSplitGroups)
 			split.PUT("/groups/:id", s.updateSplitGroup)
@@ -442,6 +485,8 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/user") ||
 		strings.HasPrefix(path, "/v1/insights") ||
 		strings.HasPrefix(path, "/v1/dashboard") ||
+		// The first-week state Home reads (B3).
+		strings.HasPrefix(path, "/v1/first-week") ||
 		// The dashboard hands the app recurring candidates, so the endpoints
 		// that answer for them belong to the same session-authenticated
 		// surface. Without this the static bearer gates them and every
@@ -468,6 +513,9 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/statements") ||
 		// Same for EMI plans addressed by their own id.
 		strings.HasPrefix(path, "/v1/emi-plans") ||
+		// One month of a friend's EMI: "/v1/emi-payer-dues/:id/paid" and its
+		// siblings are not under "/v1/emi-plans".
+		strings.HasPrefix(path, "/v1/emi-payer-dues") ||
 		strings.HasPrefix(path, "/v1/notifications") ||
 		strings.HasPrefix(path, "/v1/feedback") ||
 		// Usage events from the app's queue. "/v1/events" above is occasions.
@@ -751,6 +799,8 @@ func (s *Server) handleParse(c *gin.Context) {
 
 	if readAsBatch {
 		if items, isBatch := parsedBatchItems(parsedObj); isBatch {
+			// "Rent 32,500, split it in the flat group" is one payment, not two.
+			items = foldInstructionItems(items, transcript, knownNames)
 			if len(items) >= 2 {
 				overCap, _ := parsedObj["over_cap_text"].(string)
 				s.respondParsedBatch(c, batchParseRequest{
@@ -817,6 +867,7 @@ func (s *Server) handleParse(c *gin.Context) {
 		return
 	}
 
+	markSpokenSplit(parsedObj, transcript, knownNames)
 	normalizeParsedDraft(parsedObj, transcript)
 	dropUnstatedSubscription(parsedObj, transcript, knownNames)
 	resolveParsedEvent(parsedObj, knownEvents)
@@ -1266,6 +1317,13 @@ func (s *Server) saveEntry(c *gin.Context) {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 		return
 	}
+	// A transaction split into a plan's group would be an ordinary bill
+	// there, and that group holds one EMI and nothing else.
+	if input.Split != nil && refuseBillInEMIGroup(c, input.Split.GroupID) {
+		return
+	}
+	// Only the EMI billing step writes for_friend; a client cannot.
+	input.PurposeType = serverOwnedPurposeType("", input.PurposeType)
 	if input.EventID != nil {
 		if message, err := entryEventProblem(userID, *input.EventID, input.Type, input.PurposeType); err != nil {
 			c.JSON(500, gin.H{"error": "event_lookup_failed"})
@@ -1305,12 +1363,26 @@ func (s *Server) saveEntry(c *gin.Context) {
 	}
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if idempotencyKey != "" {
-			claim, err := claimEntryKey(tx, userID, idempotencyKey)
+			claim, existed, err := claimEntryKey(tx, userID, idempotencyKey)
 			if err != nil {
 				return err
 			}
 			if claim.Cancelled {
 				return errEntryKeyCancelled
+			}
+			if existed {
+				// Another create of this key finished first (the lookup
+				// below answers with it), or its entry was deleted since.
+				var saved int64
+				if err := tx.Model(&models.Entry{}).
+					Where("user_id = ? AND idempotency_key = ?", userID, idempotencyKey).
+					Count(&saved).Error; err != nil {
+					return err
+				}
+				if saved == 0 {
+					return errEntryKeyDeleted
+				}
+				return errEntryKeyReplayed
 			}
 		}
 		if err := tx.Create(&entry).Error; err != nil {
@@ -1320,6 +1392,10 @@ func (s *Server) saveEntry(c *gin.Context) {
 	}); err != nil {
 		if errors.Is(err, errEntryKeyCancelled) {
 			c.JSON(409, gin.H{"error": "entry_key_cancelled", "message": "This save was cancelled."})
+			return
+		}
+		if errors.Is(err, errEntryKeyDeleted) {
+			c.JSON(409, gin.H{"error": "entry_deleted", "message": "This transaction was saved and then deleted, so it wasn't saved again."})
 			return
 		}
 		if idempotencyKey != "" {
@@ -1559,7 +1635,15 @@ func (s *Server) updateEntry(c *gin.Context) {
 			return
 		}
 	}
-	if fields := validateEntryValues(amount, title, entryType, currency, source, mode, category, date); len(fields) > 0 {
+	// The source is checked only when the client sends one. An entry the
+	// server wrote (autopay's "recurring", a card statement's "statement")
+	// keeps its own source, which no client may send; checking the stored
+	// value refused every edit of such an entry, even a note (9 Dec).
+	sourceToCheck := ""
+	if input.Source != nil {
+		sourceToCheck = source
+	}
+	if fields := validateEntryValues(amount, title, entryType, currency, sourceToCheck, mode, category, date); len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 		return
 	}
@@ -1568,6 +1652,37 @@ func (s *Server) updateEntry(c *gin.Context) {
 	); len(fields) > 0 {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 		return
+	}
+	if entry.RefundEntryID != nil && (refundableAmount == nil || refundStatus == nil || *refundStatus != refundStatusReceived) {
+		// The money that came back is recorded as its own entry, and may have
+		// cut the split. Undo the refund first, or the two would disagree.
+		c.JSON(http.StatusConflict, gin.H{"error": "refund_recorded"})
+		return
+	}
+	// A refund shared with the split took its amount off the bill.
+	splitLimit := amount
+	if entry.RefundSplit != nil {
+		if amount <= entry.RefundSplit.Amount {
+			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{
+				"amount": "must stay above the refund shared with the split; undo the refund first",
+			}})
+			return
+		}
+		splitLimit = amount - entry.RefundSplit.Amount
+	}
+	if entry.RefundOfEntryID != nil && input.Amount != nil && *input.Amount != entry.Amount {
+		var refunded models.Entry
+		if err := ownedEntries(database.DB, userID).Where("id = ? AND refund_entry_id = ?", *entry.RefundOfEntryID, entry.ID).
+			Limit(1).Find(&refunded).Error; err != nil {
+			c.JSON(500, gin.H{"error": "failed_update_entry"})
+			return
+		}
+		if refunded.RefundSplit != nil {
+			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{
+				"amount": "this refund was shared with the split; undo it and record it again to change the amount",
+			}})
+			return
+		}
 	}
 	if input.Split.Set {
 		if input.Split.Value != nil && !s.ensureEntitlement(c, billing.FeatureSplitLedger) {
@@ -1585,8 +1700,13 @@ func (s *Server) updateEntry(c *gin.Context) {
 			for _, participant := range input.Split.Value.Participants {
 				totalShares += participant.ShareAmount
 			}
-			if totalShares > amount {
-				splitFields["split.participants"] = "shares must not exceed transaction amount"
+			// Split with the group: the server works out the shares.
+			if !input.Split.Value.SplitWithGroup && totalShares > splitLimit {
+				if splitLimit < amount {
+					splitFields["split.participants"] = "shares must not exceed the bill after the refund"
+				} else {
+					splitFields["split.participants"] = "shares must not exceed transaction amount"
+				}
 			}
 		}
 		if len(splitFields) > 0 {
@@ -1600,6 +1720,15 @@ func (s *Server) updateEntry(c *gin.Context) {
 			c.JSON(422, gin.H{"error": "invalid_entry", "fields": fields})
 			return
 		}
+		if input.Split.Value != nil && refuseBillInEMIGroup(c, input.Split.Value.GroupID) {
+			return
+		}
+	}
+	// for_friend is the server's own mark on a friend's EMI instalment: an
+	// edit can neither take it off such an entry nor put it on another one.
+	if input.PurposeType != nil {
+		kept := serverOwnedPurposeType(entry.PurposeType, *input.PurposeType)
+		input.PurposeType = &kept
 	}
 	purposeType := entry.PurposeType
 	if input.PurposeType != nil {
@@ -1669,6 +1798,7 @@ func (s *Server) updateEntry(c *gin.Context) {
 	entry.RefundableAmount = refundableAmount
 	entry.RefundExpectedOn = refundExpectedOn
 	entry.RefundReminderAt = refundReminderAt
+	refundStatusChanged := !sameOptionalString(entry.RefundStatus, refundStatus)
 	entry.RefundStatus = refundStatus
 	if input.Tags != nil {
 		entry.Tags = *input.Tags
@@ -1696,8 +1826,21 @@ func (s *Server) updateEntry(c *gin.Context) {
 	}
 
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(&entry).Error; err != nil {
+		// The refund link is written only by receive and undo; an edit read
+		// before them must not put an old link back.
+		if err := tx.Omit("refund_entry_id", "refund_of_entry_id", "refund_split", "refund_resolved_at").
+			Save(&entry).Error; err != nil {
 			return err
+		}
+		if refundStatusChanged {
+			var resolvedAt any
+			if refundStatus != nil && *refundStatus != refundStatusPending {
+				resolvedAt = time.Now()
+			}
+			if err := tx.Model(&models.Entry{}).Where("id = ?", entry.ID).
+				Update("refund_resolved_at", resolvedAt).Error; err != nil {
+				return err
+			}
 		}
 		if input.Split.Set {
 			return replaceEntrySplitBill(tx, userID, entry, input.Split.Value)
@@ -1725,6 +1868,24 @@ func userOwnsAccount(userID, accountID uint) (bool, error) {
 	return count == 1, err
 }
 
+// serverOwnedPurposeType settles what purpose an entry is saved with when a
+// client sends one.
+//
+// for_friend marks a card instalment a friend is paying back, and it is what
+// keeps that instalment out of every spending total. It is written by the EMI
+// billing step and by nothing else: an entry that carries it keeps it whatever
+// an edit sends (the app's form posts a purpose with every save), and an entry
+// that does not carry it cannot be given it.
+func serverOwnedPurposeType(stored, requested string) string {
+	if strings.EqualFold(strings.TrimSpace(stored), friendEMIPurposeType) {
+		return friendEMIPurposeType
+	}
+	if strings.EqualFold(strings.TrimSpace(requested), friendEMIPurposeType) {
+		return stored
+	}
+	return requested
+}
+
 func ownedEntries(db *gorm.DB, userID uint) *gorm.DB {
 	return db.Where("user_id = ?", userID)
 }
@@ -1732,6 +1893,18 @@ func ownedEntries(db *gorm.DB, userID uint) *gorm.DB {
 // deleteEntryDependents clears what exists only because of an entry, ahead of
 // deleting it.
 func deleteEntryDependents(tx *gorm.DB, userID, entryID uint) error {
+	// A refund's entry going means the money is not back yet: reopen the
+	// expense it refunded and give the split its shares back.
+	var entry models.Entry
+	if err := ownedEntries(tx, userID).Where("id = ? AND refund_of_entry_id IS NOT NULL", entryID).
+		Limit(1).Find(&entry).Error; err != nil {
+		return err
+	}
+	if entry.ID != 0 {
+		if err := reopenRefundOf(tx, userID, entry); err != nil {
+			return err
+		}
+	}
 	if err := deleteEntrySplitBills(tx, userID, entryID); err != nil {
 		return err
 	}
@@ -2124,6 +2297,7 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{model: &models.DailyCreditUsage{}, name: "daily credit usage", hasGuestDevice: true},
 			{model: &models.AIAbuseBlock{}, name: "ai abuse blocks", hasGuestDevice: true},
 			{model: &models.LifetimeQuoteRequest{}, name: "lifetime quote requests"},
+			{model: &models.CreditRequest{}, name: "credit requests"},
 			{model: &models.CreditGrant{}, name: "credit grants", hasGuestDevice: true},
 			{model: &models.UserSubscription{}, name: "user subscriptions"},
 		}
@@ -2137,10 +2311,19 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			}
 		}
 
+		// Friend's EMI rows hang off the plans, instalments, groups, friend
+		// rows and notifications deleted below, so they go first.
+		if err := deleteEMIPayerDataForUser(tx, user.ID); err != nil {
+			return fmt.Errorf("delete emi payers: %w", err)
+		}
+
 		deletes := []struct {
 			model any
 			name  string
 		}{
+			{&models.FirstWeekStep{}, "first week steps"},
+			{&models.SplitPaymentClaim{}, "split payment claims"},
+			{&models.SplitShareLink{}, "split share links"},
 			{&models.SplitSettlement{}, "split settlements"},
 			{&models.SplitParticipant{}, "split participants"},
 			{&models.SplitBill{}, "split bills"},
@@ -2309,8 +2492,18 @@ func logging() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := timepkg.Now()
 		c.Next()
-		log.Printf("%s %s %d %s", c.Request.Method, c.Request.URL.Path, c.Writer.Status(), timepkg.Since(start))
+		log.Printf("%s %s %d %s", c.Request.Method, loggedPath(c), c.Writer.Status(), timepkg.Since(start))
 	}
+}
+
+// loggedPath is the request path as the access log may keep it. A share or
+// invite link's token is the only key to what it opens (names, amounts, a UPI
+// ID), so those routes are logged as their pattern, `/v1/split/share/:token`.
+func loggedPath(c *gin.Context) string {
+	if route := c.FullPath(); strings.Contains(route, ":token") {
+		return route
+	}
+	return c.Request.URL.Path
 }
 
 func loadLocationOrIndia(requested, fallback string) *timepkg.Location {
@@ -2569,18 +2762,24 @@ func (s *Server) markCardPaidOff(c *gin.Context) {
 			c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "cannot be the card being paid"}})
 			return
 		}
-		if ok, err := userOwnsAccount(userID, *input.FromAccountID); err != nil {
+		// One read: it proves the account is the user's and gives its type, which
+		// decides the payment entry's mode.
+		var source models.Account
+		if err := database.DB.Select("type").
+			Where("id = ? AND user_id = ?", *input.FromAccountID, userID).
+			First(&source).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "account not found"}})
+				return
+			}
 			c.JSON(500, gin.H{"error": "failed_mark_card_paid_off"})
-			return
-		} else if !ok {
-			c.JSON(422, gin.H{"error": "invalid_payment", "fields": gin.H{"from_account_id": "account not found"}})
 			return
 		}
 		paidOn := strings.TrimSpace(input.PaidOn)
 		if paidOn == "" {
 			paidOn = truncateDate(timepkg.Now()).Format(apiDateLayout)
 		}
-		entry := newCardPaymentEntry(userID, input.FromAccountID, input.Amount, "INR", paidOn, input.Note)
+		entry := newCardPaymentEntry(userID, input.FromAccountID, accountTypeMode(source.Type), input.Amount, "INR", paidOn, input.Note)
 		paymentEntry = &entry
 	}
 
@@ -2661,4 +2860,11 @@ func (s *Server) deleteAccount(c *gin.Context) {
 		return
 	}
 	c.JSON(200, gin.H{"message": "account deleted"})
+}
+
+func sameOptionalString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }

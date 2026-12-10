@@ -250,7 +250,9 @@ func (input subscriptionInput) apply(subscription *models.Subscription) {
 		// Income carries no tags anywhere in the app.
 		subscription.TransactionTag = defaultRecurringTag(subscription.Kind)
 	}
-	subscription.PurposeType = strings.ToLower(strings.TrimSpace(input.PurposeType))
+	// A recurring item's purpose is copied onto every entry it logs, so the
+	// server's own for_friend mark is refused here as it is on an entry.
+	subscription.PurposeType = serverOwnedPurposeType("", strings.ToLower(strings.TrimSpace(input.PurposeType)))
 	if subscription.PurposeType == "" {
 		subscription.PurposeType = "normal_spend"
 		if subscription.Kind == recurringKindInvestment {

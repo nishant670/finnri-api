@@ -272,6 +272,7 @@ func buildEntryFromStatementLine(statement *models.CardStatement, line statement
 		Tag:            unitemizedTag,
 		Notes:          "Imported from your " + statement.StatementDate + " statement.",
 		Date:           dateOnly(line.Date),
+		Mode:           cardMode,
 		AccountID:      &statement.AccountID,
 		UserID:         statement.UserID,
 		IdempotencyKey: &key,

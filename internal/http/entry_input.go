@@ -46,6 +46,11 @@ type entrySplitInput struct {
 	GroupName    string                       `json:"group_name"`
 	Notes        string                       `json:"notes"`
 	Participants []entrySplitParticipantInput `json:"participants"`
+	// SplitWithGroup asks for the expense to be split equally with everybody
+	// in the group, now and as people join. The server works the shares out
+	// from the roster, so Participants is ignored; it is how an owner records
+	// expenses in a group nobody has joined yet. See models.SplitBill.
+	SplitWithGroup bool `json:"split_with_group"`
 }
 
 type entrySplitParticipantInput struct {
@@ -189,6 +194,10 @@ func (input entryInput) validate() map[string]string {
 		if !strings.EqualFold(input.Type, "expense") {
 			fields["split"] = "can be added only to expenses"
 		}
+	}
+	// Split with the group: the server works out the shares, so whatever
+	// participants came with the request are not checked against the amount.
+	if input.Split != nil && !input.Split.SplitWithGroup {
 		totalShares := models.Money(0)
 		for _, participant := range input.Split.Participants {
 			totalShares += participant.ShareAmount
@@ -247,11 +256,18 @@ func (input *entrySplitInput) validate() map[string]string {
 	if input == nil {
 		return fields
 	}
-	if len(input.Participants) == 0 {
-		fields["split.participants"] = "must include at least one friend share"
-	}
 	if input.GroupID != nil && *input.GroupID == 0 {
 		fields["split.group_id"] = "must be a positive integer"
+	}
+	if input.SplitWithGroup {
+		// The shares come from the group's roster, not from the request.
+		if input.GroupID == nil {
+			fields["split.group_id"] = "is required to split with the group"
+		}
+		return fields
+	}
+	if len(input.Participants) == 0 {
+		fields["split.participants"] = "must include at least one friend share"
 	}
 	seen := map[string]bool{}
 	for index, participant := range input.Participants {
@@ -308,7 +324,7 @@ func (input entryInput) toModel(userID uint) models.Entry {
 	return models.Entry{
 		Title: input.Title, Type: strings.ToLower(input.Type), Amount: input.Amount,
 		Currency: currency, Source: source, Mode: input.Mode, CardNetwork: input.CardNetwork,
-		Category: category, Merchant: input.Merchant, PurposeType: input.PurposeType,
+		Category: category, Merchant: input.Merchant, PurposeType: serverOwnedPurposeType("", input.PurposeType),
 		Tag: input.Tag, Tags: input.Tags, Notes: input.Notes, Date: input.Date,
 		Time: input.Time, SourceText: input.SourceText, Attachment: input.Attachment,
 		RefundableAmount: input.RefundableAmount, RefundExpectedOn: input.RefundExpectedOn,

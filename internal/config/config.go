@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -31,10 +32,14 @@ type Config struct {
 	// are gone.
 	GuestSecretRequired bool
 	TZDefault           string
-	OpenAIKey           string
-	OpenAIBaseURL       string
-	OpenAILlmModel      string
-	OpenAIWhisper       string
+	// FirstWeekSince is when the first-week ritual (B3) starts: only accounts
+	// created at or after it get it (W4). Zero (FIRST_WEEK_SINCE unset or
+	// unreadable) turns the ritual off.
+	FirstWeekSince time.Time
+	OpenAIKey      string
+	OpenAIBaseURL  string
+	OpenAILlmModel string
+	OpenAIWhisper  string
 	// OpenAIVisionModel reads bill and receipt photos. It is separate from
 	// OpenAILlmModel because reading a photographed bill is the one job where
 	// the small text model falls short: gpt-4o-mini took the amount from an
@@ -259,6 +264,7 @@ func Load() *Config {
 		AuthSessionMaxDays:              boundedInt("AUTH_SESSION_MAX_DAYS", 180, 7, 365),
 		GuestSecretRequired:             atob("AUTH_GUEST_SECRET_REQUIRED", false),
 		TZDefault:                       getenv("TZ_DEFAULT", "Asia/Kolkata"),
+		FirstWeekSince:                  firstWeekSince(getenv("FIRST_WEEK_SINCE", "")),
 		OpenAIKey:                       getenv("OPENAI_API_KEY", ""),
 		OpenAIBaseURL:                   getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
 		OpenAILlmModel:                  getenv("OPENAI_LLM_MODEL", "gpt-4o-mini"),
@@ -414,4 +420,17 @@ func ResolveBackendPath(rel string) string {
 		}
 	}
 	return rel
+}
+
+// firstWeekSince reads FIRST_WEEK_SINCE (RFC 3339, e.g. 2026-12-15T00:00:00+05:30).
+func firstWeekSince(value string) time.Time {
+	if strings.TrimSpace(value) == "" {
+		return time.Time{}
+	}
+	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(value))
+	if err != nil {
+		log.Printf("[WARN] FIRST_WEEK_SINCE %q is not RFC 3339 (e.g. 2026-12-15T00:00:00+05:30); the first-week ritual is off", value)
+		return time.Time{}
+	}
+	return parsed
 }

@@ -29,6 +29,12 @@ type DashboardPeriod struct {
 type DashboardSummary struct {
 	TotalSpent  float64 `json:"total_spent"`
 	TotalIncome float64 `json:"total_income"`
+	// TotalEarned is TotalIncome without money that came back rather than
+	// money earned: refunds received (category Refund) and credit lines
+	// imported from a card statement (cashback, reversals). "Kept so far"
+	// reads it to tell "no income logged" from "income logged", so a ₹300
+	// cashback in a month with no salary no longer reads as income.
+	TotalEarned float64 `json:"total_earned"`
 	// TotalInvested is what went into investments in the window (SIPs and
 	// anything tagged Investment). Not in TotalSpent; MoneyOut is both.
 	TotalInvested    float64 `json:"total_invested"`
@@ -386,7 +392,34 @@ const investmentEntryCondition = "(COALESCE(purpose_type, '') = 'investment' OR 
 // leaving the account today, so they are reported beside spending as
 // "invested" and counted in "money out" — never dropped. Activity counts keep
 // them; only the money rollups set them aside.
-const spendingRollupClause = notCardPaymentClause + " AND NOT " + investmentEntryCondition
+//
+// Nor a friend's EMI (see notForFriendClause): the instalment is on the user's
+// card, but it is somebody else's purchase and they are paying it back.
+const spendingRollupClause = notCardPaymentClause + notForFriendClause + " AND NOT " + investmentEntryCondition
+
+// notForFriendClause keeps a friend's EMI instalments out of the user's own
+// spending.
+//
+// When a friend buys something on the user's card as an EMI and pays it back
+// month by month, each instalment is still a real charge on the card: it is in
+// the card's ledger, inside the statement cycle, and it has to reconcile
+// against the bill. What it is not is the user's spending. Counted, it would
+// inflate "spent", break budgets the user never overran, and put somebody
+// else's phone under the user's Shopping.
+//
+// So every total that answers "what did I spend" filters with this, and every
+// figure that answers "what happened on this account" (balances, the card's
+// cycle, the statement check) deliberately does not.
+const notForFriendClause = " AND COALESCE(purpose_type, '') <> '" + friendEMIPurposeType + "'"
+
+// notForFriendEntriesClause is notForFriendClause for queries that qualify the
+// table, without the leading AND.
+const notForFriendEntriesClause = "COALESCE(entries.purpose_type, '') <> '" + friendEMIPurposeType + "'"
+
+// isFriendEMIEntry is the same test for entries already in memory.
+func isFriendEMIEntry(entry models.Entry) bool {
+	return strings.EqualFold(strings.TrimSpace(entry.PurposeType), friendEMIPurposeType)
+}
 
 // loadDashboardLargestExpense finds the window's biggest single expense, on
 // the same terms as "spent": no card payments, no investments. Ties go to the
@@ -420,8 +453,21 @@ func largestExpenseFrom(entry models.Entry) *DashboardLargestExpense {
 type dashboardSummaryRow struct {
 	TotalSpent       float64
 	TotalIncome      float64
+	TotalEarned      float64
 	TransactionCount int
 	ExpenseCount     int
+}
+
+// earnedIncomeCondition is the SQL twin of isEarnedIncome.
+const earnedIncomeCondition = "LOWER(type) = 'income' AND LOWER(TRIM(COALESCE(category, ''))) <> 'refund'" +
+	" AND COALESCE(source, '') <> '" + models.EntrySourceStatement + "'"
+
+// isEarnedIncome reports whether an entry is income the user earned, as
+// opposed to a refund received or a card-statement credit line.
+func isEarnedIncome(entry models.Entry) bool {
+	return strings.EqualFold(entry.Type, "income") &&
+		!strings.EqualFold(strings.TrimSpace(entry.Category), "refund") &&
+		entry.Source != models.EntrySourceStatement
 }
 
 func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, error) {
@@ -429,6 +475,7 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	err := database.DB.Model(&models.Entry{}).
 		Select(`COALESCE(SUM(CASE WHEN LOWER(type) = 'expense' THEN amount ELSE 0 END), 0) AS total_spent,
 			COALESCE(SUM(CASE WHEN LOWER(type) = 'income' THEN amount ELSE 0 END), 0) AS total_income,
+			COALESCE(SUM(CASE WHEN `+earnedIncomeCondition+` THEN amount ELSE 0 END), 0) AS total_earned,
 			COUNT(*) AS transaction_count,
 			COUNT(CASE WHEN LOWER(type) = 'expense' THEN 1 END) AS expense_count`).
 		Where("user_id = ? AND date >= ? AND date <= ?"+spendingRollupClause+"", userID, start, end).
@@ -445,7 +492,7 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	var invested struct{ Total float64 }
 	if err := database.DB.Model(&models.Entry{}).
 		Select("COALESCE(SUM(amount), 0) AS total").
-		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+" AND "+investmentEntryCondition,
+		Where("user_id = ? AND date >= ? AND date <= ? AND LOWER(type) = 'expense'"+notCardPaymentClause+notForFriendClause+" AND "+investmentEntryCondition,
 			userID, start, end).
 		Scan(&invested).Error; err != nil {
 		return DashboardSummary{}, err
@@ -453,6 +500,7 @@ func loadDashboardSummary(userID uint, start, end string) (DashboardSummary, err
 	return DashboardSummary{
 		TotalSpent:               row.TotalSpent,
 		TotalIncome:              row.TotalIncome,
+		TotalEarned:              row.TotalEarned,
 		TotalInvested:            invested.Total,
 		MoneyOut:                 row.TotalSpent + invested.Total,
 		TransactionCount:         row.TransactionCount,
@@ -571,6 +619,9 @@ func loadDashboardAccountSpending(userID uint, start, end string, totalSpent flo
 			COALESCE(SUM(entries.amount), 0) AS amount`).
 		Joins("LEFT JOIN accounts ON accounts.id = entries.account_id AND accounts.user_id = entries.user_id").
 		Where("entries.user_id = ? AND entries.date >= ? AND entries.date <= ? AND LOWER(entries.type) = ?", userID, start, end, "expense").
+		// Which account the user's own spending came from; a friend's EMI on
+		// the card is not that.
+		Where(notForFriendEntriesClause).
 		Group(`entries.account_id,
 			CASE
 				WHEN entries.account_id IS NULL THEN 'Unassigned'
@@ -725,6 +776,16 @@ func buildDashboard(entries []models.Entry, dateRange dashboardRange) DashboardR
 	previousStart := dateRange.PreviousStart.Format("2006-01-02")
 	previousEnd := dateRange.PreviousEnd.Format("2006-01-02")
 
+	// Not the user's own spending, whoever loaded the rows: set aside before
+	// anything below counts, ranks or looks for a repeating pattern in them.
+	own := make([]models.Entry, 0, len(entries))
+	for _, entry := range entries {
+		if !isFriendEMIEntry(entry) {
+			own = append(own, entry)
+		}
+	}
+	entries = own
+
 	current := make([]models.Entry, 0)
 	previous := make([]models.Entry, 0)
 	for _, entry := range entries {
@@ -768,6 +829,9 @@ func buildDashboard(entries []models.Entry, dateRange dashboardRange) DashboardR
 		amount := entry.Amount.Float64()
 		if strings.EqualFold(entry.Type, "income") {
 			response.Summary.TotalIncome += amount
+			if isEarnedIncome(entry) {
+				response.Summary.TotalEarned += amount
+			}
 			continue
 		}
 		if !strings.EqualFold(entry.Type, "expense") {
@@ -1133,6 +1197,10 @@ func budgetSpendFromEntries(entries []models.Entry, budget models.Budget, start,
 	category := strings.TrimSpace(budget.Category)
 	for _, entry := range entries {
 		if entry.Date < start || entry.Date > end || !strings.EqualFold(entry.Type, "expense") {
+			continue
+		}
+		// A friend's EMI on the user's card does not use up the user's budget.
+		if isFriendEMIEntry(entry) {
 			continue
 		}
 		if category != "" && !strings.EqualFold(strings.TrimSpace(entry.Category), category) {

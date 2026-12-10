@@ -113,6 +113,11 @@ func (s *Server) readBatchItem(item map[string]any, transcript string, req batch
 	fillBatchItemDefaults(item)
 	source, _ := item["source_text"].(string)
 	source = strings.TrimSpace(source)
+	// Only the item's own words can ask for its split: a split said for
+	// another payment in the day is not this one's.
+	if source != "" {
+		markSpokenSplit(item, source, req.knownNames)
+	}
 	if source == "" {
 		source = transcript
 	}

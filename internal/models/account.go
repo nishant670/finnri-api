@@ -82,3 +82,18 @@ type AccountProviderDetails struct {
 	// the new credit_card account a pay-later line without another question.
 	CreditKind string `json:"credit_kind,omitempty"`
 }
+
+// AccountTypePaymentModes is the payment mode each account type implies: the
+// server-side account→mode contract. A debit card draws from a bank balance, so
+// its rail is Bank Account. "other" implies nothing and is deliberately absent.
+//
+// One list for two readers: the HTTP layer fills a missing mode from it, and
+// the 0088 backfill builds its CASE from it, so the two cannot drift.
+var AccountTypePaymentModes = map[string]string{
+	"cash":        "Cash",
+	"bank":        "Bank Account",
+	"debit_card":  "Bank Account",
+	"upi":         "UPI",
+	"credit_card": "Credit Card",
+	"wallet":      "Wallets",
+}

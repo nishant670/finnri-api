@@ -41,6 +41,42 @@ paths:
       responses:
         "200": {description: Minimal public invite details}
         "404": {description: Invite is invalid, expired, or no longer active}
+  /v1/split/share/{token}:
+    get:
+      summary: A friend's private link to what they owe (B5), read without authentication
+      description: >-
+        Public, rate-limited, noindex. Returns state (open or settled), the owner's and
+        friend's first names, the amount owed, currency, the owner's UPI ID for the Pay
+        button (open only), up to 20 recent shared expenses between the two, whether an
+        "I've paid" claim is waiting, and the expiry. A settled balance revokes the link.
+      parameters:
+        - {in: path, name: token, required: true, schema: {type: string}}
+      responses:
+        "200": {description: The page's fields; state settled also for a link turned off because it was settled}
+        "404": {description: No such link}
+        "410": {description: Link expired, its friend removed, or turned off while money is still owed}
+        "429": {description: Too many requests for this link}
+  /v1/split/share/{token}/paid:
+    post:
+      summary: The friend says they paid ("I've paid"), creating a claim for the owner to record or dismiss
+      parameters:
+        - {in: path, name: token, required: true, schema: {type: string}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount: {type: string, description: Rupees paid; defaults to what is owed}
+      responses:
+        "200": {description: A claim was already waiting for this friend; returns it}
+        "201": {description: Claim created and the owner notified}
+        "404": {description: No such link}
+        "409": {description: Already settled}
+        "410": {description: Link revoked or expired}
+        "422": {description: Amount not above 0 or above what is owed}
+        "429": {description: Three claims already today for this friend, or too many requests}
   /v1/app/releases:
     get:
       summary: Published release notes newer than a build, for the update card and What's new
@@ -216,6 +252,41 @@ paths:
       summary: Update lifetime quote status and notes
       responses:
         "200": {description: Lifetime quote updated}
+  /v1/billing/credit-requests:
+    get:
+      summary: The person's own free AI credit requests, whether they can ask now, and the limits
+      responses:
+        "200": {description: "Requests (newest first, up to 10), can_request, next_request_at, min/max credits and reason length; for a guest, requires_account true and no requests"}
+    post:
+      summary: Ask the team for free AI credits (signed-in only; credits 10-500, reason 20-500 characters)
+      responses:
+        "201": {description: Request created, pending}
+        "403": {description: login_required_for_credit_request (guests get the free trial only)}
+        "409": {description: "credit_request_pending, or credit_request_too_soon with next_request_at (7 days after the last decision)"}
+        "422": {description: Invalid credits or reason}
+  /v1/billing/credit-requests/{id}/cancel:
+    post:
+      summary: Withdraw one's own pending credit request
+      responses:
+        "200": {description: Request cancelled}
+        "409": {description: Request is no longer pending}
+  /v1/admin/credit-requests:
+    get:
+      summary: Browse free AI credit requests (status=pending|approved|declined|cancelled|all)
+      responses:
+        "200": {description: Credit request page with pending_count and the fixed decline reply}
+  /v1/admin/credit-requests/{id}/approve:
+    post:
+      summary: Gift the credits a person asked for (or another amount, optional expires_at)
+      responses:
+        "200": {description: Request approved and credits granted}
+        "409": {description: Request is no longer pending}
+  /v1/admin/credit-requests/{id}/decline:
+    post:
+      summary: Decline a credit request with the fixed reply
+      responses:
+        "200": {description: Request declined}
+        "409": {description: Request is no longer pending}
   /v1/admin/ai/abuse-blocks:
     get:
       summary: Browse AI abuse blocks
@@ -437,6 +508,47 @@ paths:
                 $ref: "#/components/schemas/TrackRecurringCandidatesResponse"
         "422":
           description: Invalid date range
+  /v1/first-week:
+    get:
+      summary: The first-week ritual's state for Home (B3)
+      description: >-
+        active, day (1-8), step (day1 log 3, day3 the leak, day7 the recap, or empty),
+        entries since signup and the target (3), the leak (kind owed, subscription or
+        category; text; amount), the recap on day 7+ (entries, spent, kept or null with
+        no earned income, leak, top category), and off. Inactive for accounts made
+        before FIRST_WEEK_SINCE or with the ritual switched off.
+      parameters:
+        - {in: query, name: tz, schema: {type: string}}
+      responses:
+        "200": {description: The state}
+  /v1/user/first-week:
+    put:
+      summary: Turn the first-week cards and pushes off or back on
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                off: {type: boolean}
+      responses:
+        "200": {description: The saved setting}
+        "400": {description: Missing off}
+  /v1/user/upi-id:
+    put:
+      summary: Set or clear the user's own UPI ID, used in share links' Pay button (B5)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                upi_id: {type: string, description: name@bank, or empty to clear}
+      responses:
+        "200": {description: The saved UPI ID}
+        "422": {description: Not shaped like a UPI ID}
   /v1/user:
     delete:
       summary: Permanently delete the authenticated user and owned data
@@ -592,7 +704,11 @@ paths:
         "400":
           description: Invalid payload
         "409":
-          description: The Idempotency-Key was cancelled (`entry_key_cancelled`)
+          description: >-
+            The Idempotency-Key was cancelled (`entry_key_cancelled`), the
+            entry it saved has since been deleted (`entry_deleted`), or the
+            split names a group that belongs to a friend's EMI
+            (`split_group_holds_emi`, with a message to show). Nothing is saved.
         "422":
           description: Field validation or account ownership failed
           content:
@@ -712,10 +828,13 @@ paths:
       description: >-
         Returns the entry the key saved. If it saved none, the key is cancelled
         for good: a create carrying it, even one already on its way, is refused
-        with 409 `entry_key_cancelled`. Safe to repeat.
+        with 409 `entry_key_cancelled`. If the entry it saved has since been
+        deleted, the answer is `deleted` (neither saved nor cancelled), and a
+        create carrying the key is refused with 409 `entry_deleted`. Safe to
+        repeat.
       responses:
         "200":
-          description: Either the saved entry, or the key is now cancelled
+          description: The saved entry, the key now cancelled, or the entry deleted
           content:
             application/json:
               schema:
@@ -726,6 +845,9 @@ paths:
                     type: boolean
                   cancelled:
                     type: boolean
+                  deleted:
+                    type: boolean
+                    description: The key saved an entry that has since been deleted.
                   entry:
                     $ref: "#/components/schemas/SavedEntry"
         "401":
@@ -866,8 +988,83 @@ paths:
                 $ref: "#/components/schemas/SavedEntry"
         "404":
           description: Refundable entry not found
+        "409":
+          description: The refund's money is already recorded; set it back to pending first
         "422":
           description: Invalid refund status
+  /v1/refundables/{id}/receive:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Record a refund as received
+      description: >-
+        Writes an income entry (category Refund) for the money into the chosen
+        account, links it to the expense, marks the refund received and closes
+        its reminder. With share_with_split, each friend's share of the
+        expense's split falls by their part of the refund, in the split's own
+        proportion. Setting the refund back to pending, or deleting the refund
+        entry, undoes all of it. Also records the money for a refund an older
+        client marked received without recording it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [amount, date]
+              properties:
+                amount:
+                  oneOf:
+                    - type: number
+                      exclusiveMinimum: 0
+                    - type: string
+                date:
+                  type: string
+                  format: date
+                time:
+                  type: string
+                account_id:
+                  type: [integer, "null"]
+                  description: Where the money landed. Defaults to the expense's account.
+                mode:
+                  type: string
+                  enum: [Cash, Bank Account, UPI, Credit Card, Wallets]
+                  description: How the money came back when it landed in no saved account. Ignored with account_id.
+                share_with_split:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: >-
+            The expense and its new refund entry. The same refund sent again
+            (a retry after a lost response, same amount) gets the one already
+            recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entry, refund_entry]
+                properties:
+                  entry:
+                    $ref: "#/components/schemas/SavedEntry"
+                  refund_entry:
+                    $ref: "#/components/schemas/SavedEntry"
+        "404":
+          description: Refundable entry not found
+        "409":
+          description: >-
+            `refund_already_recorded` when a different amount is already
+            recorded; `refund_written_off` when the refund was written off.
+        "422":
+          description: >-
+            Invalid amount, date or account. fields.share_with_split when the
+            refund can't be shared: no split the user paid for, a refund of
+            the whole bill, or a cut that would leave a friend owing nothing.
   /v1/merchants/suggestions:
     get:
       summary: Suggest merchants from the authenticated user's entry history
@@ -1555,8 +1752,19 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SavedEntry"
+        "409":
+          description: >
+            split_group_holds_emi — the split names a group that belongs to a
+            friend's EMI. Carries a message to show; nothing is changed.
+            refund_recorded — the expense's refund is recorded as its own
+            entry, and the edit would remove the Refundable tag or change the
+            refund's status; undo the refund first.
         "422":
-          description: Field validation or account ownership failed
+          description: >
+            Field validation or account ownership failed. After a refund shared
+            with the split, the amount must stay above the refund and the
+            shares within the bill after it; a refund entry whose refund was
+            shared keeps its amount.
           content:
             application/json:
               schema:
@@ -2027,6 +2235,42 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/SplitFriend"
+  /v1/split/friends/{id}/share-link:
+    parameters:
+      - {in: path, name: id, required: true, schema: {type: integer}}
+    post:
+      summary: Get a private link to this friend's balance (reuses one with a week or more left)
+      responses:
+        "200": {description: An existing link (token, expires_at)}
+        "201": {description: A new 30-day link (token, expires_at)}
+        "404": {description: Friend not found}
+    delete:
+      summary: Turn off every live link to this friend's balance
+      responses:
+        "204": {description: Revoked}
+  /v1/split/payment-claims:
+    get:
+      summary: Waiting "I've paid" claims from share links, with their friend
+      responses:
+        "200": {description: Pending claims, newest first}
+  /v1/split/payment-claims/{id}/record:
+    post:
+      summary: Record a claim as a confirmed UPI settlement (friend paid you), never more than is owed now
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: integer}}
+      responses:
+        "201": {description: The settlement written}
+        "404": {description: Claim not found}
+        "409": {description: Already decided, nothing owed any more (the claim is dismissed), or the friend was removed}
+  /v1/split/payment-claims/{id}/dismiss:
+    post:
+      summary: Dismiss a claim; nothing is recorded
+      parameters:
+        - {in: path, name: id, required: true, schema: {type: integer}}
+      responses:
+        "204": {description: Dismissed}
+        "404": {description: Claim not found}
+        "409": {description: Already recorded or dismissed}
   /v1/split/friends/{id}:
     parameters:
       - in: path
@@ -2231,6 +2475,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SplitBill"
+        "409":
+          description: >
+            split_group_holds_emi — the group belongs to a friend's EMI, which
+            holds that EMI's months and nothing else. Carries a message to show.
         "422":
           description: Invalid bill payload or friend ownership
     get:
@@ -2268,6 +2516,12 @@ paths:
                 $ref: "#/components/schemas/SplitBill"
         "404":
           description: Split bill not found
+        "409":
+          description: >
+            split_bill_is_emi_due — the bill is one month of a friend's EMI and
+            is changed from the EMI plan; or split_group_holds_emi — the bill
+            is being moved into a group that belongs to a friend's EMI. Both
+            carry a message to show.
         "422":
           description: Invalid bill payload or ownership
     delete:
@@ -2277,6 +2531,10 @@ paths:
           description: Split bill deleted
         "404":
           description: Split bill not found
+        "409":
+          description: >
+            split_bill_is_emi_due — the bill is one month of a friend's EMI and
+            goes only with the plan or its payer
   /v1/split/settlements:
     post:
       summary: Record a split settlement
@@ -2849,7 +3107,11 @@ paths:
       summary: Delete a plan and the instalment entries it generated
       description: >
         Removes only entries this plan wrote. Transactions the user recorded
-        themselves are untouched.
+        themselves are untouched. If a friend is paying the plan back, months
+        nobody has paid are removed from what they owe and they are told;
+        months with payments against them keep their bill in the group. That
+        notice links to the group (/split/groups/{id}) for a friend who
+        accepted, because their EMI screen is deleted with the plan.
       responses:
         "200":
           description: Deleted
@@ -2867,7 +3129,9 @@ paths:
       description: >
         Cancels every instalment still scheduled. Instalments already billed
         are kept — they sit on a statement the user still owes, and cancelling
-        them would erase a charge the bank has made.
+        them would erase a charge the bank has made. A friend paying the plan
+        back loses the dues for the cancelled months; what they owe for billed
+        months is unchanged.
       responses:
         "200":
           description: Plan foreclosed
@@ -2879,6 +3143,338 @@ paths:
           description: Plan not found
         "409":
           description: Plan is not active
+  /v1/emi-plans/{id}/payer:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    put:
+      summary: Say a friend is paying this EMI back, or change their terms
+      description: >
+        Friend's EMI. Adds a payer to the plan, or updates the one it has. The
+        debt lives in a two-person split group opened for this plan. A due is
+        written for every instalment still scheduled; each becomes money the
+        friend owes when the card bills that instalment, and the instalment's
+        entry is then saved with purpose_type "for_friend" so it stays on the
+        card and out of every spending total. If the friend has a Finnri
+        account they are sent a request to accept; if not, the response
+        carries the group's invite link to send them. Months not yet billed
+        follow new terms; months already billed are never rewritten. A friend
+        who already accepted is sent one "split.emi.changed" notification when
+        the amount or pay-by date of a month still to come actually changes,
+        giving the old and the new value, whether or not they turned monthly
+        reminders off. One
+        payer per plan: a different friend can replace the current one only
+        while no month has been billed to them and no payment recorded.
+        Free: no AI credits.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EMIPlanPayerInput"
+      responses:
+        "200":
+          description: Payer updated; the plan with its payer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardEMIPlan"
+        "201":
+          description: Payer added; the plan with its payer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardEMIPlan"
+        "404":
+          description: Plan not found
+        "409":
+          description: >
+            emi_payer_has_history — the plan already has months billed to, or
+            payments from, a different friend.
+        "422":
+          description: invalid_emi_payer, with a fields map
+    delete:
+      summary: Remove the friend paying this EMI back
+      description: >
+        Ends the arrangement. Months not yet billed go back to being the
+        owner's own spending; months already billed stay owed in the group.
+        The friend is told.
+      responses:
+        "200":
+          description: The plan, with the payer now "ended"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardEMIPlan"
+        "404":
+          description: Plan not found, or it has no payer to remove
+  /v1/emi-payer-dues/{id}/received:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+        description: A due on a plan the caller owns
+    post:
+      summary: Owner marks a month of a friend's EMI as received
+      description: >
+        Writes an ordinary split settlement in the plan's group (the friend
+        paid the owner). When the friend has a Finnri account and has accepted
+        the request it is pending until they confirm or deny it through
+        /v1/split/settlements/{id}. A friend who has not answered, declined,
+        left or was removed is not asked: the settlement is confirmed at once
+        and nothing is sent to them. Payments close the oldest unpaid month
+        first, whichever month this is called on. The body is optional; the
+        amount defaults to what is still open on the month. Send an
+        Idempotency-Key: a part payment leaves the month open, so only the key
+        tells a retry from a second payment.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          description: >
+            Reuse the same key when retrying one payment. A repeat with the
+            same key from the same caller answers 200 with the settlement the
+            first one wrote and an `Idempotency-Replayed: true` header, and
+            writes nothing. At most 128 characters.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EMIDuePaymentInput"
+      responses:
+        "201":
+          description: Settlement recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settlement:
+                    $ref: "#/components/schemas/SplitSettlement"
+                  plan:
+                    $ref: "#/components/schemas/CardEMIPlan"
+        "200":
+          description: >
+            Replay of an earlier request with the same Idempotency-Key. Same
+            body as 201, with the plan as it stands now.
+        "404":
+          description: No such due on a plan of the caller's
+        "409":
+          description: >
+            emi_due_already_paid — the month is paid or waiting on an answer;
+            or idempotency_key_reused — the key was already used for a payment
+            on a different plan
+        "422":
+          description: invalid_emi_payment, with a fields map
+  /v1/emi-payer-dues/{id}/nudged:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+        description: A due on a plan the caller owns
+    post:
+      summary: Owner records that they nudged the friend themselves
+      description: >
+        Called after the app opens WhatsApp or the share sheet. Stamps
+        nudged_at on the month, clears the nudge suggestion, and stops Finnri
+        suggesting another for this month. Finnri never messages anybody on
+        WhatsApp itself.
+      responses:
+        "200":
+          description: The plan with its payer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardEMIPlan"
+        "404":
+          description: No such due on a plan of the caller's
+  /v1/emi-payer-dues/{id}/paid:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+        description: A due the caller is the payer of
+    post:
+      summary: Friend marks a month of an EMI as paid
+      description: >
+        Writes an ordinary split settlement in the plan's group (the caller
+        paid the owner), pending until the owner confirms or denies it through
+        /v1/split/settlements/{id}. Needs an accepted request. The body is
+        optional; the amount defaults to what is still open on the month. Send
+        an Idempotency-Key, as for "received".
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          description: >
+            Reuse the same key when retrying one payment. A repeat with the
+            same key from the same caller answers 200 with the settlement the
+            first one wrote and an `Idempotency-Replayed: true` header, and
+            writes nothing. At most 128 characters.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EMIDuePaymentInput"
+      responses:
+        "201":
+          description: Settlement recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settlement:
+                    $ref: "#/components/schemas/SplitSettlement"
+                  request:
+                    $ref: "#/components/schemas/EMIRequest"
+        "200":
+          description: >
+            Replay of an earlier request with the same Idempotency-Key. Same
+            body as 201, with the request as it stands now.
+        "404":
+          description: No such due addressed to the caller
+        "409":
+          description: >
+            emi_request_not_accepted; emi_due_already_paid when the month is
+            paid or waiting on an answer; or idempotency_key_reused when the
+            key was already used for a payment on a different plan
+        "422":
+          description: invalid_emi_payment, with a fields map
+  /v1/split/emi-requests:
+    get:
+      summary: EMIs the caller pays somebody back for
+      description: >
+        Friend's EMI, the payer's side. Requests waiting on the caller's answer
+        and ones they have accepted, each with its month-by-month schedule.
+        Outside the split entitlement, like group invites.
+      responses:
+        "200":
+          description: The caller's EMI requests
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/EMIRequest"
+  /v1/split/emi-requests/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: One EMI request, as its payer sees it
+      description: >
+        Shows the title, amounts, dates and who it is from; never the owner's
+        card, bank or limit. Opening it stamps last_viewed_at, which is half of
+        how a reminder counts as seen.
+      responses:
+        "200":
+          description: The request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIRequest"
+        "404":
+          description: No request addressed to the caller
+  /v1/split/emi-requests/{id}/accept:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Accept an EMI request
+      description: >
+        Monthly reminders start, the caller joins the plan's split group, and
+        the owner is told. Only a pending request can be answered.
+      responses:
+        "200":
+          description: The request, now accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIRequest"
+        "404":
+          description: No request addressed to the caller
+        "409":
+          description: emi_request_already_answered
+  /v1/split/emi-requests/{id}/decline:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Decline an EMI request ("not mine")
+      description: >
+        Nothing is sent to the caller about this plan again. The owner is told
+        and keeps their own record; later instalments are the owner's own
+        spending.
+      responses:
+        "200":
+          description: The request, now declined
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIRequest"
+        "404":
+          description: No request addressed to the caller
+        "409":
+          description: emi_request_already_answered
+  /v1/split/emi-requests/{id}/mute:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Stop (or resume) reminders for an accepted EMI
+      description: >
+        The payer's own switch. With no body, or muted true, reminders for
+        this plan stop and the owner is told. muted false turns them back on.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                muted:
+                  type: boolean
+                  default: true
+      responses:
+        "200":
+          description: The request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIRequest"
+        "404":
+          description: No request addressed to the caller
+        "409":
+          description: emi_request_not_accepted
   /v1/tools/emi/calculate:
     post:
       summary: Calculate EMI summary and amortization schedule
@@ -3721,7 +4317,7 @@ components:
             - type: "null"
     EntryLinkedSplitInput:
       type: object
-      required: [participants]
+      description: Send participants, or split_with_group with a group_id.
       additionalProperties: false
       properties:
         group_id:
@@ -3731,6 +4327,13 @@ components:
           type: string
         notes:
           type: string
+        split_with_group:
+          type: boolean
+          description: >-
+            Split equally with everyone in the group, now and as people join.
+            Group owner only; needs group_id. Participants are ignored and
+            worked out from the group's members, so a group nobody has joined
+            yet takes an expense with no shares.
         participants:
           type: array
           minItems: 1
@@ -3777,6 +4380,41 @@ components:
               enum: [manual, text, voice, receipt]
             source_text:
               type: string
+            refund_resolved_at:
+              type: [string, "null"]
+              format: date-time
+              description: When the refund was marked received or written off.
+            refund_entry_id:
+              type: [integer, "null"]
+              description: On a refundable expense, the income entry that recorded the money coming back.
+            refund_of_entry_id:
+              type: [integer, "null"]
+              description: On a refund's income entry, the expense it refunds.
+            refund_split:
+              description: How a refund shared with the expense's split cut each friend's share.
+              oneOf:
+                - $ref: "#/components/schemas/RefundSplitAdjustment"
+                - type: "null"
+    RefundSplitAdjustment:
+      type: object
+      required: [bill_id, amount, shares]
+      properties:
+        bill_id:
+          type: integer
+        amount:
+          type: number
+        shares:
+          type: array
+          items:
+            type: object
+            required: [friend_id, before, after]
+            properties:
+              friend_id:
+                type: integer
+              before:
+                type: number
+              after:
+                type: number
     EntryPage:
       type: object
       required: [entries, page, page_size, total, total_pages]
@@ -4891,12 +5529,255 @@ components:
                 $ref: "#/components/schemas/CardEMIInstallment"
             progress:
               $ref: "#/components/schemas/CardEMIPlanProgress"
+            payer:
+              $ref: "#/components/schemas/EMIPlanPayer"
             created_at:
               type: string
               format: date-time
             updated_at:
               type: string
               format: date-time
+    EMIPlanPayerInput:
+      type: object
+      required: [friend_id]
+      properties:
+        friend_id:
+          type: integer
+          description: One of the caller's own split friends.
+        monthly_amount:
+          type: number
+          description: What the friend pays each month. Defaults to what the card bills.
+        first_month_extra:
+          type: number
+          description: A one-off amount added to the first month, for a processing fee.
+        pay_by_day:
+          type: integer
+          minimum: 1
+          maximum: 31
+          description: >
+            The day of the month the friend pays by. Defaults to the
+            instalment's day. A day earlier in the month than the instalment
+            means the following month, so a pay-by date is never before the
+            card bills.
+        include_billed:
+          type: boolean
+          description: >
+            Also charge the friend the instalments the card has already
+            billed. Their entries stop counting as the owner's spending.
+    EMIDuePaymentInput:
+      type: object
+      properties:
+        amount:
+          type: number
+          description: Defaults to what is still open on the month.
+        payment_mode:
+          type: string
+          enum: ["", cash, upi, bank_transfer, card, wallet, other]
+        date:
+          type: string
+          format: date
+          description: Defaults to today in India.
+        notes:
+          type: string
+    EMIPayerDue:
+      type: object
+      description: One month of a friend's EMI.
+      properties:
+        id:
+          type: integer
+        installment_id:
+          type: integer
+        seq:
+          type: integer
+        label:
+          type: string
+          description: For example "EMI 2 of 6".
+        pay_by:
+          type: string
+          format: date
+        amount:
+          type: number
+        billed:
+          type: boolean
+          description: The card has charged this month, so it is owed in the group.
+        split_bill_id:
+          type: [integer, "null"]
+        state:
+          type: string
+          enum: [upcoming, due, overdue, claimed, paid]
+          description: >
+            claimed means the month is covered by a payment still waiting on
+            Confirm / Deny. Derived from the group's settlements, oldest month
+            first; a denied payment reopens the month.
+        paid_amount:
+          type: number
+        pending_amount:
+          type: number
+        paid_on:
+          type: string
+          format: date
+        days_overdue:
+          type: integer
+        pending_settlement:
+          type: object
+          description: The waiting payment that reaches this month, if any.
+          properties:
+            id:
+              type: integer
+              description: Answer it with /v1/split/settlements/{id}/confirm or /deny.
+            amount:
+              type: number
+            payment_mode:
+              type: string
+            date:
+              type: string
+              format: date
+            recorded_by_viewer:
+              type: boolean
+            viewer_can_respond:
+              type: boolean
+        last_reminder:
+          type: object
+          description: Owner's view only. The latest reminder sent to the friend.
+          properties:
+            stage:
+              type: string
+              enum: [due_soon, due, overdue_1, overdue_2, overdue_3, overdue_4, overdue_5]
+            sent_at:
+              type: string
+              format: date-time
+            seen:
+              type: boolean
+              description: >
+                The friend opened the reminder, or opened the EMI screen after
+                it was sent.
+        reminders_sent:
+          type: integer
+          description: Owner's view only. At most 7 per month.
+        nudge_suggested_at:
+          type: string
+          format: date-time
+          description: Owner's view only. When Finnri suggested a WhatsApp nudge.
+        nudged_at:
+          type: string
+          format: date-time
+          description: Owner's view only. When the owner last nudged.
+    EMIPlanPayer:
+      type: object
+      description: The friend paying a plan back, as the plan's owner sees it.
+      properties:
+        id:
+          type: integer
+        plan_id:
+          type: integer
+        group_id:
+          type: integer
+          description: The two-person split group that holds this plan's debt.
+        friend_id:
+          type: integer
+        friend_name:
+          type: string
+        friend_phone:
+          type: string
+          description: For a direct WhatsApp link; empty when not saved.
+        counterparty_user_id:
+          type: [integer, "null"]
+        status:
+          type: string
+          enum: [pending, accepted, declined, stopped, ended]
+        monthly_amount:
+          type: number
+        first_month_extra:
+          type: number
+        pay_by_day:
+          type: integer
+        requested_at:
+          type: string
+          format: date-time
+        responded_at:
+          type: string
+          format: date-time
+        reminders_muted:
+          type: boolean
+        last_viewed_at:
+          type: string
+          format: date-time
+        reach:
+          type: string
+          enum: [ok, not_on_finnri, not_accepted, declined, reminders_off, notifications_off, stopped, ended]
+          description: >
+            ok when Finnri's own reminders reach the friend. Anything else is
+            why they do not, and when the owner is offered the WhatsApp nudge.
+        invite_url:
+          type: string
+          description: The group's invite link, for a friend not on Finnri yet.
+        invite_deep_link:
+          type: string
+        total_amount:
+          type: number
+        paid_amount:
+          type: number
+        pending_amount:
+          type: number
+        owed_amount:
+          type: number
+          description: Billed by the card and not yet covered.
+        dues:
+          type: array
+          items:
+            $ref: "#/components/schemas/EMIPayerDue"
+    EMIRequest:
+      type: object
+      description: >
+        A friend's EMI as its payer sees it. Carries the title, amounts, dates
+        and the owner's name; never the owner's card, bank or limit.
+      properties:
+        id:
+          type: integer
+        title:
+          type: string
+        merchant:
+          type: string
+        owner_name:
+          type: string
+        group_id:
+          type: integer
+        owner_friend_id:
+          type: integer
+          description: The caller's own friend row for the owner, once accepted.
+        status:
+          type: string
+          enum: [pending, accepted, declined, stopped, ended]
+        currency:
+          type: string
+        monthly_amount:
+          type: number
+        first_month_extra:
+          type: number
+        pay_by_day:
+          type: integer
+        tenure_months:
+          type: integer
+        reminders_muted:
+          type: boolean
+        requested_at:
+          type: string
+          format: date-time
+        responded_at:
+          type: string
+          format: date-time
+        total_amount:
+          type: number
+        paid_amount:
+          type: number
+        pending_amount:
+          type: number
+        owed_amount:
+          type: number
+        dues:
+          type: array
+          items:
+            $ref: "#/components/schemas/EMIPayerDue"
     SubscriptionInput:
       type: object
       required: [name, amount, next_due_date]
@@ -5094,6 +5975,13 @@ components:
           type: string
         phone:
           type: string
+        upi_id:
+          type: string
+          description: >-
+            The friend's UPI ID as the caller saved it. Present only on the
+            friend endpoints (list, create, update, merge), which answer the
+            row's owner. Friend rows inside groups, bills and activity never
+            carry it.
         archived:
           type: boolean
         created_at:
@@ -5458,6 +6346,9 @@ components:
           format: date
         notes:
           type: string
+        split_with_group:
+          type: boolean
+          description: Split equally with everyone in the group; the shares are worked out again each time somebody is added, until the bill is edited by hand or somebody in the group settles up.
         participants:
           type: array
           items:

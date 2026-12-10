@@ -15,8 +15,16 @@ import (
 // "Needs you", so a bill marked paid or a settle-up answered stops asking.
 // Best effort: a failure here never fails the action that did the job.
 func resolveNotifications(query *gorm.DB) {
+	_ = resolveNotificationsChecked(query)
+}
+
+// resolveNotificationsChecked is resolveNotifications for a caller inside a
+// transaction, where a failed statement must not be swallowed: PostgreSQL
+// aborts the transaction on it, and every statement after would fail with an
+// error that names the wrong thing.
+func resolveNotificationsChecked(query *gorm.DB) error {
 	now := time.Now()
-	_ = query.Model(&models.Notification{}).
+	return query.Model(&models.Notification{}).
 		Where("resolved_at IS NULL").
 		Updates(map[string]any{
 			"resolved_at": now,

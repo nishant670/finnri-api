@@ -72,6 +72,16 @@ func mergeSplitFriendsTx(tx *gorm.DB, ownerID, loserID, survivorID uint) (models
 		Update("friend_id", survivorID).Error; err != nil {
 		return models.SplitFriend{}, err
 	}
+	// An EMI the merged row was paying back is the survivor's now, like the
+	// bills above that it is made of.
+	if err := tx.Model(&models.EMIPlanPayer{}).
+		Where("user_id = ? AND friend_id = ?", ownerID, loserID).
+		Update("friend_id", survivorID).Error; err != nil {
+		return models.SplitFriend{}, err
+	}
+	if err := mergeSplitShareRows(tx, ownerID, loserID, survivorID); err != nil {
+		return models.SplitFriend{}, err
+	}
 
 	var groups []models.SplitGroup
 	if err := tx.Where("user_id = ? AND default_split IS NOT NULL", ownerID).Find(&groups).Error; err != nil {
@@ -109,6 +119,9 @@ func mergeSplitFriendsTx(tx *gorm.DB, ownerID, loserID, survivorID uint) (models
 	}
 	if survivor.LinkedUserID == nil {
 		survivor.LinkedUserID = loser.LinkedUserID
+	}
+	if strings.TrimSpace(survivor.UPIID) == "" {
+		survivor.UPIID = loser.UPIID
 	}
 	if err := tx.Save(&survivor).Error; err != nil {
 		return models.SplitFriend{}, err
@@ -277,6 +290,7 @@ func (s *Server) mergeSplitFriend(c *gin.Context) {
 		}
 		return
 	}
+	survivor.ShowUPIID()
 	c.JSON(http.StatusOK, gin.H{
 		"friend":  survivor,
 		"message": fmt.Sprintf("Merged into %s", fallbackSplitFriendName(survivor)),

@@ -1,6 +1,7 @@
 package database
 
 import (
+	"sort"
 	"strings"
 
 	"finnri/internal/models"
@@ -178,6 +179,35 @@ func sqlList(values []string) string {
 		quoted[index] = "'" + value + "'"
 	}
 	return "(" + strings.Join(quoted, ", ") + ")"
+}
+
+// backfillServerEntryModesStatement is migration 0088, built from
+// models.AccountTypePaymentModes so the backfill and the HTTP layer agree.
+func backfillServerEntryModesStatement() string {
+	types := make([]string, 0, len(models.AccountTypePaymentModes))
+	for accountType := range models.AccountTypePaymentModes {
+		types = append(types, accountType)
+	}
+	sort.Strings(types)
+	var cases strings.Builder
+	for _, accountType := range types {
+		cases.WriteString("\n\t\t\t\t\tWHEN '" + accountType + "' THEN '" +
+			models.AccountTypePaymentModes[accountType] + "'")
+	}
+	return `DO $$
+		BEGIN
+			IF EXISTS (SELECT 1 FROM schema_repairs WHERE name = '0088_backfill_server_entry_modes') THEN
+				RETURN;
+			END IF;
+			UPDATE entries SET mode = CASE accounts.type` + cases.String() + `
+				END
+				FROM accounts
+				WHERE entries.account_id = accounts.id
+					AND COALESCE(entries.mode, '') = ''
+					AND accounts.type IN ` + sqlList(types) + `;
+			INSERT INTO schema_repairs (name) VALUES ('0088_backfill_server_entry_modes');
+		END
+		$$`
 }
 
 func EnsureRuntimeSchema() error {
@@ -1221,6 +1251,92 @@ func coreSchemaStatements() []string {
 			DROP CONSTRAINT IF EXISTS lifetime_quote_requests_window_check`,
 		`ALTER TABLE lifetime_quote_requests
 			ADD CONSTRAINT lifetime_quote_requests_window_check CHECK (usage_window_end > usage_window_start)`,
+		// See migrations/0084_create_credit_requests.sql.
+		`CREATE TABLE IF NOT EXISTS credit_requests (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			credits INTEGER NOT NULL,
+			reason TEXT NOT NULL,
+			status VARCHAR(16) NOT NULL DEFAULT 'pending',
+			credits_granted INTEGER NOT NULL DEFAULT 0,
+			reply TEXT NOT NULL DEFAULT '',
+			grant_expires_at TIMESTAMPTZ,
+			decided_by_admin_id BIGINT,
+			decided_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_credit_requests_user_created
+			ON credit_requests (user_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_credit_requests_status_created
+			ON credit_requests (status, created_at DESC)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_requests_one_pending
+			ON credit_requests (user_id) WHERE status = 'pending'`,
+		`ALTER TABLE credit_requests
+			DROP CONSTRAINT IF EXISTS credit_requests_status_check`,
+		`ALTER TABLE credit_requests
+			ADD CONSTRAINT credit_requests_status_check
+			CHECK (status IN ` + sqlList(models.CreditRequestStatuses) + `)`,
+		`ALTER TABLE credit_requests
+			DROP CONSTRAINT IF EXISTS credit_requests_credits_check`,
+		`ALTER TABLE credit_requests
+			ADD CONSTRAINT credit_requests_credits_check CHECK (credits > 0 AND credits_granted >= 0)`,
+		// See migrations/0090_add_first_week.sql (B3).
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS first_week_off BOOLEAN NOT NULL DEFAULT FALSE`,
+		`CREATE TABLE IF NOT EXISTS first_week_steps (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			step VARCHAR(8) NOT NULL,
+			kind VARCHAR(16) NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_first_week_steps_user_step ON first_week_steps (user_id, step)`,
+		`ALTER TABLE first_week_steps DROP CONSTRAINT IF EXISTS first_week_steps_step_check`,
+		`ALTER TABLE first_week_steps ADD CONSTRAINT first_week_steps_step_check
+			CHECK (step IN ` + sqlList(models.FirstWeekSteps) + `)`,
+		// See migrations/0089_add_split_money_back.sql (B5).
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
+		`CREATE TABLE IF NOT EXISTS split_share_links (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			friend_id BIGINT NOT NULL REFERENCES split_friends(id) ON DELETE CASCADE,
+			token VARCHAR(64) NOT NULL,
+			expires_at TIMESTAMPTZ NOT NULL,
+			revoked_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_share_links_token ON split_share_links (token)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_share_links_user_friend ON split_share_links (user_id, friend_id)`,
+		`CREATE TABLE IF NOT EXISTS split_payment_claims (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			friend_id BIGINT NOT NULL REFERENCES split_friends(id) ON DELETE CASCADE,
+			share_link_id BIGINT NOT NULL REFERENCES split_share_links(id) ON DELETE CASCADE,
+			amount NUMERIC(19,2) NOT NULL,
+			status VARCHAR(16) NOT NULL DEFAULT 'pending',
+			settlement_id BIGINT,
+			responded_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_payment_claims_user_status ON split_payment_claims (user_id, status)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_payment_claims_one_pending_friend
+			ON split_payment_claims (user_id, friend_id) WHERE status = 'pending'`,
+		`ALTER TABLE split_payment_claims
+			DROP CONSTRAINT IF EXISTS split_payment_claims_status_check`,
+		`ALTER TABLE split_payment_claims
+			ADD CONSTRAINT split_payment_claims_status_check
+			CHECK (status IN ` + sqlList(models.SplitPaymentClaimStatuses) + `)`,
+		`ALTER TABLE split_payment_claims
+			DROP CONSTRAINT IF EXISTS split_payment_claims_amount_check`,
+		`ALTER TABLE split_payment_claims
+			ADD CONSTRAINT split_payment_claims_amount_check CHECK (amount > 0)`,
+		// See migrations/0091_add_split_bill_split_with_group.sql.
+		`ALTER TABLE split_bills ADD COLUMN IF NOT EXISTS split_with_group BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
@@ -1413,6 +1529,27 @@ func coreSchemaStatements() []string {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_refund_due_unique
 			ON notifications (user_id, type, action_url)
 			WHERE type = 'refund.due'`,
+		// See migrations/0087_add_entry_refund_receipts.sql. AutoMigrate adds
+		// the columns; the keys are replaced rather than trusted, because a
+		// GORM-made one would be NO ACTION and block deleting either entry.
+		`ALTER TABLE entries
+			ADD COLUMN IF NOT EXISTS refund_resolved_at TIMESTAMPTZ,
+			ADD COLUMN IF NOT EXISTS refund_entry_id BIGINT,
+			ADD COLUMN IF NOT EXISTS refund_of_entry_id BIGINT,
+			ADD COLUMN IF NOT EXISTS refund_split JSONB`,
+		`ALTER TABLE entries DROP CONSTRAINT IF EXISTS fk_entries_refund_entry`,
+		`ALTER TABLE entries ADD CONSTRAINT fk_entries_refund_entry
+			FOREIGN KEY (refund_entry_id) REFERENCES entries(id) ON DELETE SET NULL`,
+		`ALTER TABLE entries DROP CONSTRAINT IF EXISTS fk_entries_refund_of_entry`,
+		`ALTER TABLE entries ADD CONSTRAINT fk_entries_refund_of_entry
+			FOREIGN KEY (refund_of_entry_id) REFERENCES entries(id) ON DELETE SET NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_refund_entry_id
+			ON entries (refund_entry_id) WHERE refund_entry_id IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_refund_of_entry_id
+			ON entries (refund_of_entry_id) WHERE refund_of_entry_id IS NOT NULL`,
+		`UPDATE entries
+			SET refund_resolved_at = updated_at
+			WHERE refund_status IN ('received', 'written_off') AND refund_resolved_at IS NULL`,
 		`UPDATE entries
 			SET type = LOWER(type)
 			WHERE LOWER(type) IN ('expense', 'income')`,
@@ -1695,6 +1832,13 @@ func coreSchemaStatements() []string {
 		`CREATE INDEX IF NOT EXISTS idx_split_settlements_counterparty_status
 			ON split_settlements (counterparty_user_id, status)
 			WHERE counterparty_user_id IS NOT NULL`,
+		// See migrations/0086_add_split_settlement_idempotency.sql: a "paid" or
+		// "received" on a friend's EMI sent again finds the first settlement.
+		`ALTER TABLE split_settlements
+			ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_settlements_user_idempotency
+			ON split_settlements (user_id, idempotency_key)
+			WHERE idempotency_key IS NOT NULL`,
 		// See migrations/0058_feedback_attachments.sql.
 		`ALTER TABLE feedbacks
 			ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
@@ -1956,6 +2100,86 @@ func coreSchemaStatements() []string {
 		`ALTER TABLE card_emi_installments
 			ADD CONSTRAINT card_emi_installments_status_check
 			CHECK (status IN ('scheduled', 'billed', 'paid'))`,
+		// Friend's EMI: see migrations/0085_create_emi_plan_payers.sql. The
+		// models are deliberately not in AutoMigrate, so these foreign keys
+		// are the only ones and they cascade as written.
+		`CREATE TABLE IF NOT EXISTS emi_plan_payers (
+			id BIGSERIAL PRIMARY KEY,
+			plan_id BIGINT NOT NULL REFERENCES card_emi_plans(id) ON DELETE CASCADE,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			friend_id BIGINT NOT NULL REFERENCES split_friends(id) ON DELETE CASCADE,
+			group_id BIGINT NOT NULL REFERENCES split_groups(id) ON DELETE CASCADE,
+			counterparty_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+			monthly_amount NUMERIC(19,2) NOT NULL,
+			first_month_extra NUMERIC(19,2) NOT NULL DEFAULT 0,
+			pay_by_day INTEGER NOT NULL,
+			status VARCHAR(16) NOT NULL DEFAULT 'pending',
+			requested_at TIMESTAMPTZ,
+			request_reminded_at TIMESTAMPTZ,
+			responded_at TIMESTAMPTZ,
+			reminders_muted BOOLEAN NOT NULL DEFAULT FALSE,
+			last_viewed_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_plan_payers_plan
+			ON emi_plan_payers (plan_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_user
+			ON emi_plan_payers (user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_counterparty
+			ON emi_plan_payers (counterparty_user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_group
+			ON emi_plan_payers (group_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_plan_payers_friend
+			ON emi_plan_payers (friend_id)`,
+		`ALTER TABLE emi_plan_payers
+			DROP CONSTRAINT IF EXISTS emi_plan_payers_status_check`,
+		`ALTER TABLE emi_plan_payers
+			ADD CONSTRAINT emi_plan_payers_status_check
+			CHECK (status IN ` + sqlList(models.EMIPayerStatuses) + `)`,
+		`ALTER TABLE emi_plan_payers
+			DROP CONSTRAINT IF EXISTS emi_plan_payers_terms_check`,
+		`ALTER TABLE emi_plan_payers
+			ADD CONSTRAINT emi_plan_payers_terms_check
+			CHECK (monthly_amount > 0 AND first_month_extra >= 0 AND pay_by_day BETWEEN 1 AND 31)`,
+		`CREATE TABLE IF NOT EXISTS emi_payer_dues (
+			id BIGSERIAL PRIMARY KEY,
+			payer_id BIGINT NOT NULL REFERENCES emi_plan_payers(id) ON DELETE CASCADE,
+			installment_id BIGINT NOT NULL REFERENCES card_emi_installments(id) ON DELETE CASCADE,
+			seq INTEGER NOT NULL,
+			pay_by DATE NOT NULL,
+			amount NUMERIC(19,2) NOT NULL,
+			split_bill_id BIGINT REFERENCES split_bills(id) ON DELETE SET NULL,
+			nudged_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_payer_dues_installment
+			ON emi_payer_dues (installment_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_payer_dues_payer
+			ON emi_payer_dues (payer_id, seq)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_payer_dues_bill
+			ON emi_payer_dues (split_bill_id)`,
+		`ALTER TABLE emi_payer_dues
+			DROP CONSTRAINT IF EXISTS emi_payer_dues_amount_check`,
+		`ALTER TABLE emi_payer_dues
+			ADD CONSTRAINT emi_payer_dues_amount_check CHECK (amount > 0)`,
+		`CREATE TABLE IF NOT EXISTS emi_payer_reminders (
+			id BIGSERIAL PRIMARY KEY,
+			due_id BIGINT NOT NULL REFERENCES emi_payer_dues(id) ON DELETE CASCADE,
+			stage VARCHAR(24) NOT NULL,
+			notification_id BIGINT REFERENCES notifications(id) ON DELETE SET NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_payer_reminder_once
+			ON emi_payer_reminders (due_id, stage)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_payer_reminders_notification
+			ON emi_payer_reminders (notification_id)`,
+		`ALTER TABLE emi_payer_reminders
+			DROP CONSTRAINT IF EXISTS emi_payer_reminders_stage_check`,
+		`ALTER TABLE emi_payer_reminders
+			ADD CONSTRAINT emi_payer_reminders_stage_check
+			CHECK (stage IN ` + sqlList(models.EMIPayerReminderStages) + `)`,
 		// See migrations/0073_resolve_answered_autopay_notifications.sql.
 		// Confirm and Fix it used to mark an autopay notification read but not
 		// resolved, so answered ones stayed in Needs you. Idempotent.
@@ -1968,6 +2192,12 @@ func coreSchemaStatements() []string {
 				AND o.status IN ('confirmed', 'reverted')
 				AND (notifications.id = o.notification_id
 					OR notifications.action_url = '/subscription-occurrences/' || o.id)`,
+		// See migrations/0088_backfill_server_entry_modes.sql. Entries the server
+		// wrote onto an account (card EMIs, statement lines, card-bill payments)
+		// had no mode; they take the one their account implies. Once only: a
+		// builder that forgets the mode again should show up, not be quietly
+		// filled on the next deploy.
+		backfillServerEntryModesStatement(),
 		// See migrations/0079_tag_test_users.sql. Accounts that are not real
 		// customers stay usable but drop out of the admin console's numbers.
 		`ALTER TABLE users

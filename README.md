@@ -1,6 +1,6 @@
 # Finnri API
 
-**Track money. Save money.** Finnri is an Indian money app: people log what they spend and earn by voice, text, a bill scan or a tap, see where their salary leaks, get back what friends owe them, and save towards goals. This is its Go API (Go 1.24, Gin, GORM, PostgreSQL), serving the Android app (`finnri-app`) and the website and dashboard (`finnri-web`). AI drafts entries with a confirm-first policy; nothing is saved until the user confirms.
+**Track money. Save money.** Finnri is an Indian money app: people log what they spend and earn by voice, text, a bill scan or a tap, see where their salary leaks, get back what friends owe them, and save towards goals. This is its Go API (Go 1.26, Gin, GORM, PostgreSQL), serving the Android app (`finnri-app`) and the website and dashboard (`finnri-web`). AI drafts entries with a confirm-first policy; nothing is saved until the user confirms.
 
 Rules for agents and contributors: [CLAUDE.md](CLAUDE.md). How it's built: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/API_SPEC.md](docs/API_SPEC.md) (the contract is [openapi.yaml](openapi.yaml)), [docs/DATA_MODEL.md](docs/DATA_MODEL.md), [docs/AI_PARSING.md](docs/AI_PARSING.md).
 

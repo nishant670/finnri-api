@@ -109,13 +109,66 @@ func TestCancelEntryKey(t *testing.T) {
 		}
 	})
 
-	t.Run("deleting the entry leaves the key usable", func(t *testing.T) {
+	// A save whose answer was lost, then deleted from another screen or phone,
+	// must not come back when the first phone resends it. It used to: 201 and
+	// a new entry.
+	t.Run("a deleted entry is not saved again by a resend", func(t *testing.T) {
 		key := "day-abc-deleted"
 		created := createdEntry(t, router, owner.Token, key)
+		before := entryCount(owner.User.ID)
 		performJSONRequest[map[string]any](
 			t, router, http.MethodDelete, "/v1/entries/"+strconv.FormatUint(uint64(created.ID), 10), owner.Token, nil, http.StatusOK,
 		)
-		createdEntry(t, router, owner.Token, key)
+		for range 2 {
+			response := postWithKey(router, owner.Token, key)
+			if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "entry_deleted") {
+				t.Fatalf("resend after delete returned %d: %s", response.Code, response.Body.String())
+			}
+		}
+		if got := entryCount(owner.User.ID); got != before-1 {
+			t.Fatalf("entries = %d after resend, want %d", got, before-1)
+		}
+		// Cancel must say so too: "not saved" would tell a tray to save
+		// that money another way, which brings it back under a new key.
+		for range 2 {
+			got := performJSONRequest[map[string]any](
+				t, router, http.MethodPost, "/v1/entry-keys/"+key+"/cancel", owner.Token, nil, http.StatusOK,
+			)
+			if got["saved"] != false || got["cancelled"] != false || got["deleted"] != true {
+				t.Fatalf("cancel after delete = %#v, want saved=false cancelled=false deleted=true", got)
+			}
+		}
+		if response := postWithKey(router, owner.Token, key); response.Code != http.StatusConflict ||
+			!strings.Contains(response.Body.String(), "entry_deleted") {
+			t.Fatalf("resend after cancel returned %d: %s", response.Code, response.Body.String())
+		}
+	})
+
+	t.Run("every way of deleting an entry retires its key", func(t *testing.T) {
+		// Entries removed with something else (a split bill, an EMI plan's
+		// conversion, a statement) go through the same rule: the key's claim
+		// stays, the entry is gone, so the key is spent.
+		key := "day-abc-removed-directly"
+		created := createdEntry(t, router, owner.Token, key)
+		if err := database.DB.Delete(&models.Entry{}, created.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if response := postWithKey(router, owner.Token, key); response.Code != http.StatusConflict {
+			t.Fatalf("resend after a direct delete returned %d: %s", response.Code, response.Body.String())
+		}
+	})
+
+	t.Run("a fresh key still saves once", func(t *testing.T) {
+		key := "day-abc-fresh"
+		first := createdEntry(t, router, owner.Token, key)
+		replay := postWithKey(router, owner.Token, key)
+		if replay.Code != http.StatusOK || replay.Header().Get("Idempotency-Replayed") != "true" {
+			t.Fatalf("replay returned %d: %s", replay.Code, replay.Body.String())
+		}
+		var again models.Entry
+		if err := json.Unmarshal(replay.Body.Bytes(), &again); err != nil || again.ID != first.ID {
+			t.Fatalf("replay gave entry %d, want %d (%v)", again.ID, first.ID, err)
+		}
 	})
 
 	cancel("", "day-abc", http.StatusUnauthorized)

@@ -35,6 +35,9 @@ type splitFriendInput struct {
 	Name  string `json:"name"`
 	Email string `json:"email"`
 	Phone string `json:"phone"`
+	// UPIID is optional and a pointer: an update from a build that does not
+	// send it keeps the saved one instead of clearing it (B5).
+	UPIID *string `json:"upi_id"`
 }
 
 type splitParticipantInput struct {
@@ -271,6 +274,7 @@ func (s *Server) createSplitFriend(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_friend"})
 		return
 	}
+	friend.ShowUPIID()
 	c.JSON(http.StatusCreated, friend)
 }
 
@@ -404,11 +408,17 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		// The arriving member needs a row of their own for everybody already in
 		// the group, and everybody already in needs one for them. Without it
 		// they can name nobody but themselves — see SplitGroupMemberLink.
-		return syncSplitGroupMemberLinks(tx, group.ID)
+		if err := syncSplitGroupMemberLinks(tx, group.ID); err != nil {
+			return err
+		}
+		// Expenses the owner recorded as "split with everyone" take them in.
+		return resplitGroupSharedBills(tx, group.ID)
 	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_accept_split_group_invite"})
 		return
 	}
+	// Taking the new member in can have given them shares past the limit.
+	checkSplitGroupBalanceAlerts(database.DB, group.ID)
 
 	// Accepting is reading: the invite prompt, the notifications screen and a
 	// deep link all land here, and none of them should leave the invitation
@@ -417,6 +427,10 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		Where("user_id = ? AND type = ? AND read_at IS NULL", userID, "split.group_invite.received").
 		Where("action_url = ?", fmt.Sprintf("/invite/split/%s", strings.TrimSpace(c.Param("token")))).
 		Update("read_at", time.Now()).Error
+
+	// Joining the group of an EMI the owner put them on: now that they have an
+	// account, the request to accept it can reach them.
+	linkEMIPayersForJoinedMember(database.DB, group.ID, friend.ID, time.Now())
 
 	_ = createNotification(
 		owner.ID,
@@ -860,6 +874,9 @@ func (s *Server) listSplitFriends(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_friends"})
 		return
 	}
+	for index := range friends {
+		friends[index].ShowUPIID()
+	}
 	c.JSON(http.StatusOK, friends)
 }
 
@@ -900,6 +917,7 @@ func (s *Server) updateSplitFriend(c *gin.Context) {
 		}
 		_ = database.DB.First(&friend, friend.ID).Error
 	}
+	friend.ShowUPIID()
 	c.JSON(http.StatusOK, friend)
 }
 
@@ -956,7 +974,8 @@ func (s *Server) archiveSplitFriend(c *gin.Context) {
 				return err
 			}
 		}
-		return nil
+		// Somebody archived cannot go on being billed an EMI every month.
+		return endEMIPayersForArchivedFriend(tx, userID, id)
 	})
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
@@ -966,6 +985,9 @@ func (s *Server) archiveSplitFriend(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_archive_split_friend"})
 		return
 	}
+	// And the other way round: archiving the row for somebody whose EMI the
+	// caller was paying back stops that EMI's reminders, and they are told.
+	stopEMIPayersForArchivedOwnerRow(database.DB, userID, id)
 	c.JSON(http.StatusOK, gin.H{"message": "split friend archived"})
 }
 
@@ -1188,7 +1210,15 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 				addedFriendIDs = append(addedFriendIDs, friendID)
 			}
 		}
-		return syncSplitGroupMemberLinks(tx, group.ID)
+		if err := syncSplitGroupMemberLinks(tx, group.ID); err != nil {
+			return err
+		}
+		// Only an arrival re-divides. Taking somebody off leaves the shares
+		// alone; the next arrival divides over the roster as it is then.
+		if len(addedFriendIDs) > 0 {
+			return resplitGroupSharedBills(tx, group.ID)
+		}
+		return nil
 	}); err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_group_not_found"})
@@ -1427,6 +1457,12 @@ func (s *Server) archiveSplitGroup(c *gin.Context) {
 			return gorm.ErrRecordNotFound
 		}
 
+		// A group that holds a friend's EMI: its bills go below, so the dues
+		// that point at them go here, first, and the payer ends.
+		if err := endEMIPayersForArchivedGroup(tx, id); err != nil {
+			return err
+		}
+
 		// Settlements first, and unconditionally: they are not attached to a
 		// bill, so an early return on "this group had no bills" would leave
 		// them behind. A settlement closes debts from this group's expenses,
@@ -1556,6 +1592,9 @@ func (s *Server) leaveSplitGroup(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_leave_split_group"})
 		return
 	}
+	// Leaving the group of an EMI they were paying back stops its reminders,
+	// and the owner is told.
+	stopEMIPayerForLeavingMember(database.DB, id, userID)
 	c.JSON(http.StatusOK, gin.H{"message": "split group left"})
 }
 
@@ -1602,6 +1641,10 @@ func (s *Server) createSplitBill(c *gin.Context) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"group_id": "must be a group you can access"}})
 			return
 		}
+	}
+	// A plan's group holds that EMI and nothing else.
+	if refuseBillInEMIGroup(c, input.GroupID) {
+		return
 	}
 
 	var bill models.SplitBill
@@ -1743,7 +1786,21 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 		if err := tx.Where("user_id = ? AND id = ?", userID, id).First(&bill).Error; err != nil {
 			return err
 		}
+		// One month of a friend's EMI is changed from the plan, not here.
+		if isDue, err := splitBillIsEMIDue(tx, bill.ID); err != nil {
+			return err
+		} else if isDue {
+			return errSplitBillIsEMIDue
+		}
 		previousGroupID = derefUint(bill.GroupID)
+		// Nor is an ordinary bill moved into a plan's group.
+		if input.GroupID != nil && *input.GroupID != previousGroupID {
+			if holds, err := splitGroupHoldsEMI(tx, *input.GroupID); err != nil {
+				return err
+			} else if holds {
+				return errSplitGroupHoldsEMI
+			}
+		}
 		previousFiles = []string{bill.Attachment}
 		// Omission from an older split client must not detach its transaction.
 		if input.EntryID != nil {
@@ -1790,6 +1847,8 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 			}
 			copyEntryDetailsToSplitBill(&bill, entry)
 		}
+		// Shares named by hand replace "split with everyone who joins".
+		bill.SplitWithGroup = false
 		if err := tx.Save(&bill).Error; err != nil {
 			return err
 		}
@@ -1809,6 +1868,14 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"total_amount": "update refund details in the linked transaction first"}})
 			return
 		}
+		if err == errSplitBillIsEMIDue {
+			respondSplitBillIsEMIDue(c)
+			return
+		}
+		if err == errSplitGroupHoldsEMI {
+			respondSplitGroupHoldsEMI(c)
+			return
+		}
 		if err == gorm.ErrRecordNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_bill_not_found"})
 			return
@@ -1823,6 +1890,18 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 	applySplitBillViewerPermissions(&bill, userID)
 	decorateSplitBillForViewer(database.DB, &bill, userID)
 	c.JSON(http.StatusOK, bill)
+}
+
+// errSplitBillIsEMIDue stops the ordinary bill editor changing one month of a
+// friend's EMI. That bill exists because a card instalment was billed; its
+// amount, its date and whether it exists at all follow the plan.
+var errSplitBillIsEMIDue = errors.New("split_bill_is_emi_due")
+
+func respondSplitBillIsEMIDue(c *gin.Context) {
+	c.JSON(http.StatusConflict, gin.H{
+		"error":   errSplitBillIsEMIDue.Error(),
+		"message": "This is one month of an EMI. Change it from the EMI plan.",
+	})
 }
 
 func (s *Server) deleteSplitBill(c *gin.Context) {
@@ -1844,6 +1923,13 @@ func (s *Server) deleteSplitBill(c *gin.Context) {
 		}
 		if len(found) > 0 {
 			deletedGroupID, receipt = derefUint(found[0].GroupID), found[0].Attachment
+			// A due and its bill are written and removed together, from the
+			// plan. Deleting the bill alone would leave the due behind.
+			if isDue, err := splitBillIsEMIDue(tx, id); err != nil {
+				return err
+			} else if isDue {
+				return errSplitBillIsEMIDue
+			}
 		}
 		if err := tx.Where("user_id = ? AND bill_id = ?", userID, id).Delete(&models.SplitParticipant{}).Error; err != nil {
 			return err
@@ -1859,6 +1945,10 @@ func (s *Server) deleteSplitBill(c *gin.Context) {
 	}); err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_bill_not_found"})
+			return
+		}
+		if err == errSplitBillIsEMIDue {
+			respondSplitBillIsEMIDue(c)
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_split_bill"})
@@ -1954,7 +2044,13 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	if counterpartyID != nil {
 		settlement.Status = models.SplitSettlementPending
 	}
-	if err := database.DB.Create(&settlement).Error; err != nil {
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&settlement).Error; err != nil {
+			return err
+		}
+		// Shares paid against stop following the group's roster.
+		return freezeSharedSplitsForSettlement(tx, settlement)
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
 		return
 	}
@@ -1966,6 +2062,9 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		}
 	}
 	checkSplitGroupBalanceAlerts(database.DB, derefUint(settlement.GroupID))
+	// Settling up in an EMI's group pays its months, whichever screen it came
+	// from: a month that is now covered stops reminding.
+	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
 	c.JSON(http.StatusCreated, settlement)
 }
 
@@ -2393,22 +2492,34 @@ func (input splitFriendInput) validate() map[string]string {
 	if strings.TrimSpace(input.Phone) != "" && identity.NormalizePhone(input.Phone) == "" {
 		fields["phone"] = "must contain at least 10 digits"
 	}
+	if input.UPIID != nil {
+		if _, ok := normalizeUPIID(*input.UPIID); !ok {
+			fields["upi_id"] = "must look like name@bank"
+		}
+	}
 	return fields
 }
 
 func (input splitFriendInput) toModel(userID uint) models.SplitFriend {
-	return models.SplitFriend{
+	friend := models.SplitFriend{
 		UserID: userID,
 		Name:   strings.TrimSpace(input.Name),
 		Email:  strings.TrimSpace(input.Email),
 		Phone:  strings.TrimSpace(input.Phone),
 	}
+	if input.UPIID != nil {
+		friend.UPIID, _ = normalizeUPIID(*input.UPIID)
+	}
+	return friend
 }
 
 func (input splitFriendInput) apply(friend *models.SplitFriend) {
 	friend.Name = strings.TrimSpace(input.Name)
 	friend.Email = strings.TrimSpace(input.Email)
 	friend.Phone = strings.TrimSpace(input.Phone)
+	if input.UPIID != nil {
+		friend.UPIID, _ = normalizeUPIID(*input.UPIID)
+	}
 }
 
 var splitGroupKinds = map[string]bool{"trip": true, "home": true, "couple": true, "other": true}
@@ -3576,6 +3687,24 @@ func validateEntrySplitReferences(userID uint, input *entrySplitInput) (gin.H, e
 		}
 	}
 
+	if input.SplitWithGroup {
+		// Splitting with whoever joins is the owner's call, because the shares
+		// it writes are debts in the owner's own namespace. The participants
+		// are worked out from the roster when the bill is written.
+		input.Participants = nil
+		if len(fields) > 0 || input.GroupID == nil {
+			return fields, nil
+		}
+		var group models.SplitGroup
+		if err := database.DB.First(&group, *input.GroupID).Error; err != nil {
+			return nil, err
+		}
+		if group.UserID != userID {
+			fields["split.split_with_group"] = "only the group's owner can split an expense with everyone who joins"
+		}
+		return fields, nil
+	}
+
 	for index := range input.Participants {
 		if input.Participants[index].FriendID == nil {
 			continue
@@ -3800,25 +3929,41 @@ func createEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *e
 			return err
 		}
 		if group.UserID == userID {
-			if _, err := createSplitGroupMembers(tx, userID, *groupID, friendIDs); err != nil {
+			added, err := createSplitGroupMembers(tx, userID, *groupID, friendIDs)
+			if err != nil {
 				return err
 			}
 			if err := syncSplitGroupMemberLinks(tx, *groupID); err != nil {
 				return err
 			}
+			// Somebody named here for the first time is now in the group, so
+			// its split-with-everyone expenses take them in too.
+			if len(added) > 0 {
+				if err := resplitGroupSharedBills(tx, *groupID); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
 	entryID := entry.ID
+	// A refund shared with this split came off the bill's total; an edit
+	// keeps it off, so the bill still adds up to what the expense cost.
+	total := entry.Amount
+	if entry.RefundSplit != nil && entry.RefundSplit.Amount < total {
+		total -= entry.RefundSplit.Amount
+	}
 	bill := models.SplitBill{
 		UserID:      userID,
 		EntryID:     &entryID,
 		GroupID:     groupID,
 		Title:       entry.Title,
-		TotalAmount: entry.Amount,
+		TotalAmount: total,
 		Currency:    entry.Currency,
 		Date:        entry.Date,
 		Notes:       strings.TrimSpace(input.Notes),
+		// Validation only lets the group's owner ask for this.
+		SplitWithGroup: input.SplitWithGroup && groupID != nil,
 	}
 	copyEntryDetailsToSplitBill(&bill, entry)
 	if bill.Title == "" {
@@ -3844,14 +3989,31 @@ func createEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *e
 	} else {
 		return err
 	}
+	if bill.SplitWithGroup {
+		var group models.SplitGroup
+		if err := tx.First(&group, *bill.GroupID).Error; err != nil {
+			return err
+		}
+		return writeGroupShares(tx, bill, group)
+	}
 	for index := range participants {
 		participants[index].BillID = bill.ID
+	}
+	if len(participants) == 0 {
+		return nil
 	}
 	return tx.Create(&participants).Error
 }
 
 func replaceEntrySplitBill(tx *gorm.DB, userID uint, entry models.Entry, input *entrySplitInput) error {
 	if input == nil {
+		if entry.RefundSplit != nil {
+			// No split left for a shared refund to have cut.
+			if err := tx.Model(&models.Entry{}).Where("id = ?", entry.ID).
+				Update("refund_split", nil).Error; err != nil {
+				return err
+			}
+		}
 		return deleteEntrySplitBills(tx, userID, entry.ID)
 	}
 	return createEntrySplitBill(tx, userID, entry, input)

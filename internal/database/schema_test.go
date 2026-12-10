@@ -3,6 +3,8 @@ package database
 import (
 	"strings"
 	"testing"
+
+	"finnri/internal/models"
 )
 
 func TestRuntimeSchemaIncludesDataIntegrityConstraints(t *testing.T) {
@@ -146,6 +148,32 @@ func TestAppReleaseChecksAllowEveryValueTheEditorSends(t *testing.T) {
 	}
 }
 
+// The friend's-EMI tables exist only through these statements (the models are
+// not in AutoMigrate), and their CHECKs are built from the lists the handlers
+// and the reminder job write. Pinned here because SQLite applies none of it.
+func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
+	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS emi_plan_payers",
+		"CREATE TABLE IF NOT EXISTS emi_payer_dues",
+		"CREATE TABLE IF NOT EXISTS emi_payer_reminders",
+		"CHECK (status IN ('pending', 'accepted', 'declined', 'stopped', 'ended'))",
+		"CHECK (stage IN ('due_soon', 'due', 'overdue_1', 'overdue_2', 'overdue_3', 'overdue_4', 'overdue_5', 'nudge_suggested'))",
+		"idx_emi_plan_payers_plan",
+		"idx_emi_payer_dues_installment",
+		"ON emi_payer_reminders (due_id, stage)",
+		"REFERENCES emi_payer_dues(id) ON DELETE CASCADE",
+		"REFERENCES notifications(id) ON DELETE SET NULL",
+		// A retried "paid" / "received" is caught by this index.
+		"ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)",
+		"ON split_settlements (user_id, idempotency_key)",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("runtime schema must contain %q", want)
+		}
+	}
+}
+
 // AutoMigrate creates payments with GORM's NO ACTION foreign keys, which made
 // deleting anyone who had ever paid fail. The runtime statements must replace
 // them so the payment is kept and only loses the link to the deleted user.
@@ -161,5 +189,28 @@ func TestPaymentForeignKeysLetTheUserGo(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("runtime schema must include %q", want)
 		}
+	}
+}
+
+// Server-written entries on an account take the account's mode (0088): every
+// type the HTTP layer maps is in the backfill, and it runs once.
+func TestRuntimeSchemaBackfillsServerEntryModes(t *testing.T) {
+	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	wants := []string{
+		"UPDATE entries SET mode = CASE accounts.type",
+		"COALESCE(entries.mode, '') = ''",
+		"WHERE name = '0088_backfill_server_entry_modes'",
+		"INSERT INTO schema_repairs (name) VALUES ('0088_backfill_server_entry_modes')",
+	}
+	for accountType, mode := range models.AccountTypePaymentModes {
+		wants = append(wants, "WHEN '"+accountType+"' THEN '"+mode+"'")
+	}
+	for _, want := range wants {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("runtime schema is missing %q", want)
+		}
+	}
+	if strings.Contains(backfillServerEntryModesStatement(), "'other'") {
+		t.Fatal("an \"other\" account implies no mode and must not be backfilled")
 	}
 }
