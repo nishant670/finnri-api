@@ -10,6 +10,7 @@ import (
 	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 	"gorm.io/gorm/clause"
 )
 
@@ -22,6 +23,9 @@ var maintenanceState struct {
 type maintenanceResult struct {
 	ExpiredCreditGrants     int
 	AnonymousGuestRetention billing.AnonymousGuestRetentionResult
+	// UploadSweepError is why the upload sweep failed or refused to act. It does
+	// not fail the run: the jobs before it are done, and their counts are logged.
+	UploadSweepError error
 }
 
 func startMaintenanceJobs(jobs *backgroundJobs, cfg *config.Config) {
@@ -46,10 +50,14 @@ func runMaintenanceAndLog(cfg *config.Config) {
 	if err != nil {
 		maintenanceState.LastError = err.Error()
 		maintenanceState.Unlock()
-		log.Printf("maintenance jobs failed: %v", err)
+		monitoring.ReportFailure("maintenance", err)
 		return
 	}
 	maintenanceState.LastError = ""
+	if result.UploadSweepError != nil {
+		// Still shown on the admin page, without hiding the counts below.
+		maintenanceState.LastError = fmt.Sprintf("sweep uploads: %v", result.UploadSweepError)
+	}
 	maintenanceState.Unlock()
 	log.Printf(
 		"maintenance jobs completed: expired_credit_grants=%d anonymous_guest_ai_usage=%d anonymous_guest_limit_events=%d anonymous_guest_daily_usage=%d anonymous_guest_keys=%d anonymous_guest_credit_ledger=%d anonymous_guest_credit_grants=%d",
@@ -94,7 +102,16 @@ func runMaintenanceOnce(cfg *config.Config) (maintenanceResult, error) {
 	if err := recountDailyActiveUsersOnce(); err != nil {
 		return maintenanceResult{}, fmt.Errorf("recount daily active users: %w", err)
 	}
-	return maintenanceResult{ExpiredCreditGrants: expired, AnonymousGuestRetention: retention}, nil
+	// Last, so a problem with the files never holds up the work above. A sweep
+	// that fails or refuses is logged and reported, and the run still counts.
+	uploads, sweepErr := sweepUploads(uploadSweepOptionsFrom(cfg, time.Now().UTC()))
+	log.Printf("upload_sweep mode=%s recorded=%d unused=%d unused_bytes=%d marked=%d trashed=%d deferred=%d purged=%d restored=%d in_trash=%d refusal=%q unrecognised_files=%d",
+		cfg.UploadSweepMode, uploads.Recorded, uploads.Candidates, uploads.CandidateSize, uploads.Marked, uploads.Trashed,
+		uploads.Deferred, uploads.Purged, uploads.Restored, uploads.InTrash, uploads.Refusal, uploads.Unrecorded)
+	if sweepErr != nil {
+		log.Printf("upload_sweep_failed mode=%s err=%v", cfg.UploadSweepMode, sweepErr)
+	}
+	return maintenanceResult{ExpiredCreditGrants: expired, AnonymousGuestRetention: retention, UploadSweepError: sweepErr}, nil
 }
 
 func rollupAdminDailyMetrics(day time.Time) error {

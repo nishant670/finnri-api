@@ -15,6 +15,7 @@ import (
 	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 // The monthly review is the app's only closed retention loop: one message a
@@ -356,7 +357,7 @@ func startMonthlyReviewJob(jobs *backgroundJobs, cfg *config.Config) {
 	jobs.start("monthly_review", time.Hour, func() {
 		sent, err := runMonthlyReviewOnce(time.Now().In(location), location)
 		if err != nil {
-			log.Printf("monthly review job failed: %v", err)
+			monitoring.ReportFailure("monthly_review", err)
 			return
 		}
 		if sent > 0 {
@@ -528,7 +529,7 @@ func (s *Server) getMonthlyReview(c *gin.Context) {
 
 	review, err := buildMonthlyReview(userID, month, dateRange)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_monthly_review"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_monthly_review"}, "failed_load_monthly_review", err)
 		return
 	}
 
@@ -556,12 +557,12 @@ func (s *Server) sendMonthlyReviewNow(c *gin.Context) {
 
 	dateRange, err := monthlyReviewRange(month, location)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"}, "failed_send_monthly_review", err)
 		return
 	}
 	sent, err := sendMonthlyReview(userID, month, dateRange)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"}, "failed_send_monthly_review", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"month": month, "sent": sent})

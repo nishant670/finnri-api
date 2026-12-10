@@ -82,6 +82,18 @@ func resolveAccountLink(userID uint, account *models.Account, input accountInput
 			fields["type"] = "cannot change while a debit card or UPI account pays from this account"
 		}
 	}
+	// A credit card's figures never read transfers (a card is paid with Pay
+	// bill), so an account that money was moved into or out of cannot become
+	// one: the moved money would vanish from both sides.
+	if account.ID != 0 && normalizeAccountType(account.Type) == "credit_card" {
+		count, err := accountTransferCount(database.DB, userID, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			fields["type"] = "cannot become a credit card while transfers move money into or out of it"
+		}
+	}
 	account.LinkedAccountID = desired
 	return fields, nil
 }
@@ -98,7 +110,7 @@ func linkedAccountIDs(tx *gorm.DB, userID, accountID uint) ([]uint, error) {
 
 // potNet is money in less money out across an account and every way to pay
 // linked to it, in paise. For an account nothing links to, that is just its
-// own entries.
+// own entries. Transfers into and out of the pot count too.
 func potNet(tx *gorm.DB, userID, accountID uint) (models.Money, error) {
 	members, err := linkedAccountIDs(tx, userID, accountID)
 	if err != nil {
@@ -116,7 +128,11 @@ func potNet(tx *gorm.DB, userID, accountID uint) (models.Money, error) {
 		Scan(&totals).Error; err != nil {
 		return 0, err
 	}
-	return models.Money(math.Round((totals.Received - totals.Spent) * 100)), nil
+	moved, err := transferNetFor(tx, userID, members)
+	if err != nil {
+		return 0, err
+	}
+	return models.Money(math.Round((totals.Received-totals.Spent)*100)) + moved, nil
 }
 
 // accountShowsBalance says whether an account reports a running balance: the

@@ -1,6 +1,7 @@
 package database
 
 import (
+	"log"
 	"sort"
 	"strings"
 
@@ -67,6 +68,7 @@ func migrate(db *gorm.DB) error {
 		&models.PaymentRefund{},
 		&models.PaymentWebhookEvent{},
 		&models.ProductEvent{},
+		&models.Upload{},
 	); err != nil {
 		return err
 	}
@@ -220,10 +222,78 @@ func ensureRuntimeSchema(db *gorm.DB) error {
 			return err
 		}
 	}
-	return nil
+	return ensureUploadLookupIndexes()
 }
 
 func runtimeSchemaStatements() []string {
+	return append(coreSchemaStatements(), uploadSchemaStatements()...)
+}
+
+// uploadSchemaStatements: see migrations/0083_create_uploads.sql and
+// 0092_add_upload_sweep_quarantine.sql. AutoMigrate creates the uploads table
+// and its created_at index from the model.
+func uploadSchemaStatements() []string {
+	return []string{
+		`CREATE INDEX IF NOT EXISTS idx_uploads_user_created
+			ON uploads (user_id, created_at)`,
+		`ALTER TABLE uploads ADD COLUMN IF NOT EXISTS trashed_at TIMESTAMPTZ`,
+		`ALTER TABLE uploads ADD COLUMN IF NOT EXISTS sweep_verdict VARCHAR(16) NOT NULL DEFAULT ''`,
+		`ALTER TABLE uploads ADD COLUMN IF NOT EXISTS sweep_checked_at TIMESTAMPTZ`,
+		// On its own, and allowed to fail: the indexes below are only for speed,
+		// so a database that will not give the extension still deploys.
+		// ensureUploadLookupIndexes says so in the log; pgx drops the warning.
+		`DO $$
+		BEGIN
+			CREATE EXTENSION IF NOT EXISTS pg_trgm;
+		EXCEPTION WHEN OTHERS THEN
+			RAISE WARNING 'pg_trgm unavailable (%); upload lookups stay unindexed', SQLERRM;
+		END
+		$$`,
+	}
+}
+
+// uploadLookupIndexStatements are the trigram indexes that make "which record
+// names this file" an index lookup; the queries use LIKE '%name%', which an
+// ordinary index cannot serve.
+//
+// One statement each, run one at a time. Together in one block they held SHARE
+// locks on all four tables until the last index was built, on every deploy;
+// apart, each table is locked only for its own index.
+func uploadLookupIndexStatements() []string {
+	return []string{
+		`CREATE INDEX IF NOT EXISTS idx_entries_attachment_trgm
+			ON entries USING gin (attachment gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_bills_attachment_trgm
+			ON split_bills USING gin (attachment gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_groups_photo_url_trgm
+			ON split_groups USING gin (photo_url gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_feedbacks_attachments_trgm
+			ON feedbacks USING gin ((attachments::text) gin_trgm_ops)`,
+	}
+}
+
+// ensureUploadLookupIndexes builds those indexes when the database has pg_trgm
+// and says so in the deploy log when it does not.
+func ensureUploadLookupIndexes() error {
+	var available bool
+	if err := DB.Raw(`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')`).
+		Scan(&available).Error; err != nil {
+		return err
+	}
+	if !available {
+		log.Printf("pg_trgm_unavailable: the extension could not be created, so upload reference lookups " +
+			"are unindexed (slower, still correct). Nothing else depends on it.")
+		return nil
+	}
+	for _, statement := range uploadLookupIndexStatements() {
+		if err := DB.Exec(statement).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func coreSchemaStatements() []string {
 	return []string{
 		// Must run before any composite FK that references accounts(user_id, id):
 		// Postgres requires the unique constraint to exist first.
@@ -1405,6 +1475,34 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_baseline_check`,
 		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_baseline_check
 			CHECK (pledge_baseline IS NULL OR pledge_baseline > 0)`,
+		// See migrations/0099_add_transfers.sql. The table and its keys are
+		// made here, not by AutoMigrate: deleting the user cascades, an
+		// account with transfers cannot be deleted (RESTRICT), and the CHECKs
+		// keep a transfer positive and between two accounts.
+		`CREATE TABLE IF NOT EXISTS transfers (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			from_account_id BIGINT NOT NULL,
+			to_account_id BIGINT NOT NULL,
+			amount NUMERIC(19,2) NOT NULL,
+			date DATE NOT NULL,
+			note VARCHAR(200) NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_user_date ON transfers (user_id, date DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_from_account_id ON transfers (from_account_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_to_account_id ON transfers (to_account_id)`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_from_account`,
+		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_from_account
+			FOREIGN KEY (from_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_to_account`,
+		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_to_account
+			FOREIGN KEY (to_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_amount_check`,
+		`ALTER TABLE transfers ADD CONSTRAINT transfers_amount_check CHECK (amount > 0)`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_ends_check`,
+		`ALTER TABLE transfers ADD CONSTRAINT transfers_ends_check CHECK (from_account_id <> to_account_id)`,
 		// See migrations/0100_add_investment_and_loan_fields.sql. AutoMigrate
 		// adds the columns from the model; these keep them on a database that
 		// was migrated by SQL alone, and apply the CHECKs.

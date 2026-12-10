@@ -24,12 +24,12 @@ func (s *Server) getAIMetrics(c *gin.Context) {
 	}
 	metrics, err := billing.BuildAIMetrics(database.DB, start, end, s.aiAlertConfig())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_build_ai_metrics"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_build_ai_metrics"}, "failed_build_ai_metrics", err)
 		return
 	}
 	split, err := aiUsageByUserType(start, end)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_build_ai_metrics"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_build_ai_metrics"}, "failed_build_ai_metrics", err)
 		return
 	}
 	c.JSON(http.StatusOK, struct {
@@ -94,7 +94,7 @@ func (s *Server) listLifetimeQuoteRequests(c *gin.Context) {
 
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_count_lifetime_quotes"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_lifetime_quotes"}, "failed_count_lifetime_quotes", err)
 		return
 	}
 	var requests []models.LifetimeQuoteRequest
@@ -103,7 +103,7 @@ func (s *Server) listLifetimeQuoteRequests(c *gin.Context) {
 		query = query.Where("status = ?", status)
 	}
 	if err := query.Order("created_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&requests).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_lifetime_quotes"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_lifetime_quotes"}, "failed_list_lifetime_quotes", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"requests": requests, "page": page, "page_size": pageSize, "total": total})
@@ -124,7 +124,7 @@ func (s *Server) listAIAbuseBlocks(c *gin.Context) {
 
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_count_ai_abuse_blocks"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_ai_abuse_blocks"}, "failed_count_ai_abuse_blocks", err)
 		return
 	}
 	var blocks []models.AIAbuseBlock
@@ -139,7 +139,7 @@ func (s *Server) listAIAbuseBlocks(c *gin.Context) {
 		query = query.Where("guest_device_id_hash = ?", normalizeGuestDeviceHashInput(guestHash))
 	}
 	if err := query.Order("created_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&blocks).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_ai_abuse_blocks"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_ai_abuse_blocks"}, "failed_list_ai_abuse_blocks", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"blocks": blocks, "page": page, "page_size": pageSize, "total": total})
@@ -210,7 +210,7 @@ func (s *Server) updateAIAbuseBlock(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ai_abuse_block_not_found"})
 		return
 	} else if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_lookup_ai_abuse_block"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_lookup_ai_abuse_block"}, "failed_lookup_ai_abuse_block", err)
 		return
 	}
 	if err := database.DB.Model(&block).Updates(updates).Error; err != nil {
@@ -218,7 +218,7 @@ func (s *Server) updateAIAbuseBlock(c *gin.Context) {
 		return
 	}
 	if err := database.DB.First(&block, id).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_reload_ai_abuse_block"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_reload_ai_abuse_block"}, "failed_reload_ai_abuse_block", err)
 		return
 	}
 	c.JSON(http.StatusOK, block)
@@ -227,7 +227,7 @@ func (s *Server) updateAIAbuseBlock(c *gin.Context) {
 func (s *Server) listAIModelPricing(c *gin.Context) {
 	var rows []models.AIModelPricing
 	if err := database.DB.Order("provider ASC, model ASC, operation ASC").Find(&rows).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_model_pricing"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_model_pricing"}, "failed_list_model_pricing", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"pricing": rows})

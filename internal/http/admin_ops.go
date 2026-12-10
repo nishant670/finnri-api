@@ -27,7 +27,7 @@ func (s *Server) listAdminAuditLog(c *gin.Context) {
 	_ = query.Count(&total).Error
 	var rows []models.AdminAuditLog
 	if err := query.Order("created_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_audit_log"})
+		fail(c, 500, gin.H{"error": "failed_list_audit_log"}, "failed_list_audit_log", err)
 		return
 	}
 	c.JSON(200, gin.H{"entries": rows, "page": page, "page_size": pageSize, "total": total})
@@ -71,7 +71,7 @@ func (s *Server) exportAdminCSV(c *gin.Context) {
 		_ = writer.Write([]string{"id", "username", "email_masked", "phone_masked", "is_guest", "created_at", "last_active_at", "is_test", "test_reason"})
 		var rows []models.User
 		if database.DB.Order("id ASC").Limit(10000).Find(&rows).Error != nil {
-			c.JSON(500, gin.H{"error": "failed_export_users"})
+			fail(c, 500, gin.H{"error": "failed_export_users"}, "failed_export_users", nil)
 			return
 		}
 		for _, row := range rows {
@@ -85,7 +85,7 @@ func (s *Server) exportAdminCSV(c *gin.Context) {
 		_ = writer.Write([]string{"id", "user_id", "plan", "status", "period_start", "period_end", "cancel_at_period_end"})
 		var rows []models.UserSubscription
 		if database.DB.Preload("Plan").Order("id ASC").Limit(10000).Find(&rows).Error != nil {
-			c.JSON(500, gin.H{"error": "failed_export_subscriptions"})
+			fail(c, 500, gin.H{"error": "failed_export_subscriptions"}, "failed_export_subscriptions", nil)
 			return
 		}
 		for _, row := range rows {
@@ -95,7 +95,7 @@ func (s *Server) exportAdminCSV(c *gin.Context) {
 		_ = writer.Write([]string{"id", "user_id", "request_id", "action", "status", "model", "credits", "estimated_cost_usd_micros", "actual_cost_usd_micros", "started_at"})
 		var rows []models.AIUsageEvent
 		if database.DB.Order("started_at DESC").Limit(10000).Find(&rows).Error != nil {
-			c.JSON(500, gin.H{"error": "failed_export_ai_usage"})
+			fail(c, 500, gin.H{"error": "failed_export_ai_usage"}, "failed_export_ai_usage", nil)
 			return
 		}
 		for _, row := range rows {

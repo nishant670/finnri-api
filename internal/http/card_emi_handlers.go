@@ -95,7 +95,7 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 			s.respondWithEMIPlan(c, userID, existing.ID, http.StatusOK)
 			return
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_plan_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "emi_plan_lookup_failed"}, "emi_plan_lookup_failed", nil)
 			return
 		}
 		var source models.Entry
@@ -171,7 +171,7 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 		return convertSourceEntry(tx, userID, input.SourceEntryID)
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_emi_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_emi_plan"}, "failed_create_emi_plan", err)
 		return
 	}
 	// The converted purchase is gone, and its receipt with it.
@@ -230,7 +230,7 @@ func (s *Server) listCardEMIPlans(c *gin.Context) {
 		Where("user_id = ? AND account_id = ?", userID, accountID).
 		Order("status ASC, purchased_on DESC").
 		Find(&plans).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"}, "failed_list_emi_plans", err)
 		return
 	}
 
@@ -238,7 +238,7 @@ func (s *Server) listCardEMIPlans(c *gin.Context) {
 	for _, plan := range plans {
 		response, err := s.emiPlanResponse(plan)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"}, "failed_list_emi_plans", err)
 			return
 		}
 		responses = append(responses, response)
@@ -279,7 +279,7 @@ func (s *Server) forecloseCardEMIPlan(c *gin.Context) {
 	}
 
 	if err := forecloseEMIPlan(&plan); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_foreclose_emi_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_foreclose_emi_plan"}, "failed_foreclose_emi_plan", err)
 		return
 	}
 	s.respondWithEMIPlan(c, userID, plan.ID, http.StatusOK)
@@ -313,7 +313,7 @@ func (s *Server) deleteCardEMIPlan(c *gin.Context) {
 
 	payer, err := loadEMIPayerForPlan(database.DB, plan.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_emi_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_emi_plan"}, "failed_delete_emi_plan", err)
 		return
 	}
 
@@ -343,7 +343,7 @@ func (s *Server) deleteCardEMIPlan(c *gin.Context) {
 		return tx.Delete(&plan).Error
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_emi_plan"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_emi_plan"}, "failed_delete_emi_plan", err)
 		return
 	}
 	deleteLocalUploadFiles(files)

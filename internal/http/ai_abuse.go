@@ -133,7 +133,7 @@ func (s *Server) recordAIProviderSuccess() {
 func (s *Server) rejectIfAIAbuseBlocked(c *gin.Context, subject billing.CreditSubject) bool {
 	block, found, err := activeAIAbuseBlock(subject)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ai_abuse_block_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "ai_abuse_block_lookup_failed"}, "ai_abuse_block_lookup_failed", err)
 		return true
 	}
 	if !found {
@@ -170,7 +170,7 @@ func activeAIAbuseBlock(subject billing.CreditSubject) (models.AIAbuseBlock, boo
 func (s *Server) rejectIfAIFailureCooldown(c *gin.Context, subject billing.CreditSubject) bool {
 	active, retryAt, failures, err := activeAIFailureCooldown(subject, s.cfg)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ai_cooldown_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "ai_cooldown_lookup_failed"}, "ai_cooldown_lookup_failed", err)
 		return true
 	}
 	if !active {
@@ -279,7 +279,7 @@ func (s *Server) rejectIfUnpaidVoiceTooLong(c *gin.Context, creditService *billi
 	}
 	allowance, err := creditService.CheckAllowance(subject, actionCode)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_allowance_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_allowance_failed"}, "credit_allowance_failed", err)
 		return true
 	}
 	if allowance.PaidPlanActive {

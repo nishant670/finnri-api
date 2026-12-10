@@ -79,7 +79,7 @@ func (s *Server) listCustomCategories(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 	categories, err := customCategoriesFor(database.DB, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_categories"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_categories"}, "failed_list_categories", err)
 		return
 	}
 	c.JSON(http.StatusOK, categories)
@@ -192,7 +192,7 @@ func (s *Server) addCustomCategory(c *gin.Context) {
 		return
 	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_category"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_category"}, "failed_save_category", nil)
 		return
 	}
 
@@ -200,7 +200,7 @@ func (s *Server) addCustomCategory(c *gin.Context) {
 	if err := database.DB.Model(&models.UserCategory{}).
 		Where("user_id = ? AND type = ? AND removed = ?", userID, entryType, false).
 		Count(&count).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_category"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_category"}, "failed_save_category", err)
 		return
 	}
 	if count >= maxUserCategoriesPerType {
@@ -209,7 +209,7 @@ func (s *Server) addCustomCategory(c *gin.Context) {
 	}
 
 	if err := saveUserCategory(database.DB, userID, entryType, name, false); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_category"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_category"}, "failed_save_category", err)
 		return
 	}
 	c.JSON(http.StatusCreated, CustomCategoryResponse{Name: name, Type: entryType})
@@ -225,7 +225,7 @@ func (s *Server) removeCustomCategory(c *gin.Context) {
 		return
 	}
 	if err := saveUserCategory(database.DB, userID, entryType, name, true); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_remove_category"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_remove_category"}, "failed_remove_category", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"removed": true})

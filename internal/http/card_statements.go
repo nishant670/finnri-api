@@ -86,7 +86,7 @@ func (s *Server) listCardStatements(c *gin.Context) {
 		Where("user_id = ? AND account_id = ?", userID, accountID).
 		Order("statement_date DESC").
 		Find(&statements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_statements"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_statements"}, "failed_list_statements", err)
 		return
 	}
 
@@ -153,7 +153,7 @@ func (s *Server) saveCardStatement(c *gin.Context) {
 		// bill: price it rather than leave a phantom unpaid one beside it.
 		draft, draftErr := statementInSameCycle(userID, accountID, statementDate, true)
 		if draftErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", draftErr)
 			return
 		}
 		if draft.ID != 0 {
@@ -163,7 +163,7 @@ func (s *Server) saveCardStatement(c *gin.Context) {
 
 	cycleStart, cycleEnd, err := cardStatementCycle(userID, accountID, statement.ID, statementDate, account.StatementDay)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 		return
 	}
 
@@ -192,7 +192,7 @@ func (s *Server) saveCardStatement(c *gin.Context) {
 	statement.Status = deriveStatementStatus(statement.Status, statement.TotalDue, statement.PaidAmount)
 
 	if err := database.DB.Save(&statement).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 		return
 	}
 
@@ -351,7 +351,7 @@ func (s *Server) deleteCardStatement(c *gin.Context) {
 	})
 	if err != nil {
 		log.Printf("card statement: could not delete statement %d: %v", statement.ID, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_statement"}, "failed_delete_statement", err)
 		return
 	}
 
@@ -461,7 +461,7 @@ func (s *Server) recordCardStatementPayment(c *gin.Context) {
 				"error": "invalid_payment", "fields": gin.H{"from_account_id": err.Error()},
 			})
 		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_payment"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_record_payment"}, "failed_record_payment", err)
 		}
 		return
 	}
@@ -604,7 +604,7 @@ func (s *Server) deleteCardStatementPayment(c *gin.Context) {
 			return
 		}
 		if !respondStatementResponseError(c, err) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_payment"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_payment"}, "failed_delete_payment", err)
 		}
 		return
 	}
@@ -622,7 +622,7 @@ func (s *Server) listUpcomingStatements(c *gin.Context) {
 			[]string{statementStatusUnpaid, statementStatusPartial}).
 		Order("due_date ASC").
 		Find(&statements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_statements"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_statements"}, "failed_list_statements", err)
 		return
 	}
 
@@ -718,7 +718,7 @@ func respondStatementResponseError(c *gin.Context, err error) bool {
 	if !errors.As(err, &responseErr) {
 		return false
 	}
-	c.JSON(http.StatusInternalServerError, gin.H{"error": responseErr.code})
+	fail(c, http.StatusInternalServerError, gin.H{"error": responseErr.code}, responseErr.code, responseErr.err)
 	return true
 }
 

@@ -129,7 +129,7 @@ func (s *Server) listNotifications(c *gin.Context) {
 
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_count_notifications"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_notifications"}, "failed_count_notifications", err)
 		return
 	}
 
@@ -139,13 +139,13 @@ func (s *Server) listNotifications(c *gin.Context) {
 		Limit(pageSize).
 		Offset((page - 1) * pageSize).
 		Find(&notifications).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_notifications"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_notifications"}, "failed_list_notifications", err)
 		return
 	}
 
 	unreadCount, err := unreadNotificationCount(userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_count_unread_notifications"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_unread_notifications"}, "failed_count_unread_notifications", err)
 		return
 	}
 
@@ -172,7 +172,7 @@ func (s *Server) getUnreadNotificationCount(c *gin.Context) {
 	}
 	unreadCount, err := unreadNotificationCountByPrefix(userID, typePrefix)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_count_unread_notifications"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_unread_notifications"}, "failed_count_unread_notifications", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"unread_count": unreadCount})
@@ -192,7 +192,7 @@ func (s *Server) markNotificationRead(c *gin.Context) {
 		Where("read_at IS NULL").
 		Update("read_at", now)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_mark_notification_read"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_mark_notification_read"}, "failed_mark_notification_read", nil)
 		return
 	}
 
@@ -226,7 +226,7 @@ func (s *Server) markAllNotificationsRead(c *gin.Context) {
 	}
 	result := query.Update("read_at", now)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_mark_notifications_read"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_mark_notifications_read"}, "failed_mark_notifications_read", nil)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"updated": result.RowsAffected})
@@ -242,7 +242,7 @@ func (s *Server) deleteNotification(c *gin.Context) {
 
 	result := notificationScope(database.DB, userID).Where("id = ?", id).Delete(&models.Notification{})
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_notification"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_notification"}, "failed_delete_notification", nil)
 		return
 	}
 	if result.RowsAffected == 0 {

@@ -53,7 +53,7 @@ func (s *Server) saveRecurringCandidateDecision(c *gin.Context) {
 			"merchant", "category", "decision", "snoozed_until", "last_reviewed_at", "updated_at",
 		}),
 	}).Create(&decision).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_recurring_candidate_decision"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_recurring_candidate_decision"}, "failed_save_recurring_candidate_decision", err)
 		return
 	}
 	c.JSON(http.StatusOK, decision)
@@ -164,7 +164,7 @@ func (s *Server) trackRecurringCandidates(c *gin.Context) {
 
 	candidates, err := loadRecurringCandidates(userID, dateRange)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_recurring_candidates"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_recurring_candidates"}, "failed_load_recurring_candidates", err)
 		return
 	}
 	candidateByKey := map[string]DashboardRecurringCandidate{}
@@ -196,11 +196,11 @@ func (s *Server) trackRecurringCandidates(c *gin.Context) {
 		}
 		subscription, err := createSubscriptionFromCandidate(userID, candidate, now)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_subscription"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_subscription"}, "failed_create_subscription", err)
 			return
 		}
 		if err := recordRecurringCandidateDecision(userID, candidate, recurringDecisionTracked); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_recurring_candidate_decision"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_recurring_candidate_decision"}, "failed_save_recurring_candidate_decision", err)
 			return
 		}
 		response.Tracked = append(response.Tracked, trackedRecurringCandidate{

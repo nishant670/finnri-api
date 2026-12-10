@@ -247,7 +247,7 @@ func (s *Server) getPaymentSuggestion(c *gin.Context) {
 
 	suggestion, err := suggestPaymentAccount(userID, title, merchant, tag, kinds, time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_suggest_payment"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_suggest_payment"}, "failed_suggest_payment", err)
 		return
 	}
 	response.Suggestion = suggestion
@@ -388,7 +388,7 @@ func (s *Server) listPaymentRules(c *gin.Context) {
 	var rules []models.AccountRule
 	if err := database.DB.Where("user_id = ?", userID).
 		Order("phrase_key ASC").Find(&rules).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_payment_rules"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_payment_rules"}, "failed_load_payment_rules", err)
 		return
 	}
 	c.JSON(http.StatusOK, PaymentRulesResponse{Rules: rules})
@@ -431,7 +431,7 @@ func (s *Server) savePaymentRule(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "account_not_found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_payment_rule"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_payment_rule"}, "failed_save_payment_rule", err)
 		return
 	}
 
@@ -466,7 +466,7 @@ func (s *Server) savePaymentRule(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_payment_rule"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_payment_rule"}, "failed_save_payment_rule", err)
 		return
 	}
 	c.JSON(status, rule)
@@ -483,7 +483,7 @@ func (s *Server) deletePaymentRule(c *gin.Context) {
 	}
 	result := database.DB.Where("id = ? AND user_id = ?", id, userID).Delete(&models.AccountRule{})
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_payment_rule"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_payment_rule"}, "failed_delete_payment_rule", nil)
 		return
 	}
 	if result.RowsAffected == 0 {

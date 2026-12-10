@@ -210,7 +210,7 @@ func (s *Server) listAdminSubscriptions(c *gin.Context) {
 	_ = query.Count(&total).Error
 	var rows []models.UserSubscription
 	if err := query.Preload("Plan").Preload("User").Order("created_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_subscriptions"})
+		fail(c, 500, gin.H{"error": "failed_list_subscriptions"}, "failed_list_subscriptions", err)
 		return
 	}
 	items := make([]gin.H, 0, len(rows))
@@ -231,7 +231,7 @@ func (s *Server) getAdminRevenue(c *gin.Context) {
 func (s *Server) listAdminPlans(c *gin.Context) {
 	var rows []models.Plan
 	if err := database.DB.Order("id ASC").Find(&rows).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_plans"})
+		fail(c, 500, gin.H{"error": "failed_list_plans"}, "failed_list_plans", err)
 		return
 	}
 	c.JSON(200, gin.H{"plans": rows, "basis": "modelled_from_plan_prices"})

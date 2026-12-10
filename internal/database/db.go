@@ -84,7 +84,7 @@ func connectWithRetry(dsn string) (*gorm.DB, error) {
 	delay := time.Second
 
 	for attempt := 1; ; attempt++ {
-		db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: newQueryLogger(log.Default())})
 		if err == nil {
 			return db, nil
 		}

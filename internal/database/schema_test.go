@@ -8,7 +8,7 @@ import (
 )
 
 func TestRuntimeSchemaIncludesDataIntegrityConstraints(t *testing.T) {
-	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	joined := strings.Join(append(runtimeSchemaStatements(), uploadLookupIndexStatements()...), "\n")
 	required := []string{
 		"entries_amount_positive_check",
 		"entries_type_check",
@@ -50,6 +50,12 @@ func TestRuntimeSchemaIncludesDataIntegrityConstraints(t *testing.T) {
 		"ai_usage_limit_events_reason_check",
 		"ai_model_pricings_operation_check",
 		"ai_abuse_blocks_scope_check",
+		"idx_uploads_user_created",
+		"CREATE EXTENSION IF NOT EXISTS pg_trgm",
+		"idx_entries_attachment_trgm",
+		"idx_split_bills_attachment_trgm",
+		"idx_split_groups_photo_url_trgm",
+		"idx_feedbacks_attachments_trgm",
 		"CREATE TABLE IF NOT EXISTS card_products",
 		"card_products_tone_check",
 		"card_products_orientation_check",
@@ -227,6 +233,29 @@ func TestAccountLinkSchemaMatchesWhatTheServerWrites(t *testing.T) {
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("runtime schema must contain %q", want)
+		}
+	}
+}
+
+// Built together, the trigram indexes held a lock on every table they cover
+// until the last was done. Each has to be a statement of its own, and none may
+// ride along with the extension, whose failure is swallowed.
+func TestUploadLookupIndexesAreBuiltOneStatementAtATime(t *testing.T) {
+	statements := uploadLookupIndexStatements()
+	if len(statements) != 4 {
+		t.Fatalf("%d index statements, want one per table", len(statements))
+	}
+	for _, statement := range statements {
+		if strings.Count(statement, "CREATE INDEX") != 1 || strings.Contains(statement, ";") {
+			t.Errorf("not a single index statement:\n%s", statement)
+		}
+	}
+	for _, statement := range runtimeSchemaStatements() {
+		if strings.Contains(statement, "pg_trgm") && strings.Contains(statement, "CREATE INDEX") {
+			t.Errorf("an index is built in the same statement as the extension:\n%s", statement)
+		}
+		if strings.Contains(statement, "gin_trgm_ops") {
+			t.Errorf("a trigram index runs whether or not the extension exists:\n%s", statement)
 		}
 	}
 }
