@@ -23,6 +23,8 @@ Updated 2026-11-30.
 
 **Context the model gets:** today's date with weekday and the ±7 named days (so "last Saturday" resolves correctly; pinned by `internal/ai/date_context_test.go`), and the user's saved names: events, groups, friends, accounts (`known_names.go`, `parse_saved_names.go`). Spoken event names map to `event_id`.
 
+**Speak your day, after the model** (`parse_batch.go`): the server re-checks each batch's dates and events from the transcript's own words, Devanagari included (`parse_spoken_dates.go`, `parse_batch_event.go`). A row the model left undated takes the day said for it ("2 December", "दो दिसंबर", "yesterday", "आज"); "kal"/"कल" and "parso"/"परसों" give yesterday or the day before but stay flagged for a check, as does a calendar day still to come. A hint that names no day (a weekday, "last week", "पिछले हफ्ते") leaves the row undated and flagged. An event said for "both", "all" or "sab" goes on every expense, matched to a saved event by sound when the model named none.
+
 ## Output contract
 
 `amount`, `currency`, `type`, `merchant`, `category`, `account_hint`, `date`, `note`, `tags`, `recurring_candidate`, `split_candidate`, `confidence`, `missing_fields`, `clarifications`. Normalised in `parse_normalizer.go`, cleaned in `parse_sanitize.go`.
