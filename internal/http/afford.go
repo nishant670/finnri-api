@@ -331,32 +331,32 @@ func loadAffordData(userID uint, now time.Time, withCash bool) (affordLoaded, er
 		}
 	}
 
-	// Card EMI plans, except those a friend pays back.
+	// Card EMI plans, less what a friend who accepted pays back each month.
 	cardEMIs, err := loadRecurringCardEMIs(userID)
 	if err != nil {
 		return loaded, err
 	}
-	var friendPlans []uint
-	if err := database.DB.Model(&models.EMIPlanPayer{}).
-		Where("user_id = ? AND status = ?", userID, models.EMIPayerAccepted).
-		Pluck("plan_id", &friendPlans).Error; err != nil {
+	var payers []models.EMIPlanPayer
+	if err := database.DB.Where("user_id = ? AND status = ?", userID, models.EMIPayerAccepted).
+		Find(&payers).Error; err != nil {
 		return loaded, err
 	}
-	friendPaid := map[uint]bool{}
-	for _, id := range friendPlans {
-		friendPaid[id] = true
+	friendPays := map[uint]models.Money{}
+	for _, payer := range payers {
+		friendPays[payer.PlanID] += payer.MonthlyAmount
 	}
 	for _, emi := range cardEMIs {
 		next, ok := parseAffordMonth(affordPrefix(emi.NextDueDate, 7))
 		remaining := emi.TotalInstalments - emi.InstalmentsPaid
-		if friendPaid[emi.PlanID] || !ok || remaining <= 0 {
+		amount := emi.MonthlyAmount - friendPays[emi.PlanID]
+		if amount <= 0 || !ok || remaining <= 0 {
 			continue
 		}
 		lastMonth := next + affordMonth(remaining-1)
 		if floor := nowMonth + affordMonth(remaining-1); lastMonth < floor {
 			lastMonth = floor // instalments still scheduled from a past month
 		}
-		loaded.base.EMIs = append(loaded.base.EMIs, affordEMI{Name: emi.Title, Amount: emi.MonthlyAmount, LastMonth: lastMonth})
+		loaded.base.EMIs = append(loaded.base.EMIs, affordEMI{Name: emi.Title, Amount: amount, LastMonth: lastMonth})
 	}
 
 	// The entries card EMI instalments wrote, for any plan: counted from the
@@ -556,7 +556,9 @@ func buildAfford(request affordPlanRequest, loaded affordLoaded) (affordResponse
 		usedMonths[index] = facts.Month
 	}
 
-	if len(used) == 0 && len(request.exclude) > 0 {
+	// Refuse only when the toggles themselves emptied the baseline: months
+	// outside the window, or a user with nothing logged, are not an error.
+	if len(used) == 0 && len(request.exclude) > 0 && len(chooseAffordBaseline(loaded.window, request.include, nil).Used) > 0 {
 		return affordResponse{}, map[string]string{"baseline.exclude_months": "keep at least one month"}
 	}
 

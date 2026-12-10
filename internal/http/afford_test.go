@@ -36,7 +36,7 @@ func afIncome(entry *models.Entry) { entry.Type = "income"; entry.Category = "Sa
 // everyday categories (rupees).
 func afFacts(t *testing.T, month string, entries int, spend float64, everyday map[string]float64) affordMonthFacts {
 	t.Helper()
-	facts := affordMonthFacts{Month: afMonth(t, month), Entries: entries, Spend: mcRupees(spend),
+	facts := affordMonthFacts{Month: afMonth(t, month), Entries: entries, Logged: entries, Spend: mcRupees(spend),
 		Everyday: map[string]models.Money{}, Fixed: map[string]models.Money{}, Names: map[string]string{}}
 	for name, amount := range everyday {
 		facts.Everyday[leakCategoryKey(name)] = mcRupees(amount)
@@ -807,7 +807,7 @@ func TestAffordRecurringItemsCountOnce(t *testing.T) {
 		t.Fatalf("salary counted twice: %v", income)
 	}
 	// A different amount is not the same payment.
-	if affordAmountClose(mcRupees(20000), mcRupees(15000)) || !affordNamesMatch("SIP", "Index fund SIP") || affordNamesMatch("Gym", "Index fund SIP") {
+	if affordAmountWithin(mcRupees(20000), mcRupees(15000), affordStandardBand) || !affordNamesMatch("SIP", "Index fund SIP") || affordNamesMatch("Gym", "Index fund SIP") {
 		t.Fatal("matching rules")
 	}
 }
@@ -905,7 +905,7 @@ func TestAffordLoaderEdges(t *testing.T) {
 				Amount: mcRupees(2000), PrincipalPart: mcRupees(2000), Status: emiInstallmentScheduled})
 		}
 		create(&models.EMIPlanPayer{PlanID: plan.ID, UserID: userID, FriendID: uint(index + 1), GroupID: 1,
-			MonthlyAmount: mcRupees(2000), PayByDay: 10, Status: payer})
+			MonthlyAmount: mcRupees(1500), PayByDay: 10, Status: payer})
 	}
 
 	check := performJSONRequest[affordResponse](t, router, http.MethodPost, "/v1/plans/afford", token, map[string]any{
@@ -913,15 +913,16 @@ func TestAffordLoaderEdges(t *testing.T) {
 		"pay":  map[string]any{"mode": "emi", "monthly": 5000, "months": 6},
 	}, http.StatusOK)
 	// EMIs in Jan: car loan 5,000 (stale date, 6 left: to May) + pending
-	// friend plan 2,000 + logged home loan 25,000. Investing: the SIP once.
-	if check.Month.EMIs != 32000 || check.Month.Investing != 15000 || check.Month.Everyday != 10000 || check.Month.Fixed != 0 {
+	// friend plan 2,000 + the accepted one less the friend's 1,500 + logged
+	// home loan 25,000. Investing: the SIP once.
+	if check.Month.EMIs != 32500 || check.Month.Investing != 15000 || check.Month.Everyday != 10000 || check.Month.Fixed != 0 {
 		t.Fatalf("month = %+v", check.Month)
 	}
 	lastMonths := map[string]string{}
 	for _, free := range check.Ladder.FreesUp {
 		lastMonths[free.Name] = free.LastMonth
 	}
-	if lastMonths["Car loan"] != "2027-05" || lastMonths["Friend phone pending"] != "2027-01" || len(lastMonths) != 2 {
+	if lastMonths["Car loan"] != "2027-05" || lastMonths["Friend phone pending"] != "2027-01" || lastMonths["Friend phone accepted"] != "2027-01" || len(lastMonths) != 3 {
 		t.Fatalf("frees up = %+v", check.Ladder.FreesUp)
 	}
 	if len(check.Ladder.LastOption.Items) != 1 || len(check.Ladder.Everyday) != 1 {
@@ -935,4 +936,107 @@ func TestAffordLoaderEdges(t *testing.T) {
 	if bad["error"] != "invalid_afford" {
 		t.Fatalf("bad = %v", bad)
 	}
+}
+
+func TestAffordMatchingRound2(t *testing.T) {
+	hints := newAffordAccountHints(nil)
+	month := afMonth(t, "2026-11")
+	sort := func(recurring []affordRecurringItem, entries ...models.Entry) affordMonthFacts {
+		return summariseAffordMonth(month, entries, affordFactsContext{hints: hints, recurring: recurring})
+	}
+	salary := []affordRecurringItem{{Kind: recurringKindIncome, Name: "Acme salary", Category: "Salary", Amount: mcRupees(100000), Monthly: mcRupees(100000)}}
+
+	t.Run("a recurring salary logged under any name counts once", func(t *testing.T) {
+		for _, logged := range []models.Entry{
+			afEntry(1, "2026-11-01", "Salary credited", 100000, afIncome),
+			afEntry(1, "2026-11-01", "Nov pay", 85000, afIncome, func(e *models.Entry) { e.Category = "Other" }),
+		} {
+			facts := sort(salary, logged)
+			if income, _ := detectAffordIncome(nil, mcRupees(100000), []affordMonthFacts{facts}); income != mcRupees(100000) {
+				t.Fatalf("%s: income = %v", logged.Title, income)
+			}
+		}
+	})
+	t.Run("a separate income still adds up", func(t *testing.T) {
+		tenant := []affordRecurringItem{{Kind: recurringKindIncome, Name: "Tenant rent", Amount: mcRupees(8000), Monthly: mcRupees(8000)}}
+		facts := sort(tenant, afEntry(1, "2026-11-01", "Salary", 120000, afIncome))
+		if income, _ := detectAffordIncome(nil, mcRupees(8000), []affordMonthFacts{facts}); income != mcRupees(128000) {
+			t.Fatalf("income = %v", income)
+		}
+	})
+	t.Run("a varying bill is the bill", func(t *testing.T) {
+		bill := []affordRecurringItem{{Kind: recurringKindBill, Name: "Electricity", Amount: mcRupees(2000), Monthly: mcRupees(2000)}}
+		facts := sort(bill, afEntry(1, "2026-11-05", "Electricity bill", 2400, withCategory("Bills")))
+		if len(facts.Fixed) != 0 {
+			t.Fatalf("electricity counted twice: %v", facts.Fixed)
+		}
+		// Capped at its month: a second bill in the month is not absorbed.
+		facts = sort(bill, afEntry(1, "2026-11-05", "Electricity", 2400, withCategory("Bills")),
+			afEntry(2, "2026-11-20", "Electricity", 2400, withCategory("Bills")))
+		if facts.Fixed[leakCategoryKey("Bills")] != mcRupees(2400) {
+			t.Fatalf("fixed = %v", facts.Fixed)
+		}
+	})
+	t.Run("a yearly item absorbs its payment", func(t *testing.T) {
+		yearly := []affordRecurringItem{{Kind: recurringKindBill, Name: "Car insurance", Amount: mcRupees(12000), Monthly: mcRupees(1000)}}
+		if facts := sort(yearly, afEntry(1, "2026-11-05", "Car insurance", 12000, withCategory("Bills"))); len(facts.Fixed) != 0 {
+			t.Fatalf("fixed = %v", facts.Fixed)
+		}
+	})
+	t.Run("names must really match", func(t *testing.T) {
+		items := []affordRecurringItem{
+			{Kind: recurringKindSubscription, Name: "Gym", Amount: mcRupees(2000), Monthly: mcRupees(2000)},
+			{Kind: recurringKindSubscription, Name: "Swiggy One", Amount: mcRupees(300), Monthly: mcRupees(300)},
+			{Kind: recurringKindLoan, Name: "EMI", Amount: mcRupees(4000), Monthly: mcRupees(4000)},
+		}
+		facts := sort(items,
+			afEntry(1, "2026-11-05", "Gym shoes", 2000),
+			afEntry(2, "2026-11-06", "Dinner", 300, withCategory("Food & Drinks"), withMerchant("Swiggy One")),
+			afEntry(3, "2026-11-07", "Swiggy", 300, withCategory("Food & Drinks")),
+			afEntry(4, "2026-11-08", "Phone EMI", 4000, func(e *models.Entry) { e.Tag = emiInstallmentTag }),
+		)
+		if facts.Everyday[leakCategoryKey("Shopping")] != mcRupees(2000) || facts.Everyday[leakCategoryKey("Food & Drinks")] != mcRupees(600) ||
+			facts.LoggedEMI != mcRupees(4000) {
+			t.Fatalf("everyday %v, logged EMI %v", facts.Everyday, facts.LoggedEMI)
+		}
+	})
+	t.Run("split rent is not one-off", func(t *testing.T) {
+		rent := []affordRecurringItem{{Kind: recurringKindBill, Name: "Rent", Amount: mcRupees(15000), Monthly: mcRupees(15000)}}
+		split := func(e *models.Entry) { e.Tag = "Split" }
+		matched := sort(rent, afEntry(1, "2026-11-01", "Rent", 15000, withCategory("Bills"), split), afEntry(2, "2026-11-02", "Pharmacy", 50000, withCategory("Health")))
+		unmatched := sort(nil, afEntry(1, "2026-11-01", "Flat rent", 15000, withCategory("Bills"), split), afEntry(2, "2026-11-02", "Pharmacy", 50000, withCategory("Health")))
+		dinner := sort(nil, afEntry(1, "2026-11-01", "Team dinner", 4000, withCategory("Food & Drinks"), split), afEntry(2, "2026-11-02", "Pharmacy", 50000, withCategory("Health")))
+		if matched.OneOffSpend != 0 || unmatched.OneOffSpend != 0 || dinner.OneOffSpend != mcRupees(4000) {
+			t.Fatalf("one-off: matched %v unmatched %v dinner %v", matched.OneOffSpend, unmatched.OneOffSpend, dinner.OneOffSpend)
+		}
+	})
+	t.Run("a month of autopay rows alone is never the fallback", func(t *testing.T) {
+		autopay := afEntry(1, "2026-11-05", "Netflix", 649, func(e *models.Entry) { e.Source = models.EntrySourceRecurring })
+		window := []affordMonthFacts{
+			summariseAffordMonth(afMonth(t, "2026-09"), nil, affordFactsContext{hints: hints}),
+			summariseAffordMonth(afMonth(t, "2026-10"), nil, affordFactsContext{hints: hints}),
+			summariseAffordMonth(month, []models.Entry{autopay}, affordFactsContext{hints: hints}),
+		}
+		if choice := chooseAffordBaseline(window, nil, nil); len(choice.Used) != 0 || choice.Confidence != affordConfidenceEarly {
+			t.Fatalf("choice = %+v", choice)
+		}
+		window[1] = summariseAffordMonth(afMonth(t, "2026-10"), []models.Entry{afEntry(2, "2026-10-03", "Chai", 20)}, affordFactsContext{hints: hints})
+		if choice := chooseAffordBaseline(window, nil, nil); len(choice.Used) != 1 || choice.Used[0].Month.String() != "2026-10" {
+			t.Fatalf("choice = %+v", choice.Used)
+		}
+	})
+	t.Run("excluding months outside the window, or with no logs, is not an error", func(t *testing.T) {
+		empty := affordLoaded{now: afMonth(t, "2026-12"), budgets: map[string]models.Money{}}
+		for _, m := range []string{"2026-09", "2026-10", "2026-11"} {
+			empty.window = append(empty.window, summariseAffordMonth(afMonth(t, m), nil, affordFactsContext{hints: hints}))
+		}
+		request := afRequest(t, affordModeEMI, func(r *affordRequest) { r.Baseline.ExcludeMonths = []string{"2026-08", "2026-10"} })
+		if _, fields := buildAfford(request, empty); len(fields) > 0 {
+			t.Fatalf("fields = %v", fields)
+		}
+		outside := afRequest(t, affordModeEMI, func(r *affordRequest) { r.Baseline.ExcludeMonths = []string{"2026-05"} })
+		if response, fields := buildAfford(outside, afLoaded(t)); len(fields) > 0 || len(response.Baseline.Months) != 3 {
+			t.Fatalf("fields = %v months %v", fields, response.Baseline.Months)
+		}
+	})
 }

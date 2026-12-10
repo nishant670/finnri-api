@@ -94,10 +94,11 @@ func (m affordMonth) lastDay() string {
 type affordMonthFacts struct {
 	Month   affordMonth
 	Entries int          // every entry, any type
+	Logged  int          // entries not written by a recurring item
 	Spend   models.Money // expenses under the spending rollup
-	// OneOffSpend is the part of Spend that looks one-off: entries tagged
-	// Split, Lending or Refundable, and single everyday entries of at least
-	// 25% of the month.
+	// OneOffSpend is the part of Spend that looks one-off: money lent or to
+	// be reimbursed, Split-tagged everyday spends, and single everyday
+	// entries of at least 25% of the month. Never a recurring payment.
 	OneOffSpend   models.Money
 	Earned        models.Money // earned income, without the meal card
 	MealCard      models.Money // meal / benefit card loads
@@ -244,35 +245,65 @@ type affordFactsContext struct {
 	recurring       []affordRecurringItem
 }
 
-const affordMatchTolerance = 0.10 // a logged payment within 10% of the plan's
+// How far a logged payment may be from the plan's amount and still be that
+// payment. Income needs no name (a salary arrives as "Salary credited" or
+// "Nov pay", take-home a little off); bills and loans vary (electricity),
+// so their band is loose but their name must match.
+const (
+	affordIncomeBand   = 0.25
+	affordVaryingBand  = 0.40 // bills and loans
+	affordStandardBand = 0.10 // subscriptions and investments
+)
 
-// affordNameWords are a label's words, for "Index fund SIP" ~ "SIP".
-func affordNameWords(value string) []string {
-	return strings.FieldsFunc(strings.ToLower(value), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+func affordMatchBand(kind string) float64 {
+	switch kind {
+	case recurringKindIncome:
+		return affordIncomeBand
+	case recurringKindBill, recurringKindLoan:
+		return affordVaryingBand
+	default:
+		return affordStandardBand
+	}
 }
 
-// affordNamesMatch: every word of the shorter label is in the longer one.
-func affordNamesMatch(a, b string) bool {
-	left, right := affordNameWords(a), affordNameWords(b)
-	if len(left) == 0 || len(right) == 0 {
+// Words that say nothing about what a payment is ("House rent" is the rent,
+// "Index fund SIP" is the SIP).
+var affordFillerWords = map[string]bool{
+	"a": true, "an": true, "the": true, "for": true, "my": true, "to": true, "of": true, "and": true,
+	"house": true, "home": true, "monthly": true, "month": true, "payment": true, "paid": true, "pay": true,
+	"bill": true, "bills": true, "auto": true, "debit": true, "autopay": true, "credited": true,
+	"index": true, "fund": true, "mutual": true, "mf": true, "plan": true,
+}
+
+// affordNameWords are a label's meaningful words.
+func affordNameWords(value string) map[string]bool {
+	words := map[string]bool{}
+	for _, word := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+		if !affordFillerWords[word] {
+			words[word] = true
+		}
+	}
+	return words
+}
+
+// affordNamesMatch: a logged label names a recurring item when it adds no
+// word of its own ("Gym shoes" is not the "Gym", "Phone EMI" is not the
+// "EMI") and covers most of the item's words ("Swiggy" is not "Swiggy
+// One"; "SIP" is "Index fund SIP").
+func affordNamesMatch(logged, item string) bool {
+	entryWords, itemWords := affordNameWords(logged), affordNameWords(item)
+	if len(entryWords) == 0 || len(itemWords) == 0 {
 		return false
 	}
-	if len(left) > len(right) {
-		left, right = right, left
-	}
-	have := map[string]bool{}
-	for _, word := range right {
-		have[word] = true
-	}
-	for _, word := range left {
-		if !have[word] {
+	for word := range entryWords {
+		if !itemWords[word] {
 			return false
 		}
 	}
-	return true
+	return 2*len(entryWords) > len(itemWords)
 }
 
-func affordAmountClose(amount, plan models.Money) bool {
+func affordAmountWithin(amount, plan models.Money, band float64) bool {
 	if plan <= 0 {
 		return false
 	}
@@ -280,7 +311,7 @@ func affordAmountClose(amount, plan models.Money) bool {
 	if diff < 0 {
 		diff = -diff
 	}
-	return diff <= affordMatchTolerance*float64(plan)
+	return diff <= band*float64(plan)
 }
 
 // affordRecurringKindFits: an income row can only be an income item, an
@@ -288,7 +319,7 @@ func affordAmountClose(amount, plan models.Money) bool {
 func affordRecurringKindFits(entry models.Entry, kind string) bool {
 	switch {
 	case strings.EqualFold(entry.Type, "income"):
-		return kind == recurringKindIncome
+		return kind == recurringKindIncome && isEarnedIncome(entry)
 	case isInvestmentEntry(entry):
 		return kind == recurringKindInvestment
 	default:
@@ -297,7 +328,9 @@ func affordRecurringKindFits(entry models.Entry, kind string) bool {
 }
 
 // affordMatcher hands out each recurring item's month once: logged rows
-// that match it are absorbed up to its monthly amount (plus the tolerance).
+// that match it are absorbed up to its month (the larger of one payment and
+// the monthly equivalent, so a yearly bill's payment still fits), plus its
+// band.
 type affordMatcher struct {
 	items    []affordRecurringItem
 	absorbed []models.Money
@@ -312,16 +345,21 @@ func (m *affordMatcher) take(entry models.Entry) bool {
 		return false
 	}
 	for index, item := range m.items {
-		if !affordRecurringKindFits(entry, item.Kind) || !affordAmountClose(entry.Amount, item.Amount) {
+		band := affordMatchBand(item.Kind)
+		if !affordRecurringKindFits(entry, item.Kind) || !affordAmountWithin(entry.Amount, item.Amount, band) {
 			continue
 		}
-		named := affordNamesMatch(entry.Title, item.Name) || affordNamesMatch(entry.Merchant, item.Name) ||
-			(item.Merchant != "" && affordNamesMatch(entry.Merchant, item.Merchant))
-		if !named {
+		// Income goes by amount alone; anything else by its title (a
+		// merchant alone is not enough: a ₹300 Swiggy order is not
+		// "Swiggy One").
+		if item.Kind != recurringKindIncome && !affordNamesMatch(entry.Title, item.Name) {
 			continue
 		}
-		limit := models.Money(float64(item.Monthly) * (1 + affordMatchTolerance))
-		if m.absorbed[index]+entry.Amount > limit {
+		capacity := item.Monthly
+		if item.Amount > capacity {
+			capacity = item.Amount
+		}
+		if m.absorbed[index]+entry.Amount > models.Money(float64(capacity)*(1+band)) {
 			continue
 		}
 		m.absorbed[index] += entry.Amount
@@ -344,6 +382,11 @@ func summariseAffordMonth(month affordMonth, entries []models.Entry, ctx affordF
 		}
 	}
 	facts.Entries = len(inMonth)
+	for _, entry := range inMonth {
+		if entry.Source != models.EntrySourceRecurring {
+			facts.Logged++
+		}
+	}
 	hints := ctx.hints
 
 	isExpense := func(entry models.Entry) bool { return strings.EqualFold(entry.Type, "expense") }
@@ -389,14 +432,15 @@ func summariseAffordMonth(month affordMonth, entries []models.Entry, ctx affordF
 		if !isExpense(entry) || !isSpendingRollupEntry(entry) {
 			continue
 		}
-		tagged := entryHasTag(entry, "Split", "Lending", "Refundable")
+		split := entryHasTag(entry, "Split")
 		// Money lent or to be reimbursed comes back: it informs the one-off
 		// rule, but it is neither everyday spending nor a fixed cost.
 		comesBack := entryHasTag(entry, "Lending", "Refundable") || entry.RefundableAmount != nil
-		if scheduled[entry.ID] || comesBack {
-			if tagged || comesBack {
-				facts.OneOffSpend += entry.Amount
-			}
+		if scheduled[entry.ID] {
+			continue // a recurring payment is never one-off, Split-tagged or not
+		}
+		if comesBack {
+			facts.OneOffSpend += entry.Amount
 			continue
 		}
 		amount := entry.Amount
@@ -433,7 +477,8 @@ func summariseAffordMonth(month affordMonth, entries []models.Entry, ctx affordF
 		// salaried month would look one-off.
 		big := everyday && facts.Spend > 0 &&
 			float64(entry.Amount) >= affordOneOffEntryShare*float64(facts.Spend)
-		if tagged || big {
+		// A Split-tagged rent or bill is shared, not one-off.
+		if (split && everyday) || big {
 			facts.OneOffSpend += entry.Amount
 		}
 	}
@@ -484,9 +529,9 @@ func medianMoney(values []models.Money) models.Money {
 }
 
 // affordAutoReason is why a month would be left out by default: thin
-// (lightly logged) or one_off (a move-in month); "" when it is usable.
+// (lightly logged; autopay rows are not logging) or one_off (a move-in month); "" when it is usable.
 func affordAutoReason(facts affordMonthFacts, medianCount float64, medianSpend models.Money) string {
-	if facts.Entries == 0 || float64(facts.Entries) < affordThinCountPct*medianCount ||
+	if facts.Logged == 0 || float64(facts.Logged) < affordThinCountPct*medianCount ||
 		float64(facts.Spend) < affordThinSpendPct*float64(medianSpend) {
 		return affordReasonThin
 	}
@@ -499,12 +544,14 @@ func affordAutoReason(facts affordMonthFacts, medianCount float64, medianSpend m
 // chooseAffordBaseline picks the usable months from the window (oldest
 // first). The user's include / exclude toggles win over the rules. When the
 // rules leave nothing and the user overrode nothing, the latest month with
-// any entries is used, so the check never runs on an empty month.
+// anything the user logged themselves is used (a month of autopay rows
+// alone says nothing about everyday spending); with none, nothing is used and
+// the check is an early estimate.
 func chooseAffordBaseline(window []affordMonthFacts, include, exclude map[affordMonth]bool) affordBaselineChoice {
 	counts := make([]int, len(window))
 	spends := make([]models.Money, len(window))
 	for index, facts := range window {
-		counts[index], spends[index] = facts.Entries, facts.Spend
+		counts[index], spends[index] = facts.Logged, facts.Spend
 	}
 	medianCount, medianSpend := medianInts(counts), medianMoney(spends)
 
@@ -531,7 +578,7 @@ func chooseAffordBaseline(window []affordMonthFacts, include, exclude map[afford
 	}
 	if !anyUsed && !overridden {
 		for index := len(window) - 1; index >= 0; index-- {
-			if window[index].Entries > 0 {
+			if window[index].Logged > 0 {
 				used[index] = true
 				break
 			}
