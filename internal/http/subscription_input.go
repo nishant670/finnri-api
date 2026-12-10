@@ -1,6 +1,8 @@
 package http
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -89,7 +91,44 @@ type subscriptionInput struct {
 	// GoalID links an investment to a savings goal; null unlinks. Left out,
 	// an update keeps the stored link. Investments only.
 	GoalID optionalAccountID `json:"goal_id"`
+
+	// Investments (audit I1, I2). Left out, an update keeps what is stored;
+	// expected_return_pct null clears it.
+	InvestedBefore    *models.Money         `json:"invested_before"`
+	InvestedBeforeOn  *string               `json:"invested_before_on"`
+	ExpectedReturnPct optionalJSON[float64] `json:"expected_return_pct"`
+	InvestUntil       *string               `json:"invest_until"`
+	// Loans (audit N1): what the lender shows as left, and when. Null clears.
+	OutstandingAmount optionalJSON[models.Money] `json:"outstanding_amount"`
+	OutstandingOn     *string                    `json:"outstanding_on"`
 }
+
+// optionalJSON tells a field left out (Set false) from one sent as null
+// (Set, Value nil) and one sent with a value.
+type optionalJSON[T any] struct {
+	Set   bool
+	Value *T
+}
+
+func (field *optionalJSON[T]) UnmarshalJSON(data []byte) error {
+	field.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		field.Value = nil
+		return nil
+	}
+	var value T
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	field.Value = &value
+	return nil
+}
+
+const (
+	// ₹100 crore, as for transfers: far inside NUMERIC(19,2).
+	maxRecurringFigure   = models.Money(1_000_000_000 * 100)
+	maxExpectedReturnPct = 50.0
+)
 
 type markSubscriptionPaidInput struct {
 	PaidDate string `json:"paid_date"`
@@ -196,6 +235,34 @@ func (input subscriptionInput) validate() map[string]string {
 			// A payment after the next due date is a later instalment, not
 			// the one being caught up on.
 			fields["log_payment_on"] = "must not be after next_due_date"
+		}
+	}
+	if input.InvestedBefore != nil && (*input.InvestedBefore < 0 || *input.InvestedBefore > maxRecurringFigure) {
+		fields["invested_before"] = "must be between 0 and 100 crore"
+	}
+	if input.ExpectedReturnPct.Value != nil &&
+		(*input.ExpectedReturnPct.Value < 0 || *input.ExpectedReturnPct.Value > maxExpectedReturnPct) {
+		fields["expected_return_pct"] = "must be between 0 and 50"
+	}
+	if input.OutstandingAmount.Value != nil &&
+		(*input.OutstandingAmount.Value < 0 || *input.OutstandingAmount.Value > maxRecurringFigure) {
+		fields["outstanding_amount"] = "must be between 0 and 100 crore"
+	}
+	for field, value := range map[string]*string{
+		"invested_before_on": input.InvestedBeforeOn,
+		"invest_until":       input.InvestUntil,
+		"outstanding_on":     input.OutstandingOn,
+	} {
+		if value != nil && strings.TrimSpace(*value) != "" {
+			if _, err := parseStrictAPIDate(*value); err != nil {
+				fields[field] = "must use YYYY-MM-DD"
+			}
+		}
+	}
+	if input.InvestUntil != nil && input.StartDate != nil && fields["invest_until"] == "" {
+		until, start := strings.TrimSpace(*input.InvestUntil), strings.TrimSpace(*input.StartDate)
+		if until != "" && start != "" && until < start {
+			fields["invest_until"] = "must not be before start_date"
 		}
 	}
 	if input.InstalmentsPaid != nil {
@@ -307,6 +374,40 @@ func (input subscriptionInput) applyRecurringDetails(subscription *models.Subscr
 	}
 	if input.StepUpPct != nil {
 		subscription.StepUpPct = *input.StepUpPct
+	}
+	if input.InvestedBefore != nil {
+		subscription.InvestedBefore = *input.InvestedBefore
+	}
+	if input.InvestedBeforeOn != nil {
+		subscription.InvestedBeforeOn = strings.TrimSpace(*input.InvestedBeforeOn)
+	}
+	if input.ExpectedReturnPct.Set {
+		subscription.ExpectedReturnPct = input.ExpectedReturnPct.Value
+	}
+	if input.InvestUntil != nil {
+		subscription.InvestUntil = strings.TrimSpace(*input.InvestUntil)
+	}
+	if input.OutstandingAmount.Set {
+		subscription.OutstandingAmount = input.OutstandingAmount.Value
+	}
+	if input.OutstandingOn != nil {
+		subscription.OutstandingOn = strings.TrimSpace(*input.OutstandingOn)
+	}
+	// A figure with no date is a figure as of today: without one, payments
+	// already inside it would be counted again (investments) or none would
+	// ever come off it (loans).
+	today := time.Now().In(indiaLocation()).Format(apiDateLayout)
+	if subscription.InvestedBefore > 0 && subscription.InvestedBeforeOn == "" {
+		subscription.InvestedBeforeOn = today
+	}
+	if subscription.OutstandingAmount != nil {
+		if subscription.OutstandingOn == "" {
+			subscription.OutstandingOn = today
+		}
+		// EMIs counted from here on come off the lender's figure.
+		if input.OutstandingAmount.Set || input.OutstandingOn != nil {
+			subscription.OutstandingPaidBase = subscription.InstalmentsPaid
+		}
 	}
 }
 

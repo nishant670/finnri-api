@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -314,6 +315,11 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 	// too — from the account the user names for this payment, else the item's
 	// own — and filed against the due date it settled, so autopay cannot add
 	// that date again.
+	// An investment paid without writing a transaction is still money put in.
+	if !input.LogTransaction && subscription.Kind == recurringKindInvestment {
+		subscription.UnloggedPaid += subscription.Amount
+		subscription.UnloggedPayments++
+	}
 	var loggedEntry *models.Entry
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if input.LogTransaction {
@@ -560,6 +566,11 @@ var nseMutualFundHolidays = map[string]bool{
 }
 
 func buildSubscriptionResponses(subscriptions []models.Subscription, now time.Time) []subscriptionResponse {
+	// Investments and loans read their confirmed payments; one query for all.
+	// A failure leaves the figures they cannot back off, not the list.
+	if err := loadConfirmedPayments(database.DB, subscriptions); err != nil {
+		log.Printf("load confirmed recurring payments: %v", err)
+	}
 	responses := make([]subscriptionResponse, 0, len(subscriptions))
 	for _, subscription := range subscriptions {
 		responses = append(responses, buildSubscriptionResponse(subscription, now))
@@ -568,6 +579,13 @@ func buildSubscriptionResponses(subscriptions []models.Subscription, now time.Ti
 }
 
 func buildSubscriptionResponse(subscription models.Subscription, now time.Time) subscriptionResponse {
+	if subscription.ConfirmedPayments == nil {
+		one := []models.Subscription{subscription}
+		if err := loadConfirmedPayments(database.DB, one); err != nil {
+			log.Printf("load confirmed recurring payments: %v", err)
+		}
+		subscription = one[0]
+	}
 	daysUntilDue := 0
 	dueState := "unknown"
 	if dueDate, err := parseAPIDate(subscription.NextDueDate); err == nil {

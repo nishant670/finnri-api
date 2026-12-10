@@ -1503,6 +1503,26 @@ func coreSchemaStatements() []string {
 		`ALTER TABLE transfers ADD CONSTRAINT transfers_amount_check CHECK (amount > 0)`,
 		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_ends_check`,
 		`ALTER TABLE transfers ADD CONSTRAINT transfers_ends_check CHECK (from_account_id <> to_account_id)`,
+		// See migrations/0100_add_investment_and_loan_fields.sql. AutoMigrate
+		// adds the columns from the model; these keep them on a database that
+		// was migrated by SQL alone, and apply the CHECKs.
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS invested_before NUMERIC(19,2) NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS invested_before_on VARCHAR(10) NOT NULL DEFAULT ''`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS expected_return_pct DOUBLE PRECISION`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS invest_until VARCHAR(10) NOT NULL DEFAULT ''`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS outstanding_amount NUMERIC(19,2)`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS outstanding_on VARCHAR(10) NOT NULL DEFAULT ''`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS outstanding_paid_base INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS unlogged_paid NUMERIC(19,2) NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS unlogged_payments INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_invested_before_check`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_invested_before_check CHECK (invested_before >= 0)`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_expected_return_check`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_expected_return_check
+			CHECK (expected_return_pct IS NULL OR (expected_return_pct >= 0 AND expected_return_pct <= 50))`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_outstanding_amount_check`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_outstanding_amount_check
+			CHECK (outstanding_amount IS NULL OR outstanding_amount >= 0)`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,

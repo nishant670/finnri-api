@@ -59,6 +59,32 @@ type Subscription struct {
 	// Investments only, optional.
 	Platform  string  `gorm:"type:varchar(120)" json:"platform,omitempty"`
 	StepUpPct float64 `gorm:"not null;default:0" json:"step_up_pct"`
+	// What was already put in before Finnri tracked it, as of a date (Money
+	// tab audit I1). "Invested so far" is this plus the payments confirmed
+	// since, never the amount times the dates.
+	InvestedBefore   Money  `gorm:"type:numeric(19,2);not null;default:0" json:"invested_before"`
+	InvestedBeforeOn string `gorm:"type:varchar(10);not null;default:''" json:"invested_before_on"`
+	// The yearly return the user expects, for an estimate only. Null = not
+	// given; the app pre-fills one by investment type. Never advice.
+	ExpectedReturnPct *float64 `json:"expected_return_pct"`
+	// The last month the user means to keep paying in; "" = no end.
+	InvestUntil string `gorm:"type:varchar(10);not null;default:''" json:"invest_until"`
+
+	// Loans only, optional: what the lender's app shows as left to repay,
+	// and the day it showed it (audit N1). The outstanding is rolled forward
+	// from here with the EMIs confirmed since.
+	OutstandingAmount *Money `gorm:"type:numeric(19,2)" json:"outstanding_amount"`
+	OutstandingOn     string `gorm:"type:varchar(10);not null;default:''" json:"outstanding_on"`
+	// InstalmentsPaid when the lender's figure was entered, so every EMI
+	// counted after it (by hand, logged or not, or by autopay) comes off it.
+	OutstandingPaidBase int `gorm:"not null;default:0" json:"-"`
+	// Investments: payments marked paid without being written to the
+	// transactions. They are confirmed too, so "invested so far" counts them.
+	UnloggedPaid     Money `gorm:"type:numeric(19,2);not null;default:0" json:"-"`
+	UnloggedPayments int   `gorm:"not null;default:0" json:"-"`
+
+	// Filled by the API from confirmed payments, never stored.
+	ConfirmedPayments []ConfirmedPayment `gorm:"-" json:"-"`
 
 	// IdempotencyKey is the create's Idempotency-Key, when the app sent one:
 	// the same key from the same user answers with this row, not a second one.
@@ -112,4 +138,11 @@ func (occurrence *SubscriptionOccurrence) AfterFind(_ *gorm.DB) error {
 func (reminder *SubscriptionReminder) AfterFind(_ *gorm.DB) error {
 	reminder.DueDate = CalendarDay(reminder.DueDate)
 	return nil
+}
+
+// ConfirmedPayment is one confirmed instalment of a recurring item: its due
+// date and what the logged entry says was paid.
+type ConfirmedPayment struct {
+	DueDate string
+	Amount  Money
 }
