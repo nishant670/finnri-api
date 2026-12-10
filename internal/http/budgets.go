@@ -75,7 +75,13 @@ func (s *Server) updateBudget(c *gin.Context) {
 		return
 	}
 
+	pledgedCategory := budget.Category
 	input.apply(&budget)
+	// A pledge is a promise about one category. Moving its budget to another
+	// category ends the pledge rather than carrying it silently along.
+	if budget.GoalID != nil && !strings.EqualFold(strings.TrimSpace(budget.Category), strings.TrimSpace(pledgedCategory)) {
+		budget.GoalID, budget.PledgeAmount, budget.PledgeBaseline, budget.PledgedAt = nil, nil, nil, nil
+	}
 	if err := database.DB.Save(&budget).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_budget"})
 		return
@@ -156,7 +162,8 @@ func budgetPeriodSpend(db *gorm.DB, userID uint, budget models.Budget, periodSta
 	var entries []models.Entry
 	// A friend's EMI on the user's card is not the user's spending, so it
 	// neither uses up a budget nor raises its alerts (see notForFriendClause).
-	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?"+notForFriendClause, userID, "expense", periodStart, periodEnd)
+	// Nor does money set aside for a goal: it was saved, not spent.
+	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?"+notForFriendClause+notSavingsClause, userID, "expense", periodStart, periodEnd)
 	if strings.TrimSpace(budget.Category) != "" {
 		query = query.Where("LOWER(category) = LOWER(?)", strings.TrimSpace(budget.Category))
 	}

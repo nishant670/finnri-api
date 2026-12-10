@@ -227,26 +227,16 @@ func classifyLine(line statementLine) string {
 		return lineKindRefund
 	}
 
-	if has("INTEREST", "FINANCE CHARGE", "FINANCE CHARGES", "FIN CHARGE", "FIN CHARGES") {
+	if has(interestWords...) {
 		return lineKindInterest
 	}
-	if has("FEE", "FEES", "CHARGE", "CHARGES", "GST", "IGST", "CGST", "SGST", "TAX", "TAXES",
-		"SURCHARGE", "PENALTY", "LATE PAY", "LATE PAYMENT", "MARKUP") {
+	if has(statementFeeWords...) {
 		return lineKindFee
 	}
 	if has("EMI", "EMIS", "INSTALMENT", "INSTALLMENT") {
 		return lineKindEMI
 	}
 	return lineKindSpend
-}
-
-// descriptionWords splits a bank description into upper-case words. Markers
-// are compared as whole words because merchant names contain them: COFFEE
-// holds FEE, RECHARGE holds CHARGE, TAXI holds TAX, PREMIUM holds EMI.
-func descriptionWords(description string) []string {
-	return strings.FieldsFunc(strings.ToUpper(description), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	})
 }
 
 // diffStatementLines produces the three buckets.

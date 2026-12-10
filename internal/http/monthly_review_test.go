@@ -513,3 +513,14 @@ func TestMonthlyReviewAvailabilityIgnoresIncomeRows(t *testing.T) {
 		t.Fatal("guard is meaningless unless the total count would have passed")
 	}
 }
+
+func TestMonthlyReviewCopyNamesWhatWasSetAside(t *testing.T) {
+	review := MonthlyReviewResponse{
+		Label:   "August 2026",
+		Summary: DashboardSummary{TotalSpent: 40091, ExpenseCount: 33, TotalSetAside: 18000},
+	}
+	_, body := monthlyReviewCopy(review)
+	if want := "₹40,091 across 33 transactions. You set aside ₹18,000 for your goals."; body != want {
+		t.Fatalf("body = %q\nwant = %q", body, want)
+	}
+}

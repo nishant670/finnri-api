@@ -24,7 +24,7 @@ type maintenanceResult struct {
 	AnonymousGuestRetention billing.AnonymousGuestRetentionResult
 }
 
-func StartMaintenanceJobs(cfg *config.Config) {
+func startMaintenanceJobs(jobs *backgroundJobs, cfg *config.Config) {
 	if cfg == nil || !cfg.MaintenanceJobsEnabled {
 		return
 	}
@@ -33,14 +33,9 @@ func StartMaintenanceJobs(cfg *config.Config) {
 		interval = 24 * time.Hour
 	}
 
-	go func() {
+	jobs.start("maintenance", interval, func() {
 		runMaintenanceAndLog(cfg)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for range ticker.C {
-			runMaintenanceAndLog(cfg)
-		}
-	}()
+	})
 }
 
 func runMaintenanceAndLog(cfg *config.Config) {
@@ -88,6 +83,10 @@ func runMaintenanceOnce(cfg *config.Config) (maintenanceResult, error) {
 	}
 	if _, err := purgeOldProductEvents(time.Now().UTC()); err != nil {
 		return maintenanceResult{}, fmt.Errorf("purge old product events: %w", err)
+	}
+	if err := database.DB.Where("created_at < ?", time.Now().UTC().Add(-productEventRetention)).
+		Delete(&models.ProductInstall{}).Error; err != nil {
+		return maintenanceResult{}, fmt.Errorf("purge old product installs: %w", err)
 	}
 	if err := rollupAdminDailyMetrics(time.Now().UTC().AddDate(0, 0, -1)); err != nil {
 		return maintenanceResult{}, fmt.Errorf("roll up admin metrics: %w", err)

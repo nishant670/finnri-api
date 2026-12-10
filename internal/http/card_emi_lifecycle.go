@@ -208,11 +208,11 @@ func findCoveringStatementID(db *gorm.DB, userID, accountID uint, date string) (
 // Instalments are matched by cycle rather than only by the statement link,
 // because an instalment billed before its statement existed carries no link.
 // Both are covered by the same query.
-func releaseEMIPrincipalForStatement(statement *models.CardStatement) error {
+func releaseEMIPrincipalForStatement(db *gorm.DB, statement *models.CardStatement) error {
 	if statement.Status != statementStatusPaid {
 		return nil
 	}
-	return database.DB.Model(&models.CardEMIInstallment{}).
+	return db.Model(&models.CardEMIInstallment{}).
 		Where("user_id = ? AND account_id = ? AND status = ?",
 			statement.UserID, statement.AccountID, emiInstallmentBilled).
 		Where("statement_id = ? OR due_date <= ?", statement.ID, statement.CycleEnd).
@@ -223,11 +223,11 @@ func releaseEMIPrincipalForStatement(statement *models.CardStatement) error {
 // removed and the bill goes back to being unpaid. Without it, deleting a
 // payment would leave the limit permanently released for instalments that are
 // owed again.
-func reblockEMIPrincipalForStatement(statement *models.CardStatement) error {
+func reblockEMIPrincipalForStatement(db *gorm.DB, statement *models.CardStatement) error {
 	if statement.Status == statementStatusPaid {
 		return nil
 	}
-	return database.DB.Model(&models.CardEMIInstallment{}).
+	return db.Model(&models.CardEMIInstallment{}).
 		Where("user_id = ? AND account_id = ? AND status = ?",
 			statement.UserID, statement.AccountID, emiInstallmentPaid).
 		Where("statement_id = ? OR due_date <= ?", statement.ID, statement.CycleEnd).

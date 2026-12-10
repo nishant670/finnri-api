@@ -80,6 +80,9 @@ func (s *Server) createSubscription(c *gin.Context) {
 
 	subscription := models.Subscription{UserID: userID}
 	input.apply(&subscription)
+	if respondSubscriptionGoalProblem(c, userID, subscription) {
+		return
+	}
 	if idempotencyKey != "" {
 		subscription.IdempotencyKey = &idempotencyKey
 	}
@@ -188,6 +191,13 @@ func (s *Server) updateSubscription(c *gin.Context) {
 	}
 
 	input.apply(&subscription)
+	if !input.GoalID.Set && subscription.GoalID != nil && subscription.Kind != recurringKindInvestment {
+		// No longer an investment: it stops counting towards the goal.
+		subscription.GoalID = nil
+	}
+	if respondSubscriptionGoalProblem(c, userID, subscription) {
+		return
+	}
 	if err := database.DB.Save(&subscription).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_subscription"})
 		return
@@ -581,4 +591,29 @@ func buildSubscriptionResponse(subscription models.Subscription, now time.Time) 
 
 func truncateDate(value time.Time) time.Time {
 	return time.Date(value.Year(), value.Month(), value.Day(), 0, 0, 0, 0, value.Location())
+}
+
+// respondSubscriptionGoalProblem answers 422 when a recurring item links to a
+// goal it cannot: only an investment counts towards a goal, and only the
+// user's own goal.
+func respondSubscriptionGoalProblem(c *gin.Context, userID uint, subscription models.Subscription) bool {
+	if subscription.GoalID == nil {
+		return false
+	}
+	message := ""
+	if subscription.Kind != recurringKindInvestment {
+		message = "can be set only on an investment"
+	} else {
+		problem, err := goalOwnershipProblem(userID, *subscription.GoalID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "goal_lookup_failed"})
+			return true
+		}
+		message = problem
+	}
+	if message == "" {
+		return false
+	}
+	c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"goal_id": message}})
+	return true
 }

@@ -9,7 +9,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
 )
@@ -137,24 +136,16 @@ func emiGroupActionURL(groupID uint) string {
 	return fmt.Sprintf("/split/groups/%d", groupID)
 }
 
-// StartEMIPayerAutomation runs the reminder sweep every minute, in the style
+// startEMIPayerAutomation runs the reminder sweep every minute, in the style
 // of StartRefundAutomation. Everything it sends is claimed through a unique
 // index or a guarded update first, so a minute ticker can revisit the same
 // rows forever.
-func StartEMIPayerAutomation(_ *config.Config) {
-	go func() {
-		run := func() {
-			if _, err := syncEMIPayerReminders(time.Now()); err != nil {
-				log.Printf("emi payer reminder sync failed: %v", err)
-			}
+func startEMIPayerAutomation(jobs *backgroundJobs) {
+	jobs.start("emi_payer_reminders", time.Minute, func() {
+		if _, err := syncEMIPayerReminders(time.Now()); err != nil {
+			log.Printf("emi payer reminder sync failed: %v", err)
 		}
-		run()
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
-		}
-	}()
+	})
 }
 
 // syncEMIPayerReminders walks every payer whose months are still building up

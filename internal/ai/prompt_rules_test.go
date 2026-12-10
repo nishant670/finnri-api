@@ -24,3 +24,17 @@ func TestPromptKeepsPetrolCapturesInTransport(t *testing.T) {
 		t.Fatal("the prompt must say a captured petrol purchase is Transport")
 	}
 }
+
+// 10 Dec 2026: "दो दिसंबर … तेन कल …" came back undated in one read of three.
+func TestPromptReadsHindiDaysAndEventsForEveryItem(t *testing.T) {
+	for _, want := range []string{"कल / kal is yesterday", "दो दिसंबर", "never from another date in the text"} {
+		if !strings.Contains(promptText, want) {
+			t.Fatalf("prompt.txt lost %q", want)
+		}
+	}
+	for _, want := range []string{"दोनों को आईफोन इवेंट में डाल दो", "Each item's date is its own"} {
+		if !strings.Contains(promptBatchText, want) {
+			t.Fatalf("prompt_batch.txt lost %q", want)
+		}
+	}
+}

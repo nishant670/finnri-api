@@ -3,6 +3,8 @@ package http
 import (
 	"finnri/internal/database"
 	"finnri/internal/models"
+
+	"gorm.io/gorm"
 )
 
 /*
@@ -155,13 +157,17 @@ func remainingDue(statement models.CardStatement) models.Money {
 // Conditional sums rather than FILTER, matching account_summary.go: the smoke
 // suite runs this code against SQLite.
 func loadCycleItemizedTotal(userID, accountID uint, cycleStart, cycleEnd string, excludeEntryID *uint) (models.Money, int, error) {
+	return loadCycleItemizedTotalOn(database.DB, userID, accountID, cycleStart, cycleEnd, excludeEntryID)
+}
+
+func loadCycleItemizedTotalOn(db *gorm.DB, userID, accountID uint, cycleStart, cycleEnd string, excludeEntryID *uint) (models.Money, int, error) {
 	var row struct {
 		Spent    models.Money
 		Credited models.Money
 		Entries  int
 	}
 
-	query := database.DB.Model(&models.Entry{}).
+	query := db.Model(&models.Entry{}).
 		Select(`COALESCE(SUM(CASE WHEN LOWER(type) = 'expense' THEN amount ELSE 0 END), 0) AS spent,
 			COALESCE(SUM(CASE WHEN LOWER(type) <> 'expense' THEN amount ELSE 0 END), 0) AS credited,
 			COUNT(*) AS entries`).
@@ -183,8 +189,12 @@ func loadCycleItemizedTotal(userID, accountID uint, cycleStart, cycleEnd string,
 // user to understand, and it cannot drift out of step with the payments that
 // determine it.
 func loadPreviousUnpaid(userID, accountID uint, statementDate string) (models.Money, error) {
+	return loadPreviousUnpaidOn(database.DB, userID, accountID, statementDate)
+}
+
+func loadPreviousUnpaidOn(db *gorm.DB, userID, accountID uint, statementDate string) (models.Money, error) {
 	var previous models.CardStatement
-	err := database.DB.
+	err := db.
 		Where("user_id = ? AND account_id = ? AND statement_date < ? AND status <> ?",
 			userID, accountID, statementDate, statementStatusDraft).
 		Order("statement_date DESC").
@@ -221,8 +231,17 @@ func loadPreviousStatementTotal(userID, accountID uint, statementDate string) (*
 // can move either side of the comparison: pricing a statement, editing its
 // total, and adding or removing transactions in its cycle.
 func reconcileStatement(statement *models.CardStatement) (statementReconciliation, error) {
-	itemized, entries, err := loadCycleItemizedTotal(
-		statement.UserID, statement.AccountID,
+	var files []string
+	result, err := reconcileStatementOn(database.DB, statement, &files)
+	if err == nil {
+		deleteLocalUploadFiles(files)
+	}
+	return result, err
+}
+
+func reconcileStatementOn(db *gorm.DB, statement *models.CardStatement, files *[]string) (statementReconciliation, error) {
+	itemized, entries, err := loadCycleItemizedTotalOn(
+		db, statement.UserID, statement.AccountID,
 		statement.CycleStart, statement.CycleEnd,
 		statement.UnitemizedEntryID,
 	)
@@ -230,7 +249,7 @@ func reconcileStatement(statement *models.CardStatement) (statementReconciliatio
 		return statementReconciliation{}, err
 	}
 
-	previousUnpaid, err := loadPreviousUnpaid(statement.UserID, statement.AccountID, statement.StatementDate)
+	previousUnpaid, err := loadPreviousUnpaidOn(db, statement.UserID, statement.AccountID, statement.StatementDate)
 	if err != nil {
 		return statementReconciliation{}, err
 	}
@@ -245,7 +264,7 @@ func reconcileStatement(statement *models.CardStatement) (statementReconciliatio
 		return result, nil
 	}
 
-	if err := syncUnitemizedEntry(statement, result.UnitemizedAmount); err != nil {
+	if err := syncUnitemizedEntry(db, statement, result.UnitemizedAmount, files); err != nil {
 		return statementReconciliation{}, err
 	}
 	return result, nil
@@ -255,13 +274,13 @@ func reconcileStatement(statement *models.CardStatement) (statementReconciliatio
 // updating or removing it as the gap moves. Itemising transactions shrinks it
 // on its own: each new entry raises the itemised total, which lowers the gap,
 // which lowers the bucket on the next reconcile.
-func syncUnitemizedEntry(statement *models.CardStatement, amount models.Money) error {
+func syncUnitemizedEntry(db *gorm.DB, statement *models.CardStatement, amount models.Money, files *[]string) error {
 	if amount <= 0 {
-		return clearUnitemizedEntry(statement)
+		return clearUnitemizedEntryOn(db, statement, files)
 	}
 
 	if statement.UnitemizedEntryID != nil {
-		result := database.DB.Model(&models.Entry{}).
+		result := db.Model(&models.Entry{}).
 			Where("id = ? AND user_id = ?", *statement.UnitemizedEntryID, statement.UserID).
 			Updates(map[string]any{"amount": amount, "date": statement.CycleEnd})
 		if result.Error != nil {
@@ -290,32 +309,41 @@ func syncUnitemizedEntry(statement *models.CardStatement, amount models.Money) e
 		AccountID: &statement.AccountID,
 		UserID:    statement.UserID,
 	}
-	if err := database.DB.Create(&entry).Error; err != nil {
+	if err := db.Create(&entry).Error; err != nil {
 		return err
 	}
 
 	statement.UnitemizedEntryID = &entry.ID
-	return database.DB.Model(statement).
+	return db.Model(statement).
 		Update("unitemized_entry_id", entry.ID).Error
 }
 
 // clearUnitemizedEntry removes the bucket once everything is accounted for.
 func clearUnitemizedEntry(statement *models.CardStatement) error {
+	var files []string
+	if err := clearUnitemizedEntryOn(database.DB, statement, &files); err != nil {
+		return err
+	}
+	deleteLocalUploadFiles(files)
+	return nil
+}
+
+func clearUnitemizedEntryOn(db *gorm.DB, statement *models.CardStatement, files *[]string) error {
 	if statement.UnitemizedEntryID == nil {
 		return nil
 	}
 	entryID := *statement.UnitemizedEntryID
 	statement.UnitemizedEntryID = nil
-	if err := database.DB.Model(statement).
+	if err := db.Model(statement).
 		Update("unitemized_entry_id", nil).Error; err != nil {
 		return err
 	}
-	files := entryFiles(database.DB, statement.UserID, entryID)
-	if err := database.DB.
+	paths := entryFiles(db, statement.UserID, entryID)
+	if err := db.
 		Where("id = ? AND user_id = ?", entryID, statement.UserID).
 		Delete(&models.Entry{}).Error; err != nil {
 		return err
 	}
-	deleteLocalUploadFiles(files)
+	*files = append(*files, paths...)
 	return nil
 }

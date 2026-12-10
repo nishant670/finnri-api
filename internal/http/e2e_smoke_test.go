@@ -302,6 +302,17 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized.DELETE("/events/:id", server.deleteEvent)
 	authorized.POST("/events/:id/entries", server.addEventEntries)
 	authorized.DELETE("/events/:id/entries", server.removeEventEntries)
+	authorized.GET("/goals", server.listGoals)
+	authorized.POST("/goals", server.createGoal)
+	authorized.GET("/goals/:id", server.getGoal)
+	authorized.PUT("/goals/:id", server.updateGoal)
+	authorized.PATCH("/goals/:id", server.patchGoal)
+	authorized.DELETE("/goals/:id", server.deleteGoal)
+	authorized.POST("/goals/:id/pledges", server.createGoalPledge)
+	authorized.DELETE("/goals/:id/pledges/:budgetId", server.deleteGoalPledge)
+	authorized.GET("/money-check", server.getMoneyCheck)
+	authorized.POST("/money-check/decisions", server.saveMoneyCheckDecision)
+	authorized.POST("/plans/afford", server.checkAfford)
 	authorized.GET("/reports/transactions/summary", server.getTransactionSummaryReport)
 	authorized.GET("/entries/:id", server.getEntry)
 	authorized.POST("/entry-keys/:key/cancel", server.cancelEntryKey)
@@ -415,10 +426,12 @@ func useSmokeDatabase(t *testing.T) {
 		&models.Account{},
 		&models.Entry{},
 		&models.EntryKeyClaim{},
+		&models.MoneyWriteClaim{},
 		&models.QuickPrompt{},
 		&models.Notification{},
 		&models.Feedback{},
 		&models.ProductEvent{},
+		&models.ProductInstall{},
 		&models.Budget{},
 		&models.BudgetAlert{},
 		&models.MonthlyReview{},
@@ -438,6 +451,8 @@ func useSmokeDatabase(t *testing.T) {
 		&models.AccountRule{},
 		&models.CardProduct{},
 		&models.Event{},
+		&models.Goal{},
+		&models.MoneyCheckDecision{},
 		&models.AppRelease{},
 		&models.AppReleaseItem{},
 		&models.PushDevice{},
@@ -458,6 +473,10 @@ func useSmokeDatabase(t *testing.T) {
 		&models.PaymentWebhookEvent{},
 	); err != nil {
 		t.Fatalf("failed to migrate smoke database: %v", err)
+	}
+
+	if err := db.Exec("CREATE UNIQUE INDEX idx_split_settlements_user_idempotency ON split_settlements (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL").Error; err != nil {
+		t.Fatal(err)
 	}
 
 	database.DB = db

@@ -148,8 +148,12 @@ func lockCheckoutFor(ctx context.Context, userID uint) (func(), error) {
 // userHasUsedLaunchOffer is the once-per-person rule: it counts purchases.
 // An open order is handled at checkout, which supersedes it.
 func userHasUsedLaunchOffer(userID uint) (bool, error) {
+	return userHasUsedLaunchOfferOn(database.DB, userID)
+}
+
+func userHasUsedLaunchOfferOn(db *gorm.DB, userID uint) (bool, error) {
 	var count int64
-	err := database.DB.Model(&models.Payment{}).
+	err := db.Model(&models.Payment{}).
 		Where("user_id = ? AND promotion_code = ? AND status = ?", userID, launchOfferCode, models.PaymentStatusCaptured).
 		Count(&count).Error
 	return count > 0, err

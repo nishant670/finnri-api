@@ -569,7 +569,7 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 			return err
 		}
 		if payment.key != "" {
-			earlier, found, err := findEMISettlementByKey(tx, recorderID, payment.key)
+			earlier, found, err := findSplitSettlementByKey(tx, recorderID, payment.key)
 			if err != nil {
 				return err
 			}
@@ -619,7 +619,7 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 	if err != nil && payment.key != "" && !errors.Is(err, errEMIDueSettled) && !errors.Is(err, errEMIPaymentKeyReused) {
 		// Two sends of one key at once, for different plans' locks: the unique
 		// index on (user, key) let one in, and this is the other.
-		if earlier, found, lookupErr := findEMISettlementByKey(database.DB, recorderID, payment.key); lookupErr == nil && found {
+		if earlier, found, lookupErr := findSplitSettlementByKey(database.DB, recorderID, payment.key); lookupErr == nil && found {
 			if earlier.GroupID == nil || *earlier.GroupID != groupID {
 				return settlement, false, errEMIPaymentKeyReused
 			}
@@ -644,9 +644,9 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 	return settlement, false, nil
 }
 
-// findEMISettlementByKey is the settlement this caller's Idempotency-Key
+// findSplitSettlementByKey is the settlement this caller's Idempotency-Key
 // already wrote, if it wrote one.
-func findEMISettlementByKey(db *gorm.DB, recorderID uint, key string) (models.SplitSettlement, bool, error) {
+func findSplitSettlementByKey(db *gorm.DB, recorderID uint, key string) (models.SplitSettlement, bool, error) {
 	var earlier []models.SplitSettlement
 	if err := db.Where("user_id = ? AND idempotency_key = ?", recorderID, key).
 		Limit(1).Find(&earlier).Error; err != nil {
@@ -673,9 +673,9 @@ func respondEMISettlementError(c *gin.Context, err error) {
 	}
 }
 
-// emiSettlementStatus is 201 for a payment just written and 200, marked as a
+// moneyWriteStatus is 201 for a payment just written and 200, marked as a
 // replay, for one an earlier send of the same Idempotency-Key wrote.
-func emiSettlementStatus(c *gin.Context, replayed bool) int {
+func moneyWriteStatus(c *gin.Context, replayed bool) int {
 	if replayed {
 		c.Header("Idempotency-Replayed", "true")
 		return http.StatusOK
@@ -715,7 +715,7 @@ func (s *Server) markEMIPayerDueReceived(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"})
 		return
 	}
-	c.JSON(emiSettlementStatus(c, replayed), gin.H{"settlement": settlement, "plan": response})
+	c.JSON(moneyWriteStatus(c, replayed), gin.H{"settlement": settlement, "plan": response})
 }
 
 // markEMIPayerDueNudged records that the owner sent their own nudge, so Finnri
@@ -1006,5 +1006,5 @@ func (s *Server) markEMIPayerDuePaid(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"})
 		return
 	}
-	c.JSON(emiSettlementStatus(c, replayed), gin.H{"settlement": settlement, "request": view})
+	c.JSON(moneyWriteStatus(c, replayed), gin.H{"settlement": settlement, "request": view})
 }

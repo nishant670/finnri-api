@@ -142,6 +142,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		billingPublic.POST("/webhook", webhookRateLimit(cfg), s.handleBillingWebhook)
 	}
 
+	r.POST("/v1/analytics/install-events", requestLimits(installEventMaxBytes, cfg.ReqTimeoutSec),
+		rateLimitAt(installEventLimitRPS, installEventLimitBurst, "install-events"), s.recordInstallEvent)
+
 	// A recipient must be able to understand an invite before creating or
 	// signing into an account. This preview deliberately exposes only the group
 	// name, inviter display name, member count and expiry.
@@ -260,6 +263,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.DELETE("/events/:id", s.deleteEvent)
 		authorized.POST("/events/:id/entries", s.addEventEntries)
 		authorized.DELETE("/events/:id/entries", s.removeEventEntries)
+		authorized.GET("/goals", s.listGoals)
+		authorized.POST("/goals", s.createGoal)
+		authorized.GET("/goals/:id", s.getGoal)
+		authorized.PUT("/goals/:id", s.updateGoal)
+		authorized.PATCH("/goals/:id", s.patchGoal)
+		authorized.DELETE("/goals/:id", s.deleteGoal)
+		authorized.POST("/goals/:id/pledges", s.createGoalPledge)
+		authorized.DELETE("/goals/:id/pledges/:budgetId", s.deleteGoalPledge)
 		authorized.GET("/reports/transactions/summary", s.getTransactionSummaryReport)
 		authorized.GET("/entries/:id", s.getEntry)
 		authorized.POST("/entry-keys/:key/cancel", s.cancelEntryKey)
@@ -342,6 +353,10 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		// Insights
 		authorized.GET("/monthly-review", s.getMonthlyReview)
 		authorized.POST("/monthly-review/send", s.sendMonthlyReviewNow)
+		authorized.GET("/money-check", s.getMoneyCheck)
+		authorized.POST("/money-check/decisions", s.saveMoneyCheckDecision)
+		// "Can I afford it?" (B6): free, stateless arithmetic.
+		authorized.POST("/plans/afford", s.checkAfford)
 		authorized.GET("/dashboard", s.getDashboard)
 		authorized.GET("/insights", s.getInsights)
 		authorized.POST("/recurring-candidates/decision", s.saveRecurringCandidateDecision)
@@ -504,6 +519,10 @@ func skipsStaticBearer(path string) bool {
 		strings.HasPrefix(path, "/v1/payment-rules") ||
 		strings.HasPrefix(path, "/v1/categories") ||
 		strings.HasPrefix(path, "/v1/events") ||
+		strings.HasPrefix(path, "/v1/goals") ||
+		strings.HasPrefix(path, "/v1/money-check") ||
+		// "Can I afford it?" (B6). Billing's plans are "/v1/billing/plans".
+		strings.HasPrefix(path, "/v1/plans/") ||
 		strings.HasPrefix(path, "/v1/accounts") ||
 		strings.HasPrefix(path, "/v1/account-providers") ||
 		strings.HasPrefix(path, "/v1/card-products") ||
@@ -1333,6 +1352,19 @@ func (s *Server) saveEntry(c *gin.Context) {
 			return
 		}
 	}
+	if input.GoalID != nil {
+		if message, err := entryGoalProblem(userID, *input.GoalID, input.Type, input.PurposeType, input.Tag); err != nil {
+			c.JSON(500, gin.H{"error": "goal_lookup_failed"})
+			return
+		} else if message != "" {
+			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"goal_id": message}})
+			return
+		}
+	}
+	if input.Split != nil && isSavingsPurpose(input.PurposeType) {
+		c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"split": savingsSplitMessage}})
+		return
+	}
 
 	idempotencyKey, idempotencyFields := parseIdempotencyKey(c.GetHeader("Idempotency-Key"))
 	if len(idempotencyFields) > 0 {
@@ -1752,6 +1784,28 @@ func (s *Server) updateEntry(c *gin.Context) {
 		eventID = nil
 	}
 	entry.EventID = eventID
+	if input.Split.Set && input.Split.Value != nil && isSavingsPurpose(purposeType) {
+		c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"split": savingsSplitMessage}})
+		return
+	}
+	goalID := entry.GoalID
+	if input.GoalID.Set {
+		goalID = input.GoalID.Value
+		if goalID != nil {
+			if message, err := entryGoalProblem(userID, *goalID, entryType, purposeType, entryTag); err != nil {
+				c.JSON(500, gin.H{"error": "goal_lookup_failed"})
+				return
+			} else if message != "" {
+				c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"goal_id": message}})
+				return
+			}
+		}
+	} else if goalID != nil && !entryFitsGoal(entryType, purposeType, entryTag) {
+		// A set-aside edited into an ordinary expense stops counting towards
+		// its goal, the way an expense edited into income leaves its event.
+		goalID = nil
+	}
+	entry.GoalID = goalID
 	if input.Title != nil {
 		entry.Title = *input.Title
 	}
@@ -1882,6 +1936,11 @@ func serverOwnedPurposeType(stored, requested string) string {
 	}
 	if strings.EqualFold(strings.TrimSpace(requested), friendEMIPurposeType) {
 		return stored
+	}
+	// The rollups match 'savings' exactly; " Savings" would otherwise pass
+	// the goal check and then count as spending.
+	if strings.EqualFold(strings.TrimSpace(requested), savingsPurposeType) {
+		return savingsPurposeType
 	}
 	return requested
 }
@@ -2338,7 +2397,10 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{&models.AccountRule{}, "account rules"},
 			{&models.Entry{}, "entries"},
 			{&models.EntryKeyClaim{}, "entry key claims"},
+			{&models.MoneyWriteClaim{}, "money write claims"},
 			{&models.Event{}, "events"},
+			{&models.Goal{}, "goals"},
+			{&models.MoneyCheckDecision{}, "money check decisions"},
 			{&models.Account{}, "accounts"},
 			{&models.AuthSession{}, "auth sessions"},
 		}

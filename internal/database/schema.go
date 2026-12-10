@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"finnri/internal/models"
+	"gorm.io/gorm"
 )
 
 // Migrate is the sole production schema-change path. It is invoked by the
@@ -14,18 +15,22 @@ import (
 // below applies constraints, indexes, backfills, and tables GORM cannot express.
 // Any error aborts the deployment before traffic moves to the new release.
 func Migrate() error {
-	if err := reconcileLegacyConstraints(); err != nil {
+	return withMigrationLock(DB, migrate)
+}
+
+func migrate(db *gorm.DB) error {
+	if err := reconcileLegacyConstraints(db); err != nil {
 		return err
 	}
 	// Data-shape migrations that GORM cannot safely infer run before model
 	// reconciliation. In particular, AutoMigrate must never get the first try
 	// at casting legacy free-form text into a date column.
 	for _, statement := range preAutoMigrateStatements() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
-	if err := DB.AutoMigrate(
+	if err := db.AutoMigrate(
 		&models.User{},
 		&models.AuthSession{},
 		&models.AuthVerification{},
@@ -65,12 +70,12 @@ func Migrate() error {
 	); err != nil {
 		return err
 	}
-	if err := EnsureRuntimeSchema(); err != nil {
+	if err := ensureRuntimeSchema(db); err != nil {
 		return err
 	}
 	// Data, not schema, but it needs the table above and must reach every
 	// environment with the release that reads it.
-	return SeedCardProducts(DB)
+	return SeedCardProducts(db)
 }
 
 func preAutoMigrateStatements() []string {
@@ -130,9 +135,9 @@ func preAutoMigrateStatements() []string {
 // carrying the existing constraint across prevents AutoMigrate from trying to
 // drop a name that never existed. Once every deployed database has crossed this
 // migration, this shim can be removed without changing the server boot path.
-func reconcileLegacyConstraints() error {
+func reconcileLegacyConstraints(db *gorm.DB) error {
 	for _, statement := range legacyConstraintRenames() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
@@ -209,9 +214,9 @@ func backfillServerEntryModesStatement() string {
 		$$`
 }
 
-func EnsureRuntimeSchema() error {
+func ensureRuntimeSchema(db *gorm.DB) error {
 	for _, statement := range runtimeSchemaStatements() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
@@ -710,6 +715,7 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE events ADD CONSTRAINT events_budget_check
 			CHECK (budget IS NULL OR budget > 0)`,
 		`ALTER TABLE entries ADD COLUMN IF NOT EXISTS event_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_user_date ON entries (user_id, date DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_event_id
 			ON entries (event_id) WHERE event_id IS NOT NULL`,
 		`ALTER TABLE entries DROP CONSTRAINT IF EXISTS fk_entries_event`,
@@ -1316,6 +1322,89 @@ func runtimeSchemaStatements() []string {
 			ADD CONSTRAINT split_payment_claims_amount_check CHECK (amount > 0)`,
 		// See migrations/0091_add_split_bill_split_with_group.sql.
 		`ALTER TABLE split_bills ADD COLUMN IF NOT EXISTS split_with_group BOOLEAN NOT NULL DEFAULT FALSE`,
+		// See migrations/0092_add_savings_goals.sql. The table and the keys
+		// pointing at it are created here, not by AutoMigrate, so deleting a
+		// goal sets entries.goal_id and subscriptions.goal_id to NULL rather
+		// than being blocked by a NO ACTION key.
+		`CREATE TABLE IF NOT EXISTS goals (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name VARCHAR(60) NOT NULL,
+			emoji VARCHAR(16) NOT NULL DEFAULT '',
+			kind VARCHAR(16) NOT NULL DEFAULT 'other',
+			target_amount NUMERIC(19,2) NOT NULL,
+			target_date DATE,
+			monthly_amount NUMERIC(19,2),
+			starting_amount NUMERIC(19,2) NOT NULL DEFAULT 0,
+			status VARCHAR(16) NOT NULL DEFAULT 'active',
+			pinned BOOLEAN NOT NULL DEFAULT FALSE,
+			achieved_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_goals_user_id ON goals (user_id)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_pinned_per_user ON goals (user_id) WHERE pinned`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_kind_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_kind_check
+			CHECK (kind IN ` + sqlList(models.GoalKinds) + `)`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_status_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_status_check
+			CHECK (status IN ` + sqlList(models.GoalStatuses) + `)`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_amounts_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_amounts_check
+			CHECK (target_amount > 0 AND starting_amount >= 0 AND (monthly_amount IS NULL OR monthly_amount > 0))`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_plan_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_plan_check
+			CHECK (target_date IS NOT NULL OR monthly_amount IS NOT NULL)`,
+		`ALTER TABLE entries ADD COLUMN IF NOT EXISTS goal_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_goal_id ON entries (goal_id) WHERE goal_id IS NOT NULL`,
+		`ALTER TABLE entries DROP CONSTRAINT IF EXISTS fk_entries_goal`,
+		`ALTER TABLE entries ADD CONSTRAINT fk_entries_goal
+			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS goal_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_subscriptions_goal_id ON subscriptions (goal_id) WHERE goal_id IS NOT NULL`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS fk_subscriptions_goal`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT fk_subscriptions_goal
+			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		// See migrations/0093_add_money_check_decisions.sql. Created here, not
+		// by AutoMigrate, so the user key cascades instead of being NO ACTION.
+		`CREATE TABLE IF NOT EXISTS money_check_decisions (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			finding_key VARCHAR(255) NOT NULL,
+			decision VARCHAR(16) NOT NULL,
+			snooze_until DATE,
+			month VARCHAR(7) NOT NULL DEFAULT '',
+			finding JSONB,
+			decided_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_money_check_decisions_user_key
+			ON money_check_decisions (user_id, finding_key)`,
+		`ALTER TABLE money_check_decisions DROP CONSTRAINT IF EXISTS money_check_decisions_decision_check`,
+		`ALTER TABLE money_check_decisions ADD CONSTRAINT money_check_decisions_decision_check
+			CHECK (decision IN ` + sqlList(models.MoneyCheckDecisions) + `)`,
+		`ALTER TABLE money_check_decisions DROP CONSTRAINT IF EXISTS money_check_decisions_snooze_check`,
+		`ALTER TABLE money_check_decisions ADD CONSTRAINT money_check_decisions_snooze_check
+			CHECK (decision <> 'snoozed' OR snooze_until IS NOT NULL)`,
+		// See migrations/0094_add_budget_goal_pledges.sql. AutoMigrate adds
+		// the columns from the model; the key is made here so deleting a goal
+		// clears budgets.goal_id instead of being blocked by NO ACTION.
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS goal_id BIGINT`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledge_amount NUMERIC(19,2)`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledge_baseline NUMERIC(19,2)`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledged_at TIMESTAMPTZ`,
+		`CREATE INDEX IF NOT EXISTS idx_budgets_goal_id ON budgets (goal_id) WHERE goal_id IS NOT NULL`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS fk_budgets_goal`,
+		`ALTER TABLE budgets ADD CONSTRAINT fk_budgets_goal
+			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_amount_check`,
+		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_amount_check
+			CHECK (pledge_amount IS NULL OR pledge_amount > 0)`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_baseline_check`,
+		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_baseline_check
+			CHECK (pledge_baseline IS NULL OR pledge_baseline > 0)`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
@@ -1815,6 +1904,14 @@ func runtimeSchemaStatements() []string {
 		// "received" on a friend's EMI sent again finds the first settlement.
 		`ALTER TABLE split_settlements
 			ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)`,
+		`CREATE TABLE IF NOT EXISTS money_write_claims (
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    operation VARCHAR(32) NOT NULL,
+    key VARCHAR(128) NOT NULL,
+    digest CHAR(64) NOT NULL,
+    resource_id BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, operation, key)
+)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_settlements_user_idempotency
 			ON split_settlements (user_id, idempotency_key)
 			WHERE idempotency_key IS NOT NULL`,
@@ -1861,6 +1958,18 @@ func runtimeSchemaStatements() []string {
 
 		// A ledger for one-time repairs, so a destructive fix can ship in this
 		// function without running again on the next start.
+		`CREATE TABLE IF NOT EXISTS product_installs (
+    id VARCHAR(36) PRIMARY KEY,
+    opened_at TIMESTAMPTZ,
+    onboarding_completed_at TIMESTAMPTZ,
+    signed_in_at TIMESTAMPTZ,
+    utm_source VARCHAR(32) NOT NULL DEFAULT '',
+    utm_medium VARCHAR(32) NOT NULL DEFAULT '',
+    utm_campaign VARCHAR(32) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_product_installs_opened_at ON product_installs (opened_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_product_installs_created_at ON product_installs (created_at)`,
 		`CREATE TABLE IF NOT EXISTS schema_repairs (
 			name TEXT PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

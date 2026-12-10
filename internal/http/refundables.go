@@ -12,7 +12,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
 )
@@ -24,23 +23,15 @@ const (
 	refundReminderType     = "refund.due"
 )
 
-// StartRefundAutomation raises reminders for refundable money the user chose
+// startRefundAutomation raises reminders for refundable money the user chose
 // to be nudged about. Idempotency is anchored to the entry action URL, so a
 // minute ticker can safely revisit overdue rows forever.
-func StartRefundAutomation(_ *config.Config) {
-	go func() {
-		run := func() {
-			if _, err := syncRefundReminders(time.Now()); err != nil {
-				log.Printf("refund reminder sync failed: %v", err)
-			}
+func startRefundAutomation(jobs *backgroundJobs) {
+	jobs.start("refund_reminders", time.Minute, func() {
+		if _, err := syncRefundReminders(time.Now()); err != nil {
+			log.Printf("refund reminder sync failed: %v", err)
 		}
-		run()
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
-		}
-	}()
+	})
 }
 
 func syncRefundReminders(now time.Time) (int, error) {

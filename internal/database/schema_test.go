@@ -58,6 +58,10 @@ func TestRuntimeSchemaIncludesDataIntegrityConstraints(t *testing.T) {
 		"REFERENCES card_products(id) ON DELETE SET NULL",
 		"accounts_card_product_check",
 		"accounts_card_network_check",
+		"fk_budgets_goal",
+		"FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL",
+		"budgets_pledge_amount_check",
+		"budgets_pledge_baseline_check",
 	}
 	for _, fragment := range required {
 		if !strings.Contains(joined, fragment) {

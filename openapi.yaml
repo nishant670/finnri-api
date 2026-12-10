@@ -341,6 +341,29 @@ paths:
       summary: Return feature and guest-conversion adoption metrics
       responses:
         "200": {description: Feature adoption metrics}
+  /v1/analytics/install-events:
+    post:
+      summary: Record an anonymous app install step
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [install_id, event]
+              properties:
+                install_id: {type: string, format: uuid}
+                event: {type: string, enum: [app_opened, onboarding_completed]}
+                utm_source: {type: string, maxLength: 32}
+                utm_medium: {type: string, maxLength: 32}
+                utm_campaign: {type: string, maxLength: 32}
+      responses:
+        "204": {description: Recorded or previously received}
+        "400": {description: Invalid JSON}
+        "413": {description: Body too large}
+        "422": {description: Invalid installation ID or event}
+        "429": {description: Too many requests from this address}
   /v1/analytics/events:
     post:
       summary: Record a batch of product usage events (a listed name and one optional lowercase label each)
@@ -350,7 +373,7 @@ paths:
     get:
       summary: Return product usage events by step and label for a date window
       responses:
-        "200": {description: Product funnel}
+        "200": {description: Product funnel and aggregate anonymous install counts for the same date window}
   /v1/admin/audit-log:
     get:
       summary: Browse immutable admin action records
@@ -430,6 +453,121 @@ paths:
                   sent:
                     type: boolean
                     description: False when the month was already reviewed, or held too little to review.
+  /v1/money-check:
+    get:
+      summary: The money check for a closed month (free, no AI)
+      description: >-
+        "Anything I'm missing?" over what the user logged: possible duplicates,
+        fees and interest, regular bills that went up, regular bills not logged,
+        refunds still waiting and friends who owe. Rule-based and free. Open
+        findings are ranked by rupees at stake, at most 5 and at most 2
+        missing bills; `done` holds findings for the month the user fixed,
+        dismissed or snoozed (snooze still running).
+      parameters:
+        - in: query
+          name: month
+          description: "`YYYY-MM`. Defaults to the last closed month in IST; the current or a future month is 422."
+          schema:
+            type: string
+            pattern: "^[0-9]{4}-[0-9]{2}$"
+        - in: query
+          name: tz
+          schema:
+            type: string
+            default: Asia/Kolkata
+      responses:
+        "200":
+          description: The month's findings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MoneyCheck"
+        "422":
+          description: "`invalid_month`: malformed, or not finished yet"
+  /v1/money-check/decisions:
+    post:
+      summary: Record what the user did about a money-check finding
+      description: >-
+        Upserts the decision for the key (one per user and key). `apply: true`
+        is only valid for `price:sub:<id>:<amount>` keys: it sets that
+        subscription's amount to the new amount and records `fixed`.
+        Snoozed findings come back after `snooze_until`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [key, decision]
+              properties:
+                key:
+                  type: string
+                  maxLength: 255
+                decision:
+                  type: string
+                  enum: [fixed, dismissed, snoozed]
+                snooze_until:
+                  type: string
+                  format: date
+                  description: Required when decision is snoozed.
+                apply:
+                  type: boolean
+                month:
+                  type: string
+                  description: YYYY-MM of the finding, with `finding`.
+                finding:
+                  type: object
+                  description: The finding as shown (same shape as GET), kept for "Done this month" when the fix makes it disappear. Optional; must have this key and a closed month.
+      responses:
+        "200":
+          description: Saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+        "404":
+          description: "`apply` named a subscription the user does not own"
+        "422":
+          description: "`invalid_money_check_decision`, with `fields`"
+  /v1/plans/afford:
+    post:
+      summary: "\"Can I afford it?\" — check a purchase against the user's month (free, no AI)"
+      description: >-
+        Stateless arithmetic over the last 3 complete months the user logged
+        (the current month never counts; thin and one-off months are left out
+        unless `include_months` says otherwise). Room per month = income −
+        fixed − EMIs still running − investing (less paused items) − everyday
+        (less cuts). Verdict over every plan month: `fits` when each leaves at
+        least 10% of the need, `tight` when one leaves 0–10%, `short` when one
+        goes below zero (`gap` = worst shortfall). Re-post with `cuts`,
+        `pauses` or `start_override` to recompute. Amounts are rupees.
+        Based on what you logged; nothing is stored.
+      parameters:
+        - in: query
+          name: tz
+          schema:
+            type: string
+            default: Asia/Kolkata
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AffordRequest"
+      responses:
+        "200":
+          description: The check
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AffordCheck"
+        "400":
+          description: "`invalid_json`"
+        "422":
+          description: "`invalid_afford`, with `fields` (keys such as `item.price`, `pay.months`, `pauses`; `baseline.exclude_months` when every month is excluded)"
   /v1/dashboard:
     get:
       summary: Return the deterministic spending dashboard for a date range
@@ -755,6 +893,11 @@ paths:
           schema:
             type: integer
         - in: query
+          name: goal_id
+          description: Return only entries counting towards this goal (set-asides, take-outs, linked investments).
+          schema:
+            type: integer
+        - in: query
           name: min_amount
           schema:
             type: string
@@ -906,6 +1049,11 @@ paths:
         - in: query
           name: event_id
           description: Return only entries in this owned event.
+          schema:
+            type: integer
+        - in: query
+          name: goal_id
+          description: Return only entries counting towards this goal (set-asides, take-outs, linked investments).
           schema:
             type: integer
         - in: query
@@ -1331,6 +1479,11 @@ paths:
           schema:
             type: integer
         - in: query
+          name: goal_id
+          description: Return only entries counting towards this goal (set-asides, take-outs, linked investments).
+          schema:
+            type: integer
+        - in: query
           name: min_amount
           schema:
             type: string
@@ -1605,6 +1758,221 @@ paths:
           description: Card is managed by statements; record a statement payment instead
         "422":
           description: Account is not a credit card
+  /v1/goals:
+    get:
+      summary: List the user's savings goals with progress
+      description: >-
+        Pinned first, then active, paused, done; archived only with
+        status=all. Progress is arithmetic on logged set-asides and linked
+        investment instalments; nothing is assumed about returns. Free.
+      parameters:
+        - in: query
+          name: status
+          schema:
+            type: string
+            enum: [all]
+      responses:
+        "200":
+          description: "{goals: GoalView[]}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  goals:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GoalView"
+    post:
+      summary: Create a savings goal
+      description: The first goal while none is pinned is pinned. At most 50 per user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GoalInput"
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GoalView"
+        "422":
+          description: Invalid fields, or 50 goals already
+  /v1/goals/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: A goal with its last six months, linked investments, pledges and leaks
+      description: >-
+        leaks are last closed month's money-check findings of kind
+        category_creep, repeat_spends, freed_money or left_over that name this
+        goal in their action or goal_share: up to five, biggest first, none
+        already decided.
+      responses:
+        "200":
+          description: "{goal: GoalView, months: [{month, set_aside}], investments: [{id, name, amount, billing_interval, status}], pledges: GoalPledge[], leaks: MoneyCheckFinding[]}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  goal:
+                    $ref: "#/components/schemas/GoalView"
+                  months:
+                    type: array
+                    items:
+                      type: object
+                  investments:
+                    type: array
+                    items:
+                      type: object
+                  pledges:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/GoalPledge"
+                  leaks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MoneyCheckFinding"
+        "404":
+          description: Missing, or another user's
+    put:
+      summary: Replace a goal's details
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GoalInput"
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GoalView"
+        "422":
+          description: Invalid fields
+    patch:
+      summary: Pin, pause, resume, mark done or archive a goal
+      description: >-
+        Pinning unpins the user's other goal. Archiving the pinned goal pins
+        the newest active one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum: [active, paused, achieved, archived]
+                pinned:
+                  type: boolean
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GoalView"
+        "422":
+          description: Unknown status, nothing to change, or pinning an archived goal
+    delete:
+      summary: Delete a goal
+      description: Every entry and investment linked to it is unlinked and kept, and its pledge budgets stay as ordinary budgets. Answers {unlinked}.
+      responses:
+        "200":
+          description: Deleted
+  /v1/goals/{id}/pledges:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Pledge to spend less on a category each month for a goal
+      description: >-
+        Free, rules only. The baseline is the median of the category's last
+        three closed months (months with no entries at all are left out; at
+        least one is needed). The limit is baseline − pledge_amount. An active
+        monthly budget for the category is lowered to the smaller of its limit
+        and that, and linked to the goal; otherwise a budget named after the
+        category is made. Existing budget alerts do the reminding.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [category, pledge_amount]
+              properties:
+                category:
+                  type: string
+                  maxLength: 80
+                pledge_amount:
+                  type: number
+                  exclusiveMinimum: 0
+                usual:
+                  type: number
+                  description: The usual month the user was shown with the leak. Optional; the budget starts from the lower of it and the server baseline.
+      responses:
+        "201":
+          description: "{budget: Budget, pledge: GoalPledge}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  budget:
+                    $ref: "#/components/schemas/Budget"
+                  pledge:
+                    $ref: "#/components/schemas/GoalPledge"
+        "404":
+          description: Missing goal, or another user's
+        "409":
+          description: The category is already pledged to another goal (`pledged_to_another_goal`).
+        "422":
+          description: >-
+            fields.category "not enough history" (no closed month with
+            entries, or no spend in the category), fields.pledge_amount (not
+            positive, or not below the baseline), fields.goal (archived or
+            achieved)
+  /v1/goals/{id}/pledges/{budgetId}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+      - in: path
+        name: budgetId
+        required: true
+        schema:
+          type: integer
+    delete:
+      summary: Drop a pledge
+      description: Unlinks the budget from the goal and clears its pledge fields; keep_budget=false also deletes the budget. Answers {ok:true}.
+      parameters:
+        - in: query
+          name: keep_budget
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Done
+        "404":
+          description: No such pledge on this goal
   /v1/events:
     get:
       summary: List the user's events, newest first
@@ -2455,6 +2823,12 @@ paths:
   /v1/split/bills:
     post:
       summary: Create a split bill with friend shares
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Reuse the same key when retrying the same write.
+          schema: { type: string, maxLength: 128 }
       requestBody:
         required: true
         content:
@@ -2462,6 +2836,15 @@ paths:
             schema:
               $ref: "#/components/schemas/SplitBillInput"
       responses:
+        "200":
+          description: Earlier write for this key.
+          headers:
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SplitBill"
         "201":
           description: Split bill created
           content:
@@ -2471,7 +2854,8 @@ paths:
         "409":
           description: >
             split_group_holds_emi — the group belongs to a friend's EMI, which
-            holds that EMI's months and nothing else. Carries a message to show.
+            holds that EMI's months and nothing else. A reused key with a
+            different request or deleted bill also returns a conflict.
         "422":
           description: Invalid bill payload or friend ownership
     get:
@@ -2531,6 +2915,12 @@ paths:
   /v1/split/settlements:
     post:
       summary: Record a split settlement
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Reuse the same key when retrying the same write.
+          schema: { type: string, maxLength: 128 }
       requestBody:
         required: true
         content:
@@ -2538,12 +2928,23 @@ paths:
             schema:
               $ref: "#/components/schemas/SplitSettlementInput"
       responses:
+        "200":
+          description: Earlier write for this key.
+          headers:
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SplitSettlement"
         "201":
           description: Settlement created
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/SplitSettlement"
+        "409":
+          description: The idempotency key belongs to a different settlement.
         "422":
           description: Invalid settlement payload or friend ownership
     get:
@@ -2815,6 +3216,12 @@ paths:
         money. Partial payments are repeated calls. When from_account_id is
         given, one expense entry is written on that bank account carrying
         purpose_type "card_payment", which dashboard totals exclude.
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Reuse the same key when retrying the same write.
+          schema: { type: string, maxLength: 128 }
       requestBody:
         required: true
         content:
@@ -2822,6 +3229,15 @@ paths:
             schema:
               $ref: "#/components/schemas/CardStatementPaymentInput"
       responses:
+        "200":
+          description: Earlier write for this key.
+          headers:
+            Idempotency-Replayed:
+              schema: { type: string, enum: ["true"] }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardStatement"
         "201":
           description: Payment recorded
           content:
@@ -2831,7 +3247,7 @@ paths:
         "404":
           description: Statement not found
         "409":
-          description: Statement has no amount yet
+          description: Statement has no amount yet, or the idempotency key was reused or its payment deleted.
         "422":
           description: Invalid payment fields
   /v1/statements/{id}/payments/{paymentId}:
@@ -3638,9 +4054,12 @@ components:
             total_invested:
               type: number
               description: Investments in the window (SIPs, anything tagged Investment). Not in total_spent.
+            total_set_aside:
+              type: number
+              description: Net set aside for savings goals in the window (purpose_type savings; set-asides less take-outs, at least 0). Not in total_spent, so it counts as kept; included in money_out.
             money_out:
               type: number
-              description: total_spent + total_invested — everything that left the account.
+              description: total_spent + total_invested + total_set_aside — everything that left the account.
             daily_average:
               type: number
             transaction_count:
@@ -4036,6 +4455,389 @@ components:
           type: number
           minimum: 0
           maximum: 1
+    MoneyCheck:
+      type: object
+      properties:
+        month:
+          type: string
+        label:
+          type: string
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/MoneyCheckFinding"
+        done:
+          type: array
+          items:
+            $ref: "#/components/schemas/MoneyCheckFinding"
+        fees_ytd:
+          type: number
+          description: Fees and interest from 1 January to the end of the month.
+        checked:
+          type: array
+          items:
+            type: string
+    AffordRequest:
+      type: object
+      required: [item, pay]
+      properties:
+        item:
+          type: object
+          required: [name, price]
+          properties:
+            name:
+              type: string
+              maxLength: 120
+            kind:
+              type: string
+              enum: [laptop, phone, vehicle, trip, home, other]
+            price:
+              type: number
+              description: Rupees, more than 0, at most 10 crore.
+        pay:
+          type: object
+          required: [mode]
+          properties:
+            mode:
+              type: string
+              enum: [emi, full, save_up]
+            monthly:
+              type: number
+              description: "emi: required. save_up: the monthly amount, when `by` is not given."
+            months:
+              type: integer
+              minimum: 1
+              maximum: 120
+              description: "emi: required."
+            start:
+              type: string
+              description: "`YYYY-MM` or `now`, this month or later. Default: next month (emi, save_up), this month (full)."
+            by:
+              type: string
+              description: "save_up: target month `YYYY-MM`; wins over monthly."
+        baseline:
+          type: object
+          properties:
+            exclude_months:
+              type: array
+              items:
+                type: string
+            include_months:
+              type: array
+              items:
+                type: string
+            income_override:
+              type: number
+              nullable: true
+        cuts:
+          type: array
+          description: A category cut (amount required) or a dropped subscription (amount optional, defaults to all of it).
+          items:
+            type: object
+            properties:
+              category:
+                type: string
+              subscription_id:
+                type: integer
+              amount:
+                type: number
+        pauses:
+          type: array
+          description: Last option only. Pauses the plan's first `months` months of one investment.
+          items:
+            type: object
+            required: [months]
+            properties:
+              subscription_id:
+                type: integer
+              kind:
+                type: string
+                enum: [one_off]
+              months:
+                type: integer
+                minimum: 1
+                maximum: 120
+        start_override:
+          type: string
+          description: "`YYYY-MM`; replaces pay.start."
+    AffordCheck:
+      type: object
+      properties:
+        baseline:
+          type: object
+          properties:
+            months:
+              type: array
+              items:
+                type: string
+            left_out:
+              type: array
+              items:
+                type: object
+                properties:
+                  month:
+                    type: string
+                  reason:
+                    type: string
+                    enum: [thin, one_off, excluded]
+            available:
+              type: array
+              items:
+                type: object
+                properties:
+                  month:
+                    type: string
+                  used:
+                    type: boolean
+                  reason:
+                    type: string
+                    description: Absent for an ordinary month.
+            confidence:
+              type: string
+              enum: [normal, early]
+            income_source:
+              type: string
+              enum: [recurring, logged, override, none]
+            meal_card:
+              type: number
+            paid_for_others:
+              type: number
+        month:
+          type: object
+          description: The start month before any cut or pause.
+          properties:
+            income:
+              type: number
+            fixed:
+              type: number
+            emis:
+              type: number
+            investing:
+              type: number
+            set_aside:
+              type: number
+              description: Goal set-asides, already inside investing; never pausable.
+            everyday:
+              type: number
+            left:
+              type: number
+        need:
+          type: number
+        start:
+          type: string
+        verdict:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [fits, tight, short]
+            gap:
+              type: number
+              description: >-
+                Worst month's shortfall a month. Pay in full short of cash: the
+                monthly saving's shortfall (0 when the saving fits); the cash
+                gap is `cash.short_by`.
+            spare:
+              type: number
+            first_fit_month:
+              type: string
+              nullable: true
+        timeline:
+          type: array
+          items:
+            type: object
+            properties:
+              month:
+                type: string
+              room:
+                type: number
+              need:
+                type: number
+              fits:
+                type: boolean
+              ending:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    amount:
+                      type: number
+        ladder:
+          type: object
+          properties:
+            everyday:
+              type: array
+              items:
+                type: object
+                properties:
+                  category:
+                    type: string
+                  usual:
+                    type: number
+                  lowest:
+                    type: number
+                  lowest_month:
+                    type: string
+                  budget:
+                    type: number
+                    nullable: true
+                  over_budget:
+                    type: number
+                    nullable: true
+                  over_budget_month:
+                    type: string
+                    nullable: true
+                  suggested:
+                    type: number
+                  one_off:
+                    type: boolean
+                  cut:
+                    type: number
+            subscriptions:
+              type: array
+              items:
+                type: object
+                properties:
+                  subscription_id:
+                    type: integer
+                  name:
+                    type: string
+                  amount:
+                    type: number
+            frees_up:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  amount:
+                    type: number
+                  last_month:
+                    type: string
+            last_option:
+              type: object
+              properties:
+                needed:
+                  type: boolean
+                  description: The chosen start is still short after cuts (pauses never count). Always false for pay in full with enough cash.
+                later_start_fits:
+                  type: string
+                  nullable: true
+                items:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      subscription_id:
+                        type: integer
+                        nullable: true
+                      name:
+                        type: string
+                      amount:
+                        type: number
+                      kind:
+                        type: string
+                        enum: [sip, rd, ppf, one_off]
+            fixed:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  amount:
+                    type: number
+        cash:
+          type: object
+          nullable: true
+          description: Pay in full only. Balances the user tracks in Finnri, never the bank's.
+          properties:
+            total:
+              type: number
+            short_by:
+              type: number
+            accounts:
+              type: array
+              items:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  balance:
+                    type: number
+        save_up:
+          type: object
+          nullable: true
+          description: Save up, or pay in full when short of cash.
+          properties:
+            monthly:
+              type: number
+            by:
+              type: string
+            months:
+              type: integer
+        based_on:
+          type: string
+    MoneyCheckFinding:
+      type: object
+      properties:
+        key:
+          type: string
+          description: >-
+            dup:<lowId>:<highId>, fee:<yyyy-mm>, price:sub:<subId>:<newAmount>,
+            price:rec:<recurringKey>:<newAmount>, missing:<recurringKey>:<yyyy-mm>,
+            refund:<entryId>, owed:<friendId>:<oldestBillId>,
+            creep:<category-lower>:<yyyy-mm>, repeat:<label-lower>:<yyyy-mm>,
+            freed:<budgetId>:<yyyy-mm>, leftover:<yyyy-mm>
+        kind:
+          type: string
+          enum: [possible_duplicate, fees, price_rise, missing_bill, refund_waiting, friends_owe, category_creep, repeat_spends, freed_money, left_over]
+        severity:
+          type: string
+          enum: [warning, info]
+        title:
+          type: string
+        body:
+          type: string
+        why:
+          type: string
+        amount:
+          type: number
+        entry_ids:
+          type: array
+          items:
+            type: integer
+        action:
+          type: object
+          description: >-
+            type is resolve_duplicate, review_entries, update_plan
+            (subscription_id, new_amount, old_amount), open_history (merchant),
+            log_missing (prefill: title, amount, category, mode, account_id, date (YYYY-MM-DD, when it was due),
+            merchant), open_entry (entry_id), remind_friend (friend_id,
+            friend_name), pledge (category, usual, this_month,
+            suggested_amount, goal_id|null, goal_name|null) or set_aside
+            (goal_id, goal_name, amount).
+          additionalProperties: true
+        goal_share:
+          type: object
+          description: >-
+            category_creep and repeat_spends only, when the pinned goal is
+            active and needs money that month: the amount as a percent of the
+            goal's month (rounded, at most 999).
+          properties:
+            goal_id:
+              type: integer
+            goal_name:
+              type: string
+            percent:
+              type: integer
+        decision:
+          type: string
+          enum: [fixed, dismissed, snoozed]
+          description: Only on findings in `done`.
     MonthlyReview:
       type: object
       required: [month, label, previous_label, start_date, end_date, available, summary]
@@ -4270,6 +5072,13 @@ components:
           description: >-
             The event this expense belongs to; null takes it out. Omitted keeps
             it. An entry edited into income leaves its event.
+        goal_id:
+          type: [integer, "null"]
+          description: >-
+            The savings goal this entry counts towards. Only on purpose_type
+            savings (set aside = expense, take out = income) or investment
+            entries. Null unlinks; omitted keeps it. An entry edited out of
+            savings/investment leaves its goal.
         mode:
           type: string
           enum: [Cash, Bank Account, UPI, Credit Card, Wallets]
@@ -4447,6 +5256,61 @@ components:
           items:
             type: string
           example: ["Dividend"]
+    GoalInput:
+      type: object
+      required: [name, target_amount]
+      description: A target month, a monthly amount, or both.
+      properties:
+        name:
+          type: string
+          maxLength: 60
+        emoji:
+          type: string
+          maxLength: 16
+        kind:
+          type: string
+          enum: [trip, emergency, gadget, vehicle, home, education, wedding, other]
+        target_amount:
+          type: number
+          exclusiveMinimum: 0
+        target_date:
+          type: [string, "null"]
+          description: YYYY-MM (or a date in that month); stored as the month's last day. Not before this month.
+        monthly_amount:
+          type: [number, "null"]
+          exclusiveMinimum: 0
+        starting_amount:
+          type: number
+          minimum: 0
+          description: Already put aside before the goal was made. Not an entry; never touches balances.
+    GoalView:
+      allOf:
+        - $ref: "#/components/schemas/GoalInput"
+        - type: object
+          properties:
+            id:
+              type: integer
+            status:
+              type: string
+              enum: [active, paused, achieved, archived]
+            pinned:
+              type: boolean
+            achieved_at:
+              type: [string, "null"]
+              format: date-time
+            progress:
+              type: object
+              properties:
+                saved: {type: number}
+                percent: {type: integer}
+                remaining: {type: number}
+                month: {type: string, description: YYYY-MM in IST}
+                month_needed: {type: number, description: "This month's amount, fixed on the 1st from what was saved by then. 0 once done or paused."}
+                month_set_aside: {type: number}
+                months_left: {type: integer}
+                finish_month: {type: string, description: "Monthly-amount goals: YYYY-MM it gets there at that pace."}
+                state: {type: string, enum: [on_track, behind, done, paused]}
+                behind_by: {type: number}
     EventInput:
       type: object
       required: [name]
@@ -5091,6 +5955,30 @@ components:
             updated_at:
               type: string
               format: date-time
+            goal_id:
+              type: [integer, "null"]
+              description: Set when the budget is a pledge for a savings goal.
+            pledge_amount:
+              type: [number, "null"]
+            pledge_baseline:
+              type: [number, "null"]
+              description: The category's usual when the pledge was made; limit = baseline − pledge.
+    GoalPledge:
+      type: object
+      required: [budget_id, category, pledge_amount, baseline, limit_amount, spent_this_month]
+      properties:
+        budget_id:
+          type: integer
+        category:
+          type: string
+        pledge_amount:
+          type: number
+        baseline:
+          type: number
+        limit_amount:
+          type: number
+        spent_this_month:
+          type: number
     StatementAlertInput:
       type: object
       required: [text, channel]
@@ -5820,6 +6708,9 @@ components:
       type: object
       required: [name, amount, next_due_date]
       properties:
+        goal_id:
+          type: [integer, "null"]
+          description: Investments only. Links the item to a savings goal; each instalment it records counts towards it. Null unlinks; omitted keeps it.
         account_id:
           type: [integer, "null"]
           minimum: 1

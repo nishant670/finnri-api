@@ -527,8 +527,9 @@ func answerLedgerQuestion(userID uint, question ledgerQuestion) (ledgerAnswer, e
 		return unsupportedLedgerAnswer(question), nil
 	}
 	// An answer is about the user's own money: a friend's EMI on their card
-	// is in the list the answer opens, but never in the number.
-	query = ownSpendingOnly(query)
+	// is in the list the answer opens, but never in the number; nor is money
+	// set aside for a goal.
+	query = ownSpendingForAnswers(query)
 
 	summary, err := loadTransactionReportSummary(query)
 	if err != nil {

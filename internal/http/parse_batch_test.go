@@ -13,6 +13,8 @@ import (
 
 	"finnri/internal/ai"
 	"finnri/internal/config"
+	"finnri/internal/database"
+	"finnri/internal/models"
 
 	"github.com/gin-gonic/gin"
 	"github.com/xeipuuv/gojsonschema"
@@ -366,8 +368,12 @@ func TestFillSpokenDates(t *testing.T) {
 	t.Run("day before yesterday, and words that only look like it", func(t *testing.T) {
 		items := []map[string]any{item("dinner 400", nil), item("kal auto 50", nil)}
 		fillSpokenDates(items, "day before yesterday dinner 400, kal auto 50", today)
-		if items[0]["date"] != "2026-11-25" || items[1]["date"] != "2026-11-25" {
+		// kal is a day of its own: yesterday for money paid, still flagged.
+		if items[0]["date"] != "2026-11-25" || items[1]["date"] != "2026-11-26" {
 			t.Fatalf("dates = %v %v", items[0]["date"], items[1]["date"])
+		}
+		if !dateFlagged(items[1]) || dateFlagged(items[0]) {
+			t.Fatalf("flags = %v %v, want only kal's flagged", items[0]["needs_confirmation"], items[1]["needs_confirmation"])
 		}
 		paidBack := []map[string]any{item("Priya paid me back 200 for yesterday's dinner", nil), item("chai 30", nil)}
 		fillSpokenDates(paidBack, "petrol 500, then Priya paid me back 200 for yesterday's dinner, then chai 30", today)
@@ -392,7 +398,7 @@ func TestFillSpokenDates(t *testing.T) {
 				t.Fatal("only the date flag may go")
 			}
 		}
-		for _, text := range []string{"kal auto 50, lunch 140", "on Sunday auto 50, lunch 140", "auto 50 on the 5th, lunch 140", "3 days ago auto 50, lunch 140"} {
+		for _, text := range []string{"on Sunday auto 50, lunch 140", "auto 50 on the 5th, lunch 140", "3 days ago auto 50, lunch 140", "auto 50 on 5/12, lunch 140"} {
 			first, _, _ := strings.Cut(text, ", ")
 			hinted := []map[string]any{item(first, nil), item("lunch 140", nil)}
 			fillSpokenDates(hinted, text, today)
@@ -402,11 +408,19 @@ func TestFillSpokenDates(t *testing.T) {
 				}
 			}
 		}
-		// A cue after an item says nothing about it.
+		// kal names yesterday, flagged, and the flag carries with the day.
+		kal := []map[string]any{item("kal auto 50", nil), item("lunch 140", nil)}
+		fillSpokenDates(kal, "kal auto 50, lunch 140", today)
+		for _, it := range kal {
+			if it["date"] != "2026-11-26" || !dateFlagged(it) {
+				t.Fatalf("kal: item = %v, want yesterday and flagged", it)
+			}
+		}
+		// A day said after an item says nothing about it.
 		later := []map[string]any{item("glue 20", nil), item("kal tape 30", nil)}
 		fillSpokenDates(later, "glue 20, kal tape 30", today)
-		if later[0]["date"] != today || later[1]["date"] != today {
-			t.Fatalf("dates = %v %v, want glue today and tape carried from it", later[0]["date"], later[1]["date"])
+		if later[0]["date"] != today || dateFlagged(later[0]) || later[1]["date"] != "2026-11-26" || !dateFlagged(later[1]) {
+			t.Fatalf("dates = %v %v, want glue today and tape yesterday (flagged)", later[0]["date"], later[1]["date"])
 		}
 	})
 
@@ -422,4 +436,191 @@ func TestFillSpokenDates(t *testing.T) {
 			t.Fatal("a today the model doubted after 'kal' must stay flagged")
 		}
 	})
+}
+
+// The 10 Dec device report: Whisper wrote the day in Devanagari, the model
+// left both rows undated, and both were saved as today with nothing flagged.
+func TestFillSpokenDatesReadsHindi(t *testing.T) {
+	item := func(source string) map[string]any {
+		return map[string]any{
+			"source_text":        source,
+			"date":               nil,
+			"needs_confirmation": map[string]any{"date": true},
+			"missing_fields":     []any{"date"},
+		}
+	}
+	const today = "2026-12-10"
+	check := func(t *testing.T, text string, sources []string, want []any, flagged []bool) {
+		t.Helper()
+		items := make([]map[string]any, len(sources))
+		for i, source := range sources {
+			items[i] = item(source)
+		}
+		fillSpokenDates(items, text, today)
+		for i, it := range items {
+			if it["date"] != want[i] || dateFlagged(it) != flagged[i] {
+				t.Fatalf("%q item %d = %v (flagged %v), want %v (flagged %v)", text, i, it["date"], dateFlagged(it), want[i], flagged[i])
+			}
+		}
+	}
+
+	// A row whose words are the whole text is not placed in it, so a lone row
+	// rides with a second one.
+	one := func(t *testing.T, source string, want any, flagged bool) {
+		t.Helper()
+		check(t, source+", चाय 10", []string{source}, []any{want}, []bool{flagged})
+	}
+
+	t.Run("the device sentence", func(t *testing.T) {
+		text := "दो दिसंबर को पचास हज़ार रुपये अमन को मैंने आईफोन के एडवांस पेमेंट करी तेन कल पचास हज़ार और करी"
+		check(t, text,
+			[]string{"दो दिसंबर को पचास हज़ार रुपये अमन को मैंने आईफोन के एडवांस पेमेंट करी", "तेन कल पचास हज़ार और करी"},
+			[]any{"2026-12-02", "2026-12-09"}, []bool{false, true})
+	})
+
+	t.Run("calendar days in every spelling", func(t *testing.T) {
+		for text, want := range map[string]string{
+			"2 December lunch 400":        "2026-12-02",
+			"lunch 400 on the 2nd of Dec": "2026-12-02",
+			"December 2nd lunch 400":      "2026-12-02",
+			"२ दिसंबर लंच 400":            "2026-12-02",
+			"दो दिसम्बर लंच 400":          "2026-12-02",
+			"चार नवंबर को रेंट 20000":     "2026-11-04",
+		} {
+			one(t, text, want, false)
+		}
+	})
+
+	t.Run("a day still to come is given but flagged", func(t *testing.T) {
+		one(t, "पच्चीस दिसंबर पार्टी एडवांस 4000", "2025-12-25", true)
+		one(t, "25 Dec 2026 party advance 4000", "2026-12-25", true)
+		one(t, "29 Feb lunch 400", nil, true) // 2026 has none: the month still hints
+	})
+
+	t.Run("a model date that is neither reading of kal is put right", func(t *testing.T) {
+		text := "दो दिसंबर को पचास हज़ार अमन को दिए तेन कल पचास हज़ार और करी"
+		items := []map[string]any{item("दो दिसंबर को पचास हज़ार अमन को दिए"), item("तेन कल पचास हज़ार और करी")}
+		items[0]["date"], items[1]["date"] = "2026-12-02", "2026-12-08"
+		fillSpokenDates(items, text, today)
+		if items[0]["date"] != "2026-12-02" || items[1]["date"] != "2026-12-09" || !dateFlagged(items[1]) {
+			t.Fatalf("dates = %v %v (flagged %v)", items[0]["date"], items[1]["date"], dateFlagged(items[1]))
+		}
+		// Yesterday or tomorrow for kal is the model's call; a calendar day too.
+		for _, model := range []string{"2026-12-09", "2026-12-11"} {
+			kept := []map[string]any{item("kal auto 60")}
+			kept[0]["date"] = model
+			fillSpokenDates(kept, "kal auto 60, chai 10", today)
+			if kept[0]["date"] != model {
+				t.Fatalf("kal read as %s became %v", model, kept[0]["date"])
+			}
+		}
+		party := []map[string]any{item("advance for the 25 December party 4000")}
+		party[0]["date"] = today
+		fillSpokenDates(party, "advance for the 25 December party 4000, chai 10", today)
+		if party[0]["date"] != today {
+			t.Fatalf("the party's day replaced the payment's: %v", party[0]["date"])
+		}
+	})
+
+	t.Run("review 10 Dec: promises, possessives, a thing's own day", func(t *testing.T) {
+		// kal as a promise: the model's today stands.
+		promise := []map[string]any{item("lunch 400, Rahul kal wapas dega")}
+		promise[0]["date"] = today
+		fillSpokenDates(promise, "lunch 400, Rahul kal wapas dega, chai 10", today)
+		if promise[0]["date"] != today {
+			t.Fatalf("a promise for tomorrow moved the lunch to %v", promise[0]["date"])
+		}
+		// A kal with a future verb is a promise: the row is today's.
+		one(t, "लंच 400 और राहुल कल वापस देगा", today, false)
+		one(t, "lunch 400 rahul kal wapas karega", today, false)
+		one(t, "lunch 400, Rahul will return it kal", today, false)
+		// The model took yesterday from the promise: today, flagged.
+		fromPromise := []map[string]any{item("लंच 400 और राहुल कल वापस देगा")}
+		fromPromise[0]["date"] = "2026-12-09"
+		fillSpokenDates(fromPromise, "लंच 400 और राहुल कल वापस देगा, चाय 10", today)
+		if fromPromise[0]["date"] != today || !dateFlagged(fromPromise[0]) {
+			t.Fatalf("promise row = %v (flagged %v), want today flagged", fromPromise[0]["date"], dateFlagged(fromPromise[0]))
+		}
+		// The past tense still dates it.
+		one(t, "राहुल ने कल वापस दिए 400", "2026-12-09", true)
+		// "कल के डिनर" is yesterday's dinner: no day from it, only a flag,
+		// and a model today is not rewritten.
+		one(t, "प्रिया ने कल के डिनर के पैसे वापस दिए 500", nil, true)
+		paidBack := []map[string]any{item("priya ne kal ke dinner ke paise wapas diye 500")}
+		paidBack[0]["date"] = today
+		fillSpokenDates(paidBack, "priya ne kal ke dinner ke paise wapas diye 500, chai 10", today)
+		if paidBack[0]["date"] != today {
+			t.Fatalf("yesterday's dinner moved the payback to %v", paidBack[0]["date"])
+		}
+		// A calendar day that may be the order's own: given, flagged.
+		one(t, "balance 3000 for the 2 December order", "2026-12-02", true)
+		one(t, "2 दिसंबर का ऑर्डर बैलेंस 3000", "2026-12-02", true)
+	})
+
+	t.Run("Hindi day words", func(t *testing.T) {
+		one(t, "आज चाय 20", today, false)
+		one(t, "पेड बाय कैश टुडे चाय 20", today, false)
+		one(t, "परसों ऑटो 60", "2026-12-08", true)
+	})
+
+	t.Run("words that only look like a day", func(t *testing.T) {
+		// "do it" before a pause, not the 2nd.
+		check(t, "इसे इवेंट में डाल दो, दिसंबर का रेंट 20000", []string{"दिसंबर का रेंट 20000"}, []any{nil}, []bool{true})
+		// "first tea, then auto" is today.
+		check(t, "पहले चाय 20, फिर ऑटो 30", []string{"पहले चाय 20", "फिर ऑटो 30"}, []any{today, today}, []bool{false, false})
+		// "20 may be 30" is not 20 May (a bare "may" still hints, as before).
+		one(t, "auto 20 may be 30", nil, true)
+		// "कलम" (pen) is not कल.
+		one(t, "कलम 20", today, false)
+		// 31 November is no day; November alone still hints.
+		one(t, "31 नवंबर रेंट 100", nil, true)
+	})
+
+	t.Run("a hint that names no day stops the carry", func(t *testing.T) {
+		one(t, "दो दिन पहले चाय 20", nil, true)
+		check(t, "2 Dec lunch 400, on Sunday auto 60, tea 20",
+			[]string{"2 Dec lunch 400", "on Sunday auto 60", "tea 20"},
+			[]any{"2026-12-02", nil, nil}, []bool{false, true, true})
+		one(t, "पिछले हफ्ते जूते 2000", nil, true)
+	})
+}
+
+// The whole batch path: the model named no event, the words said "both … event",
+// and the user's saved event goes on both rows with its id.
+func TestParseBatchPutsASavedEventSaidForBothOnEveryRow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	text := "दो दिसंबर को पचास हज़ार अमन को दिए, तेन कल पचास हज़ार और करी, दोनों को आईफोन इवेंट में डाल दो"
+	batch := `{"stage":"batch","intent":"capture","items":[` +
+		`{"type":"expense","title":"iPhone Advance","amount":50000,"mode":"Cash","category":"Shopping","time_slot":null,"mode_carried":false,"source_text":"दो दिसंबर को पचास हज़ार अमन को दिए"},` +
+		`{"type":"expense","title":"iPhone Payment","amount":50000,"mode":"Cash","category":"Shopping","time_slot":null,"mode_carried":true,"source_text":"तेन कल पचास हज़ार और करी"}]}`
+	server, _ := newBatchTestServer(t, batch, singleMetroDraft)
+
+	form := url.Values{"hint_text": {text}, "multi": {"1"}}
+	request := httptest.NewRequest("POST", "/v1/parse", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	ctx.Request = request
+	user := attachParseCreditUser(t, ctx)
+	event := models.Event{UserID: user.ID, Name: "iPhone 17"}
+	if err := database.DB.Create(&event).Error; err != nil {
+		t.Fatal(err)
+	}
+	server.handleParse(ctx)
+
+	if response.Code != 200 {
+		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
+	}
+	body := map[string]any{}
+	_ = json.Unmarshal(response.Body.Bytes(), &body)
+	items := body["items"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("items = %v", items)
+	}
+	for _, value := range items {
+		item := value.(map[string]any)
+		if item["event_name"] != "iPhone 17" || item["event_id"] != float64(event.ID) {
+			t.Fatalf("%v: event %v (%v), want iPhone 17 (%d)", item["title"], item["event_name"], item["event_id"], event.ID)
+		}
+	}
 }
