@@ -2404,8 +2404,12 @@ paths:
                         A subscription response, with `schedule`: monthly_equivalent;
                         for instalment schedules total/paid/remaining, end_date,
                         completed, amount_paid, outstanding_principal (monthly loans
-                        with a principal), total_interest; invested_so_far for
-                        investments with a start date.
+                        with a principal, or from outstanding_amount when given),
+                        outstanding_source (entered | worked_out), total_interest;
+                        for investments invested_so_far (invested_before plus the
+                        payments confirmed after invested_before_on, not amount x
+                        dates), payments_confirmed and, with a start date,
+                        payments_scheduled.
                   card_emis:
                     type: array
                     items:
@@ -6779,6 +6783,30 @@ components:
           type: number
           minimum: 0
           maximum: 100
+        invested_before:
+          type: number
+          minimum: 0
+          description: Investments — already put in before Finnri tracked it. Left out on update, kept.
+        invested_before_on:
+          type: string
+          description: YYYY-MM-DD the invested_before figure is as of; "" for none. Payments due on or before it are inside it.
+        expected_return_pct:
+          type: number
+          nullable: true
+          minimum: 0
+          maximum: 50
+          description: Investments — yearly return the user expects, for an estimate only. null clears; left out, kept.
+        invest_until:
+          type: string
+          description: Investments — YYYY-MM-DD of the last payment the user means to make; "" for no end. Not before start_date.
+        outstanding_amount:
+          type: number
+          nullable: true
+          minimum: 0
+          description: Loans — what the lender shows as left to repay. Rolled forward with EMIs confirmed after outstanding_on. null clears.
+        outstanding_on:
+          type: string
+          description: Loans — YYYY-MM-DD the outstanding_amount was read; "" for none.
         log_payment_on:
           type: string
           format: date

@@ -275,6 +275,7 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized.GET("/subscriptions", server.listSubscriptions)
 	authorized.POST("/subscriptions/reminders", server.createSubscriptionReminders)
 	authorized.POST("/subscriptions/:id/mark-paid", server.markSubscriptionPaid)
+	authorized.PUT("/subscriptions/:id", server.updateSubscription)
 	authorized.DELETE("/subscriptions/:id", server.deleteSubscription)
 	authorized.POST("/feedback", server.createFeedback)
 	authorized.POST("/analytics/events", server.recordProductEvents)

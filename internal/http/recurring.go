@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"finnri/internal/database"
 	"finnri/internal/models"
@@ -43,9 +44,20 @@ type recurringSchedule struct {
 	OutstandingPrincipal *models.Money `json:"outstanding_principal,omitempty"`
 	TotalInterest        *models.Money `json:"total_interest,omitempty"`
 
-	// Investments with a start date: about what has gone in so far, counted
-	// from the schedule (step-ups are not projected backwards).
+	// Loans: "entered" when OutstandingPrincipal comes from the figure the
+	// user typed from their lender (rolled forward with EMIs confirmed
+	// since), "worked_out" when it comes from principal, rate and EMIs.
+	OutstandingSource string `json:"outstanding_source,omitempty"`
+
+	// Investments: what has gone in so far — the amount the user said was
+	// already invested plus every payment confirmed since (audit I1). It used
+	// to be amount × scheduled dates, which ignored skipped months, changed
+	// amounts and anything paid before.
 	InvestedSoFar *models.Money `json:"invested_so_far,omitempty"`
+	// Payments confirmed (marked paid or autopay confirmed) and, with a start
+	// date, payments the schedule has had so far: paid versus due.
+	PaymentsConfirmed int `json:"payments_confirmed,omitempty"`
+	PaymentsScheduled int `json:"payments_scheduled,omitempty"`
 }
 
 // monthlyEquivalent scales one payment to an average month.
@@ -92,7 +104,7 @@ func computeRecurringSchedule(subscription models.Subscription, today time.Time)
 			schedule.EndDate = end.Format(apiDateLayout)
 		}
 
-		if subscription.Principal > 0 {
+		if subscription.Principal > 0 && subscription.OutstandingAmount == nil {
 			interest := subscription.Amount*models.Money(total) - subscription.Principal
 			if interest < 0 {
 				interest = 0
@@ -108,13 +120,108 @@ func computeRecurringSchedule(subscription models.Subscription, today time.Time)
 		}
 	}
 
-	if subscription.Kind == recurringKindInvestment && subscription.StartDate != "" {
-		if count := paymentsSince(subscription, today); count > 0 {
-			invested := subscription.Amount * models.Money(count)
+	if subscription.Principal > 0 && subscription.TotalInstalments > 0 {
+		interest := subscription.Amount*models.Money(subscription.TotalInstalments) - subscription.Principal
+		if interest < 0 {
+			interest = 0
+		}
+		schedule.TotalInterest = &interest
+	}
+
+	if subscription.Kind == recurringKindLoan && subscription.OutstandingAmount != nil {
+		// What the lender showed, less the EMIs confirmed since that day.
+		paidSince := len(confirmedAfter(subscription.ConfirmedPayments, subscription.OutstandingOn))
+		if subscription.OutstandingOn == "" {
+			paidSince = 0
+		}
+		outstanding := *subscription.OutstandingAmount
+		if subscription.BillingInterval == subscriptionIntervalMonthly {
+			outstanding = outstandingPrincipal(outstanding, subscription.AnnualRatePct, subscription.Amount, paidSince)
+		} else if outstanding -= subscription.Amount * models.Money(paidSince); outstanding < 0 {
+			outstanding = 0
+		}
+		if schedule.Completed {
+			outstanding = 0
+		}
+		schedule.OutstandingPrincipal = &outstanding
+		schedule.OutstandingSource = "entered"
+	} else if schedule.OutstandingPrincipal != nil {
+		schedule.OutstandingSource = "worked_out"
+	}
+
+	if subscription.Kind == recurringKindInvestment {
+		// A payment due on or before the "already invested" date is inside
+		// that figure already.
+		since := confirmedAfter(subscription.ConfirmedPayments, subscription.InvestedBeforeOn)
+		invested := subscription.InvestedBefore
+		for _, payment := range since {
+			invested += payment.Amount
+		}
+		schedule.PaymentsConfirmed = len(subscription.ConfirmedPayments)
+		if invested > 0 {
 			schedule.InvestedSoFar = &invested
+		}
+		if subscription.StartDate != "" {
+			schedule.PaymentsScheduled = paymentsSince(subscription, today)
 		}
 	}
 	return schedule
+}
+
+// confirmedAfter keeps the payments due after a date; every payment when the
+// date is blank.
+func confirmedAfter(payments []models.ConfirmedPayment, date string) []models.ConfirmedPayment {
+	if strings.TrimSpace(date) == "" {
+		return payments
+	}
+	kept := make([]models.ConfirmedPayment, 0, len(payments))
+	for _, payment := range payments {
+		if payment.DueDate > date {
+			kept = append(kept, payment)
+		}
+	}
+	return kept
+}
+
+// loadConfirmedPayments fills ConfirmedPayments on the investments and loans
+// given: each confirmed occurrence's due date and the amount its entry
+// recorded. One query for the lot.
+func loadConfirmedPayments(tx *gorm.DB, subscriptions []models.Subscription) error {
+	index := map[uint][]int{}
+	ids := []uint{}
+	for i, subscription := range subscriptions {
+		if subscription.ID == 0 || (subscription.Kind != recurringKindInvestment && subscription.Kind != recurringKindLoan) {
+			continue
+		}
+		subscriptions[i].ConfirmedPayments = []models.ConfirmedPayment{}
+		if _, seen := index[subscription.ID]; !seen {
+			ids = append(ids, subscription.ID)
+		}
+		index[subscription.ID] = append(index[subscription.ID], i)
+	}
+	if len(ids) == 0 || tx == nil {
+		return nil
+	}
+	var rows []struct {
+		SubscriptionID uint
+		DueDate        string
+		Amount         models.Money
+	}
+	if err := tx.Table("subscription_occurrences").
+		Select("subscription_occurrences.subscription_id, subscription_occurrences.due_date, entries.amount").
+		Joins("JOIN entries ON entries.id = subscription_occurrences.entry_id").
+		Where("subscription_occurrences.subscription_id IN ? AND subscription_occurrences.status = ?", ids, subscriptionOccurrenceConfirmed).
+		Order("subscription_occurrences.due_date").
+		Scan(&rows).Error; err != nil {
+		return err
+	}
+	for _, row := range rows {
+		payment := models.ConfirmedPayment{DueDate: models.CalendarDay(row.DueDate), Amount: row.Amount}
+		for _, i := range index[row.SubscriptionID] {
+			subscriptions[i].ConfirmedPayments = append(subscriptions[i].ConfirmedPayments, payment)
+		}
+	}
+	return nil
 }
 
 // outstandingPrincipal is a reducing-balance loan's principal after `paid`
