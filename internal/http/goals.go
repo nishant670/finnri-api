@@ -525,7 +525,11 @@ func (s *Server) patchGoal(c *gin.Context) {
 		if unpin {
 			goal.Pinned = false
 		}
-		if err := tx.Save(&goal).Error; err != nil {
+		// Only what this request changes: an edit to the details that lands
+		// at the same moment keeps its name and amounts.
+		if err := tx.Model(&goal).
+			Select("status", "achieved_at", "pinned", "updated_at").
+			Updates(&goal).Error; err != nil {
 			return err
 		}
 		// Archiving the pinned goal hands Home to the next active one.
@@ -616,6 +620,14 @@ func entryFitsGoal(entryType, purposeType, tag string) bool {
 }
 
 const entryGoalMessage = "can be set only on money set aside, taken out or invested"
+
+// A set-aside is one person's money moved for their own goal; shared spending
+// cannot be one, nor can an occasion's cost.
+const savingsSplitMessage = "money set aside for a goal cannot be split"
+
+func isSavingsPurpose(purposeType string) bool {
+	return strings.EqualFold(strings.TrimSpace(purposeType), savingsPurposeType)
+}
 
 // entryGoalProblem is the field error for goal_id on an entry, or "".
 func entryGoalProblem(userID, goalID uint, entryType, purposeType, tag string) (string, error) {

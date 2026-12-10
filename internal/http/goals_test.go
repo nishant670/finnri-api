@@ -146,6 +146,19 @@ func TestSetAsideCountsTowardsTheGoalAndIsNotSpent(t *testing.T) {
 		t.Fatalf("refused = %v", refused)
 	}
 
+	// A set-aside is never split, and never part of an event.
+	splitRefused := performJSONRequest[map[string]any](t, router, http.MethodPost, "/v1/entries", token, map[string]any{
+		"title": "Shared savings", "type": "expense", "amount": 900, "category": "Savings", "tag": "Savings",
+		"purpose_type": "savings", "date": today, "mode": "UPI",
+		"split": map[string]any{"participants": []map[string]any{{"friend": map[string]any{"name": "Asha"}, "share_amount": 450, "direction": "friend_owes_user"}}},
+	}, http.StatusUnprocessableEntity)
+	if _, ok := splitRefused["fields"].(map[string]any)["split"]; !ok {
+		t.Fatalf("split refused for another reason: %v", splitRefused)
+	}
+	if entryFitsEvent("expense", "savings") {
+		t.Fatal("a set-aside cannot belong to an event")
+	}
+
 	// Editing a set-aside into an ordinary expense takes it off the goal.
 	var setAside models.Entry
 	database.DB.Where("user_id = ? AND title = ?", user.ID, "Set aside for Goa").First(&setAside)

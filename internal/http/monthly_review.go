@@ -264,6 +264,11 @@ func monthlyReviewCopy(review MonthlyReviewResponse) (string, string) {
 	if review.BiggestChange != nil {
 		sentence += fmt.Sprintf(" Biggest change: %s.", review.BiggestChange.Category)
 	}
+	// The goals clause (B2, D7): the same one push, never a new one. Only
+	// what was logged as set aside, net of take-outs; nothing when none.
+	if review.Summary.TotalSetAside >= 1 {
+		sentence += fmt.Sprintf(" You set aside %s for your goals.", formatReviewMoney(review.Summary.TotalSetAside))
+	}
 	return title, sentence
 }
 

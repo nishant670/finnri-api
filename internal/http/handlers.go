@@ -1349,6 +1349,10 @@ func (s *Server) saveEntry(c *gin.Context) {
 			return
 		}
 	}
+	if input.Split != nil && isSavingsPurpose(input.PurposeType) {
+		c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"split": savingsSplitMessage}})
+		return
+	}
 
 	idempotencyKey, idempotencyFields := parseIdempotencyKey(c.GetHeader("Idempotency-Key"))
 	if len(idempotencyFields) > 0 {
@@ -1768,6 +1772,10 @@ func (s *Server) updateEntry(c *gin.Context) {
 		eventID = nil
 	}
 	entry.EventID = eventID
+	if input.Split.Set && input.Split.Value != nil && isSavingsPurpose(purposeType) {
+		c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"split": savingsSplitMessage}})
+		return
+	}
 	goalID := entry.GoalID
 	if input.GoalID.Set {
 		goalID = input.GoalID.Value
