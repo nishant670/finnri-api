@@ -41,6 +41,16 @@ func TestSpreadEventToEveryItem(t *testing.T) {
 		}
 	})
 
+	t.Run("rows that cannot hold an event are left out", func(t *testing.T) {
+		items := []map[string]any{row("expense", "", nil), row("expense", "Goa trip", nil), row("expense", "", nil)}
+		items[0]["purpose_type"] = cardPaymentPurposeType
+		items[2]["purpose_type"] = savingsPurposeType
+		spreadEventToEveryItem(items, "card bill 5000, hotel 4000, set aside 2000, sab Goa trip mein daal do", nil)
+		if items[0]["event_name"] != nil || items[2]["event_name"] != nil {
+			t.Fatalf("a card bill or set-aside got the event, which saving refuses: %v", events(items))
+		}
+	})
+
 	t.Run("nothing said for every row, or two events, stays as it is", func(t *testing.T) {
 		cases := map[string][]map[string]any{
 			"chai 40, lunch 400 all on UPI, add the lunch to Office lunch":       {row("expense", "", nil), row("expense", "Office lunch", nil)},

@@ -175,7 +175,12 @@ func spreadEventToEveryItem(items []map[string]any, transcript string, events []
 		name, id = event.Name, event.ID
 	}
 	for _, item := range items {
-		if entryType, _ := item["type"].(string); strings.EqualFold(entryType, "income") {
+		// Only rows that can hold an event: not income, card-bill payments,
+		// a friend's EMI or money set aside. Saving one of those with an event
+		// is refused (entryEventProblem), so the whole tray would fail.
+		entryType, _ := item["type"].(string)
+		purposeType, _ := item["purpose_type"].(string)
+		if !entryFitsEvent(entryType, purposeType) {
 			continue
 		}
 		if said, _ := item["event_name"].(string); strings.TrimSpace(said) != "" {
