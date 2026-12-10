@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"finnri/internal/billing"
 	"finnri/internal/config"
@@ -344,33 +345,46 @@ func clearExpiredLoginLock(user *models.User, now time.Time) error {
 	if user.LoginLockedUntil == nil || user.LoginLockedUntil.After(now) {
 		return nil
 	}
-	return resetLoginLock(user)
+	// A request holding a stale copy must not erase failures recorded after
+	// another request cleared the expired lock.
+	cleared := database.DB.Model(&models.User{}).
+		Where("id = ? AND login_locked_until <= ?", user.ID, now).
+		Updates(map[string]interface{}{"failed_login_attempts": 0, "login_locked_until": nil})
+	if cleared.Error != nil {
+		return cleared.Error
+	}
+	if cleared.RowsAffected == 1 {
+		user.FailedLoginAttempts = 0
+		user.LoginLockedUntil = nil
+		return nil
+	}
+	return database.DB.Select("failed_login_attempts", "login_locked_until").First(user, user.ID).Error
 }
 
 func recordFailedLoginAttempt(user *models.User, now time.Time) (int, *time.Time, error) {
-	attempts := user.FailedLoginAttempts + 1
-	updates := map[string]interface{}{
-		"failed_login_attempts": attempts,
+	var result models.User
+	lockUntil := now.Add(loginLockDuration)
+	update := database.DB.Model(&result).Where("id = ?", user.ID).
+		Clauses(clause.Returning{Columns: []clause.Column{
+			{Name: "failed_login_attempts"},
+			{Name: "login_locked_until"},
+		}}).
+		Updates(map[string]interface{}{
+			"failed_login_attempts": gorm.Expr("failed_login_attempts + 1"),
+			"login_locked_until": gorm.Expr(`CASE
+				WHEN failed_login_attempts + 1 >= ? AND
+					(login_locked_until IS NULL OR login_locked_until < ?) THEN ?
+				ELSE login_locked_until END`, maxPINAttempts, lockUntil, lockUntil),
+		})
+	if update.Error != nil {
+		return 0, nil, update.Error
 	}
-
-	var lockedUntil *time.Time
-	if attempts >= maxPINAttempts {
-		lockUntil := now.Add(loginLockDuration)
-		lockedUntil = &lockUntil
-		updates["login_locked_until"] = lockedUntil
+	if update.RowsAffected != 1 {
+		return 0, nil, gorm.ErrRecordNotFound
 	}
-
-	if err := database.DB.Model(user).Updates(updates).Error; err != nil {
-		return 0, nil, err
-	}
-
-	user.FailedLoginAttempts = attempts
-	user.LoginLockedUntil = lockedUntil
-	remaining := maxPINAttempts - attempts
-	if remaining < 0 {
-		remaining = 0
-	}
-	return remaining, lockedUntil, nil
+	user.FailedLoginAttempts = result.FailedLoginAttempts
+	user.LoginLockedUntil = result.LoginLockedUntil
+	return max(0, maxPINAttempts-result.FailedLoginAttempts), result.LoginLockedUntil, nil
 }
 
 // POST /v1/auth/guest

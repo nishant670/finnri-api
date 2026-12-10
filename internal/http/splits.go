@@ -284,6 +284,17 @@ func (s *Server) getSplitGroupInvite(c *gin.Context) {
 		return
 	}
 
+	// Keep the roster names and the existing response shape for released
+	// clients. Private friend fields are only needed on the accept path.
+	for index := range group.Members {
+		friend := &group.Members[index].Friend
+		friend.Email = ""
+		friend.Phone = ""
+		friend.PhoneNormalized = ""
+		friend.LinkedUserID = nil
+		friend.OwnerUPIID = ""
+	}
+
 	c.JSON(http.StatusOK, splitGroupInviteDetailsResponse{
 		Token:       invite.Token,
 		Group:       group,
