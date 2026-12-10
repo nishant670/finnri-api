@@ -536,10 +536,11 @@ func TestAffordPayModes(t *testing.T) {
 			price := 120000.0
 			r.Item.Price, r.Pay.By = &price, "2027-06"
 		}))
-		if response.SaveUp == nil || response.SaveUp.Monthly != 20000 || response.SaveUp.Months != 6 || response.SaveUp.By != "2027-06" {
+		// From this month (Dec) to June, both counted, as a goal counts them.
+		if response.SaveUp == nil || response.SaveUp.Monthly != 17143 || response.SaveUp.Months != 7 || response.SaveUp.By != "2027-06" {
 			t.Fatalf("save up = %+v", response.SaveUp)
 		}
-		if response.Need != 20000 || len(response.Timeline) != 6 || response.Verdict.State != affordStateFits || response.Cash != nil {
+		if response.Need != 17143 || len(response.Timeline) != 7 || response.Verdict.State != affordStateFits || response.Cash != nil {
 			t.Fatalf("response = %+v", response)
 		}
 	})
@@ -548,7 +549,7 @@ func TestAffordPayModes(t *testing.T) {
 			price, monthly := 100000.0, 30000.0
 			r.Item.Price, r.Pay.Monthly = &price, &monthly
 		}))
-		if response.SaveUp.Months != 4 || response.SaveUp.By != "2027-04" || response.Verdict.State != affordStateShort || response.Verdict.Gap != 5000 {
+		if response.SaveUp.Months != 4 || response.SaveUp.By != "2027-03" || response.Verdict.State != affordStateShort || response.Verdict.Gap != 5000 {
 			t.Fatalf("save up = %+v verdict %+v", response.SaveUp, response.Verdict)
 		}
 	})

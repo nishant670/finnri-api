@@ -133,6 +133,9 @@ func validateAffordRequest(input affordRequest, now affordMonth) (affordPlanRequ
 	case affordModeFull:
 		defaultStart = now
 	case affordModeSaveUp:
+		// Saving starts this month, both ends counted, the way a goal counts
+		// its months (B2): the goal "Start a goal" makes asks the same amount.
+		defaultStart = now
 		hasBy := strings.TrimSpace(input.Pay.By) != ""
 		if !hasBy && input.Pay.Monthly == nil {
 			fields["pay.by"] = "give a target month or a monthly amount"
