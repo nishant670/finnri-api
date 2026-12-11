@@ -467,6 +467,14 @@ type SplitSettlement struct {
 	GroupName      string    `gorm:"-" json:"group_name,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
+	// DeletedAt is set when the person who recorded the payment takes it back
+	// (DELETE /v1/split/settlements/:id). A soft delete, so GORM leaves the
+	// row out of every model query and it stops counting on both sides, while
+	// the notifications that point at it still name a row that existed.
+	// Raw table queries must filter it themselves. Never sent: old builds
+	// would not know what to do with it, and they never receive such a row.
+	// See migrations/0101_add_split_settlement_deleted_at.sql.
+	DeletedAt gorm.DeletedAt `json:"-"`
 }
 
 // SplitSettlement.Status values.

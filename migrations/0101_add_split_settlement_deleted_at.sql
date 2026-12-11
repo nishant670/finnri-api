@@ -1,0 +1,11 @@
+-- A payment record its author can take back (finnri-api settle-up follow-ups).
+--
+-- DELETE /v1/split/settlements/:id soft-deletes: deleted_at is set and every
+-- balance, list and feed stops reading the row, on both sides. The row stays
+-- so the notifications already sent about it still point at something real.
+--
+-- Numbered 0101: 0100 is the investment and loan fields migration, the highest
+-- on testing/receipts-and-statements when this was written.
+--
+-- No backfill. internal/database/schema.go runs the same statement on boot.
+ALTER TABLE split_settlements ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;

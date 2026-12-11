@@ -3063,7 +3063,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/SplitSettlementInput"
+              $ref: "#/components/schemas/SplitSettlementCreateInput"
       responses:
         "200":
           description: Earlier write for this key.
@@ -3081,7 +3081,18 @@ paths:
               schema:
                 $ref: "#/components/schemas/SplitSettlement"
         "409":
-          description: The idempotency key belongs to a different settlement.
+          description: >-
+            `idempotency_key_reused` (the key belongs to a different
+            settlement), `idempotency_key_deleted` (the settlement this key
+            wrote was since removed by its author), or
+            `possible_duplicate_settlement` — only when `duplicate_check` is
+            true: the other person already recorded the same payment. Nothing
+            was saved and the Idempotency-Key is not spent; send again with
+            `duplicate_check: false` to save it as a different payment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PossibleDuplicateSettlement"
         "422":
           description: Invalid settlement payload or friend ownership
     get:
@@ -3130,6 +3141,64 @@ paths:
           description: No pending settlement addressed to the caller
         "409":
           description: Settlement has already been confirmed or denied
+  /v1/split/settlements/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    delete:
+      summary: Remove a payment record the caller wrote
+      description: >-
+        Author only, in any status. Soft-deletes the settlement, so it leaves
+        both people's balances, lists and feeds. A linked counterparty is told
+        with a `split.settlement.removed` notification whose action_url is
+        `/split/settlements/{id}`.
+      responses:
+        "200":
+          description: Removed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        "404":
+          description: No settlement by this id that the caller wrote (or already removed)
+  /v1/split/settlements/{id}/dispute:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Dispute a payment the other person recorded as received from the caller
+      description: >-
+        Only the payer named on a confirmed `friend_paid_user` settlement the
+        other person wrote about the caller, outside any group the caller can
+        open. Marks it denied, so it leaves both balances, and tells its author
+        with a `split.settlement.disputed` notification whose action_url is
+        `/split/settlements/{id}`.
+      responses:
+        "200":
+          description: Disputed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        "404":
+          description: Not a receiver's record about the caller that the caller can dispute
+        "409":
+          description: >-
+            `split_settlement_already_decided` (already denied or disputed),
+            `split_settlement_removed` (its author removed it), or
+            `split_settlement_pending` (still waiting on the caller: deny it instead)
   /v1/split/settlements/{id}/deny:
     parameters:
       - name: id
@@ -3139,6 +3208,20 @@ paths:
           type: integer
     post:
       summary: Deny a settlement recorded against the caller
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  enum: [already_recorded]
+                  description: >-
+                    Optional. `already_recorded`: the caller had already
+                    recorded this payment themselves, so the author is told
+                    that rather than that the money did not arrive.
       responses:
         "200":
           description: Settlement denied
@@ -3150,6 +3233,8 @@ paths:
           description: No pending settlement addressed to the caller
         "409":
           description: Settlement has already been confirmed or denied
+        "422":
+          description: Unknown `reason`
   /v1/split/balances:
     get:
       summary: Return friend balances after bills and settlements
@@ -7533,6 +7618,37 @@ components:
           format: date
         notes:
           type: string
+    SplitSettlementCreateInput:
+      allOf:
+        - $ref: "#/components/schemas/SplitSettlementInput"
+        - type: object
+          properties:
+            duplicate_check:
+              type: boolean
+              description: >-
+                Optional. When true and no group_id is given, answer 409
+                `possible_duplicate_settlement` instead of saving if the other
+                person recorded the same money in the last 3 days. Absent or
+                false saves as before.
+    PossibleDuplicateSettlement:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+        match:
+          type: object
+          required: [id, amount, date, created_at, recorded_by_name, direction]
+          properties:
+            id: { type: integer }
+            amount: { type: number }
+            date: { type: string, format: date }
+            created_at: { type: string, format: date-time }
+            recorded_by_name: { type: string }
+            direction:
+              type: string
+              enum: [they_paid_you, you_paid_them]
+              description: From the caller's point of view.
     SplitSettlement:
       allOf:
         - $ref: "#/components/schemas/SplitSettlementInput"

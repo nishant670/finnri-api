@@ -1,7 +1,9 @@
 package http
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -151,11 +153,25 @@ func notifySettlementRecorded(db *gorm.DB, settlement models.SplitSettlement, re
 // notifySettlementDecision closes the loop back to whoever recorded the
 // payment. A denial that only changed a row would leave them looking at a
 // balance that moved for no reason they can see.
-func notifySettlementDecision(db *gorm.DB, settlement models.SplitSettlement, responder models.User, confirmed bool) {
+//
+// reason is the denier's why, when they gave one (settlementDenyReasons).
+func notifySettlementDecision(db *gorm.DB, settlement models.SplitSettlement, responder models.User, confirmed bool, reason string) {
 	name := displayNameForUser(responder)
 	suffix := ""
 	if groupName := settlementGroupName(db, settlement.GroupID); groupName != "" {
 		suffix = fmt.Sprintf(" in %s", groupName)
+	}
+	if !confirmed && reason == settlementDenyAlreadyRecorded {
+		// Not "it didn't reach me": the money arrived, and the receiver had
+		// written it down first. Same kind, so every build shows it.
+		_ = createNotification(
+			settlement.UserID,
+			"split.settlement.denied",
+			fmt.Sprintf("%s had already recorded this payment", name),
+			fmt.Sprintf("%s had already written down the %s you recorded%s, so it counts once, from their record. Nothing else changes.", name, rupeesForCopy(settlement.Amount), suffix),
+			fmt.Sprintf("/split/settlements/%d", settlement.ID),
+		)
+		return
 	}
 	if confirmed {
 		_ = createNotification(
@@ -184,10 +200,14 @@ func notifySettlementDecision(db *gorm.DB, settlement models.SplitSettlement, re
 func (s *Server) listPendingSplitSettlements(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 
+	// Addressed by the live link, the rule every fold and decision uses: the
+	// author's own friend row for the payment is linked to the caller now.
 	var settlements []models.SplitSettlement
-	if err := database.DB.
-		Where("counterparty_user_id = ? AND status = ?", userID, models.SplitSettlementPending).
-		Order("created_at desc").
+	if err := database.DB.Model(&models.SplitSettlement{}).
+		Joins("JOIN split_friends ON split_friends.id = split_settlements.friend_id AND split_friends.user_id = split_settlements.user_id").
+		Where("split_friends.linked_user_id = ? AND split_settlements.user_id <> ?", userID, userID).
+		Where("split_settlements.status = ?", models.SplitSettlementPending).
+		Order("split_settlements.created_at desc").
 		Find(&settlements).Error; err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_settlements"}, "failed_list_pending_split_settlements", err)
 		return
@@ -247,11 +267,46 @@ func decorateSettlementsForCounterparty(db *gorm.DB, settlements []models.SplitS
 }
 
 func (s *Server) confirmSplitSettlement(c *gin.Context) {
-	s.decideSplitSettlement(c, true)
+	s.decideSplitSettlement(c, true, "")
+}
+
+// Why a payment is denied, when the app says. Optional: older builds send no
+// body, and a bare denial still means "it didn't reach me".
+const settlementDenyAlreadyRecorded = "already_recorded"
+
+var settlementDenyReasons = map[string]bool{settlementDenyAlreadyRecorded: true}
+
+type settlementDenyInput struct {
+	Reason string `json:"reason"`
 }
 
 func (s *Server) denySplitSettlement(c *gin.Context) {
-	s.decideSplitSettlement(c, false)
+	var input settlementDenyInput
+	if c.Request.ContentLength != 0 && c.Request.Body != nil {
+		if err := c.ShouldBindJSON(&input); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+			return
+		}
+	}
+	reason := strings.TrimSpace(input.Reason)
+	if reason != "" && !settlementDenyReasons[reason] {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"error":  "invalid_settlement_decision",
+			"fields": gin.H{"reason": "must be already_recorded or left out"},
+		})
+		return
+	}
+	s.decideSplitSettlement(c, false, reason)
+}
+
+// liveSettlementCounterparty is who a settlement is about *now*: the Finnri
+// account its author's own friend row for it is linked to. The same rule the
+// folds use, so whoever's balance a payment moves is the one person who can
+// answer it. counterparty_user_id is only a record of who was asked when it
+// was written; a row from before the two were linked has none, and that must
+// not leave it answerable by nobody — or by anybody.
+func liveSettlementCounterparty(db *gorm.DB, settlement models.SplitSettlement) (*uint, error) {
+	return splitSettlementCounterparty(db, settlement.UserID, settlement.FriendID)
 }
 
 // decideSplitSettlement is the one place a pending settlement stops being
@@ -260,7 +315,7 @@ func (s *Server) denySplitSettlement(c *gin.Context) {
 // Only the named counterparty may answer, and only once: the row is moved with
 // a status-guarded update rather than a read-then-save, so two taps arriving
 // together cannot both win and send contradictory notifications back.
-func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
+func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool, reason string) {
 	userID := c.MustGet("userID").(uint)
 	settlementID, ok := parseUintParam(c, "id")
 	if !ok {
@@ -278,7 +333,12 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
 	}
 	// A settlement the caller is not the counterparty of is not theirs to know
 	// about, so this is a 404 rather than a 403.
-	if settlement.CounterpartyUserID == nil || *settlement.CounterpartyUserID != userID {
+	counterparty, err := liveSettlementCounterparty(database.DB, settlement)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_settlement_lookup_failed"}, "split_settlement_lookup_failed", err)
+		return
+	}
+	if counterparty == nil || *counterparty != userID {
 		c.JSON(http.StatusNotFound, gin.H{"error": "split_settlement_not_found"})
 		return
 	}
@@ -296,8 +356,8 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
 	}
 	now := time.Now().UTC()
 	result := database.DB.Model(&models.SplitSettlement{}).
-		Where("id = ? AND counterparty_user_id = ? AND status = ?", settlement.ID, userID, models.SplitSettlementPending).
-		Updates(map[string]any{"status": status, "responded_at": now})
+		Where("id = ? AND status = ?", settlement.ID, models.SplitSettlementPending).
+		Updates(map[string]any{"status": status, "responded_at": now, "counterparty_user_id": userID})
 	if result.Error != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_settlement"}, "failed_update_split_settlement", nil)
 		return
@@ -308,6 +368,7 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
 	}
 	settlement.Status = status
 	settlement.RespondedAt = &now
+	settlement.CounterpartyUserID = &userID
 
 	// The prompt that sent the user here has been answered. Leaving it unread
 	// is how a decided settlement kept its dot on the bell.
@@ -318,7 +379,7 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool) {
 
 	var responder models.User
 	if err := database.DB.First(&responder, userID).Error; err == nil {
-		notifySettlementDecision(database.DB, settlement, responder, confirmed)
+		notifySettlementDecision(database.DB, settlement, responder, confirmed, reason)
 	}
 	// A denial puts the balance back where it was, which can be over the limit.
 	checkSplitGroupBalanceAlerts(database.DB, derefUint(settlement.GroupID))

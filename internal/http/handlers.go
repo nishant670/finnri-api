@@ -455,6 +455,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			split.GET("/settlements/pending", s.listPendingSplitSettlements)
 			split.POST("/settlements/:id/confirm", s.confirmSplitSettlement)
 			split.POST("/settlements/:id/deny", s.denySplitSettlement)
+			split.POST("/settlements/:id/dispute", s.disputeSplitSettlement)
+			split.DELETE("/settlements/:id", s.deleteSplitSettlement)
 			split.GET("/activity", s.listSplitActivity)
 			split.GET("/balances", s.listSplitBalances)
 		}
@@ -2445,7 +2447,9 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			{&models.AuthSession{}, "auth sessions"},
 		}
 		for _, item := range deletes {
-			if err := tx.Where("user_id = ?", user.ID).Delete(item.model).Error; err != nil {
+			// Unscoped: an account delete removes rows for good, including
+			// settlements their author had already taken back (soft-deleted).
+			if err := tx.Unscoped().Where("user_id = ?", user.ID).Delete(item.model).Error; err != nil {
 				return fmt.Errorf("delete %s: %w", item.name, err)
 			}
 		}
