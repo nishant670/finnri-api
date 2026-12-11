@@ -3177,11 +3177,12 @@ paths:
     post:
       summary: Dispute a payment the other person recorded as received from the caller
       description: >-
-        Only the payer named on a confirmed `friend_paid_user` settlement the
-        other person wrote about the caller, outside any group the caller can
-        open. Marks it denied, so it leaves both balances, and tells its author
-        with a `split.settlement.disputed` notification whose action_url is
-        `/split/settlements/{id}`.
+        Only the payer named (by the live link) on a confirmed
+        `friend_paid_user` settlement the other person wrote about the caller:
+        one-on-one, in any live group, or a friend's-EMI month marked
+        received. Marks it denied, so it leaves both balances (and reopens an
+        EMI month), and tells its author with a `split.settlement.disputed`
+        notification whose action_url is `/split/settlements/{id}`.
       responses:
         "200":
           description: Disputed
@@ -3197,8 +3198,10 @@ paths:
         "409":
           description: >-
             `split_settlement_already_decided` (already denied or disputed),
-            `split_settlement_removed` (its author removed it), or
-            `split_settlement_pending` (still waiting on the caller: deny it instead)
+            `split_settlement_removed` (its author removed it),
+            `split_settlement_pending` (still waiting on the caller: deny it
+            instead), or `split_settlement_not_disputable` (its group has
+            been deleted)
   /v1/split/settlements/{id}/deny:
     parameters:
       - name: id
@@ -3221,7 +3224,11 @@ paths:
                   description: >-
                     Optional. `already_recorded`: the caller had already
                     recorded this payment themselves, so the author is told
-                    that rather than that the money did not arrive.
+                    that rather than that the money did not arrive. Accepted
+                    only when the caller has their own record of the same
+                    money (same pair and amount, the same flow, not denied or
+                    removed, created in the last 30 days); otherwise 409
+                    `no_matching_record` and nothing changes.
       responses:
         "200":
           description: Settlement denied
@@ -3232,7 +3239,9 @@ paths:
         "404":
           description: No pending settlement addressed to the caller
         "409":
-          description: Settlement has already been confirmed or denied
+          description: >-
+            `split_settlement_already_decided`, or `no_matching_record` for
+            `already_recorded` without the caller's own record
         "422":
           description: Unknown `reason`
   /v1/split/balances:
@@ -7638,7 +7647,7 @@ components:
           type: string
         match:
           type: object
-          required: [id, amount, date, created_at, recorded_by_name, direction]
+          required: [id, amount, date, created_at, recorded_by_name, direction, status, can_confirm]
           properties:
             id: { type: integer }
             amount: { type: number }
@@ -7649,6 +7658,14 @@ components:
               type: string
               enum: [they_paid_you, you_paid_them]
               description: From the caller's point of view.
+            status:
+              type: string
+              enum: [pending, confirmed]
+            can_confirm:
+              type: boolean
+              description: >-
+                The match is pending and waiting on the caller: "Same payment"
+                should POST /v1/split/settlements/{id}/confirm on it.
     SplitSettlement:
       allOf:
         - $ref: "#/components/schemas/SplitSettlementInput"

@@ -34,6 +34,37 @@ type settlementDuplicateMatch struct {
 	RecordedByName string       `json:"recorded_by_name"`
 	// they_paid_you or you_paid_them, from the caller's point of view.
 	Direction string `json:"direction"`
+	// pending or confirmed.
+	Status string `json:"status"`
+	// The match is waiting on the caller's Confirm: "Same payment" should
+	// confirm it (POST /v1/split/settlements/:id/confirm) rather than save
+	// nothing, or a pending claim the caller then denies would leave the
+	// money recorded by nobody.
+	CanConfirm bool `json:"can_confirm"`
+}
+
+// settlementAlreadyRecordedWindow is how far back the caller's own record may
+// be when they deny the other side's as "already recorded".
+const settlementAlreadyRecordedWindow = 30 * 24 * time.Hour
+
+// callerHasMatchingSettlement says whether the caller wrote their own record
+// of the money a settlement by the other person describes: about that person
+// (the caller's own row for them linked to the author), same amount, the same
+// flow seen from the caller's side, not denied or removed, and recent.
+func callerHasMatchingSettlement(db *gorm.DB, callerID uint, settlement models.SplitSettlement, now time.Time) (bool, error) {
+	ours := flipSettlementDirection(settlement.Direction)
+	if ours == "" {
+		return false, nil
+	}
+	var count int64
+	err := db.Model(&models.SplitSettlement{}).
+		Joins("JOIN split_friends ON split_friends.id = split_settlements.friend_id AND split_friends.user_id = split_settlements.user_id").
+		Where("split_settlements.user_id = ? AND split_friends.linked_user_id = ?", callerID, settlement.UserID).
+		Where("split_settlements.amount = ? AND split_settlements.direction = ?", settlement.Amount, ours).
+		Where("split_settlements.status <> ?", models.SplitSettlementDenied).
+		Where("split_settlements.created_at >= ?", now.Add(-settlementAlreadyRecordedWindow)).
+		Count(&count).Error
+	return count > 0, err
 }
 
 // findDuplicateSettlement looks for a record the other person already made of
@@ -71,6 +102,7 @@ func findDuplicateSettlement(db *gorm.DB, callerID, otherID uint, request models
 	if match.Direction == settlementDirectionUserPaidFriend {
 		direction = "they_paid_you"
 	}
+	status := settlementStatusOrDefault(match.Status)
 	return &settlementDuplicateMatch{
 		ID:             match.ID,
 		Amount:         match.Amount,
@@ -78,6 +110,10 @@ func findDuplicateSettlement(db *gorm.DB, callerID, otherID uint, request models
 		CreatedAt:      match.CreatedAt,
 		RecordedByName: displayNameForUser(author),
 		Direction:      direction,
+		Status:         status,
+		// Written by the other person about the caller (the query's live
+		// link), so a pending one is the caller's to confirm.
+		CanConfirm: status == models.SplitSettlementPending,
 	}, nil
 }
 
@@ -158,8 +194,11 @@ func (s *Server) deleteSplitSettlement(c *gin.Context) {
 // less — so this is the payer's only way to object. It takes the record off
 // both balances (status denied, as a denial would) and tells its author.
 //
-// Only the payer it names, only on a confirmed record outside any group they
-// can open (one they could not object to inside the group), and only once.
+// Any such record: one-on-one, in a group the payer cannot open, in a group
+// they can (they were told "X recorded your payment in Flat"), and a
+// friend's-EMI month marked received — EMI progress is read from the group's
+// settlements and skips denied ones, so the month reopens exactly as it does
+// after a denial. Only the payer it names (the live link), and only once.
 func (s *Server) disputeSplitSettlement(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 	settlement, ok := loadSettlementIncludingRemoved(c)
@@ -167,7 +206,7 @@ func (s *Server) disputeSplitSettlement(c *gin.Context) {
 		return
 	}
 	notFound := func() { c.JSON(http.StatusNotFound, gin.H{"error": "split_settlement_not_found"}) }
-	if settlement.UserID == userID || settlement.Direction != settlementDirectionFriendPaidUser {
+	if settlement.UserID == userID {
 		notFound()
 		return
 	}
@@ -180,14 +219,23 @@ func (s *Server) disputeSplitSettlement(c *gin.Context) {
 		notFound()
 		return
 	}
+	// The other person's claim that *they* paid the caller names the caller
+	// as the receiver, not the payer: that one is answered with Confirm /
+	// Deny while it is pending.
+	if settlement.Direction != settlementDirectionFriendPaidUser {
+		notFound()
+		return
+	}
 	if settlement.GroupID != nil {
-		accessible, err := userCanAccessActiveSplitGroup(userID, *settlement.GroupID)
-		if err != nil {
+		// A group that has since been deleted has nothing left to settle.
+		var live int64
+		if err := database.DB.Model(&models.SplitGroup{}).
+			Where("id = ? AND archived = ?", *settlement.GroupID, false).Count(&live).Error; err != nil {
 			fail(c, http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"}, "split_group_lookup_failed", err)
 			return
 		}
-		if accessible {
-			notFound()
+		if live == 0 {
+			c.JSON(http.StatusConflict, gin.H{"error": "split_settlement_not_disputable"})
 			return
 		}
 	}

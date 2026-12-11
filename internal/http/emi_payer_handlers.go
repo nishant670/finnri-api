@@ -576,6 +576,10 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 				return err
 			}
 			if found {
+				if earlier.DeletedAt.Valid {
+					// Its author has since removed that payment.
+					return errMoneyKeyDeleted
+				}
 				if earlier.GroupID == nil || *earlier.GroupID != groupID {
 					return errEMIPaymentKeyReused
 				}
@@ -618,10 +622,14 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 		}
 		return tx.Create(&settlement).Error
 	})
-	if err != nil && payment.key != "" && !errors.Is(err, errEMIDueSettled) && !errors.Is(err, errEMIPaymentKeyReused) {
+	if err != nil && payment.key != "" && !errors.Is(err, errEMIDueSettled) && !errors.Is(err, errEMIPaymentKeyReused) &&
+		!errors.Is(err, errMoneyKeyDeleted) {
 		// Two sends of one key at once, for different plans' locks: the unique
 		// index on (user, key) let one in, and this is the other.
 		if earlier, found, lookupErr := findSplitSettlementByKey(database.DB, recorderID, payment.key); lookupErr == nil && found {
+			if earlier.DeletedAt.Valid {
+				return settlement, false, errMoneyKeyDeleted
+			}
 			if earlier.GroupID == nil || *earlier.GroupID != groupID {
 				return settlement, false, errEMIPaymentKeyReused
 			}
@@ -664,6 +672,9 @@ func findSplitSettlementByKey(db *gorm.DB, recorderID uint, key string) (models.
 
 // respondEMISettlementError answers a failed "paid" or "received".
 func respondEMISettlementError(c *gin.Context, err error) {
+	if respondMoneyKeyError(c, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, errEMIDueSettled):
 		c.JSON(http.StatusConflict, gin.H{"error": errEMIDueSettled.Error()})

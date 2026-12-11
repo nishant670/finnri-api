@@ -111,6 +111,25 @@ func settlementGroupName(db *gorm.DB, groupID *uint) string {
 	return group.Name
 }
 
+// settlementGroupNameFor is settlementGroupName for one reader: empty unless
+// they can open the group. Somebody added to a group they never joined (or
+// left) is told about their own payment, not about the group's name.
+func settlementGroupNameFor(db *gorm.DB, groupID *uint, readerID uint) string {
+	if groupID == nil {
+		return ""
+	}
+	accessible, err := accessibleActiveSplitGroupIDs(db, readerID)
+	if err != nil {
+		return ""
+	}
+	for _, id := range accessible {
+		if id == *groupID {
+			return settlementGroupName(db, groupID)
+		}
+	}
+	return ""
+}
+
 // notifySettlementRecorded tells the other side that a payment has been
 // recorded against them, and that it is theirs to accept.
 func notifySettlementRecorded(db *gorm.DB, settlement models.SplitSettlement, recorder models.User) {
@@ -118,7 +137,7 @@ func notifySettlementRecorded(db *gorm.DB, settlement models.SplitSettlement, re
 		return
 	}
 	name := displayNameForUser(recorder)
-	groupName := settlementGroupName(db, settlement.GroupID)
+	groupName := settlementGroupNameFor(db, settlement.GroupID, *settlement.CounterpartyUserID)
 	sentence := settlementCounterpartySentence(settlement.Direction, settlement.Amount, name, settlement.PaymentMode)
 	actionURL := fmt.Sprintf("/split/settlements/%d", settlement.ID)
 	if settlementStatusOrDefault(settlement.Status) != models.SplitSettlementPending {
@@ -158,7 +177,7 @@ func notifySettlementRecorded(db *gorm.DB, settlement models.SplitSettlement, re
 func notifySettlementDecision(db *gorm.DB, settlement models.SplitSettlement, responder models.User, confirmed bool, reason string) {
 	name := displayNameForUser(responder)
 	suffix := ""
-	if groupName := settlementGroupName(db, settlement.GroupID); groupName != "" {
+	if groupName := settlementGroupNameFor(db, settlement.GroupID, settlement.UserID); groupName != "" {
 		suffix = fmt.Sprintf(" in %s", groupName)
 	}
 	if !confirmed && reason == settlementDenyAlreadyRecorded {
@@ -212,16 +231,30 @@ func (s *Server) listPendingSplitSettlements(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_settlements"}, "failed_list_pending_split_settlements", err)
 		return
 	}
-	decorateSettlementsForCounterparty(database.DB, settlements)
+	decorateSettlementsForCounterparty(database.DB, settlements, userID)
 	c.JSON(http.StatusOK, gin.H{"settlements": settlements})
 }
 
 // decorateSettlementsForCounterparty fills the response-only names a decision
 // prompt has to say out loud. Without them the app can only offer "a
 // settlement" — an amount with no author and no group behind it.
-func decorateSettlementsForCounterparty(db *gorm.DB, settlements []models.SplitSettlement) {
+//
+// A settlement in a group the viewer cannot open (invited and never joined,
+// or left) is told as one-on-one: no group id, no group name.
+func decorateSettlementsForCounterparty(db *gorm.DB, settlements []models.SplitSettlement, viewerID uint) {
 	if len(settlements) == 0 {
 		return
+	}
+	accessible := map[uint]bool{}
+	if ids, err := accessibleActiveSplitGroupIDs(db, viewerID); err == nil {
+		for _, id := range ids {
+			accessible[id] = true
+		}
+	}
+	for i := range settlements {
+		if settlements[i].GroupID != nil && !accessible[*settlements[i].GroupID] {
+			settlements[i].GroupID = nil
+		}
 	}
 	userIDs := map[uint]struct{}{}
 	groupIDs := map[uint]struct{}{}
@@ -350,6 +383,20 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool, reason st
 		return
 	}
 
+	if reason == settlementDenyAlreadyRecorded {
+		// "I had already recorded this" is only true if the caller had: denying
+		// on it otherwise leaves a real payment counted by nobody.
+		matched, err := callerHasMatchingSettlement(database.DB, userID, settlement, time.Now())
+		if err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "split_settlement_lookup_failed"}, "split_settlement_lookup_failed", err)
+			return
+		}
+		if !matched {
+			c.JSON(http.StatusConflict, gin.H{"error": "no_matching_record"})
+			return
+		}
+	}
+
 	status := models.SplitSettlementDenied
 	if confirmed {
 		status = models.SplitSettlementConfirmed
@@ -389,6 +436,6 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool, reason st
 	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
 
 	decorated := []models.SplitSettlement{settlement}
-	decorateSettlementsForCounterparty(database.DB, decorated)
+	decorateSettlementsForCounterparty(database.DB, decorated, userID)
 	c.JSON(http.StatusOK, decorated[0])
 }

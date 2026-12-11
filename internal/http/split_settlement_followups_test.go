@@ -96,7 +96,8 @@ func runDuplicateCheckAsksBeforeTheSamePaymentIsRecordedTwice(t *testing.T) {
 	if duplicate.Error != "possible_duplicate_settlement" || duplicate.Match.ID != his.ID ||
 		duplicate.Match.Amount != 50000 || duplicate.Match.Date != "2026-12-11" ||
 		duplicate.Match.Direction != "you_paid_them" || duplicate.Match.RecordedByName == "" ||
-		duplicate.Match.CreatedAt.IsZero() {
+		duplicate.Match.CreatedAt.IsZero() || duplicate.Match.Status != models.SplitSettlementConfirmed ||
+		duplicate.Match.CanConfirm {
 		t.Fatalf("unexpected duplicate answer: %s", response.Body.String())
 	}
 	if !strings.Contains(response.Body.String(), `"amount":500.00`) {
@@ -592,11 +593,293 @@ func TestPostgresSettleUpFollowups(t *testing.T) {
 		"PreLinkBillAndPaymentBothFoldOnceLinked":               runPreLinkBillAndPaymentBothFoldOnceLinked,
 		"AuthorCanRemoveASettlementFromBothSides":               runAuthorCanRemoveASettlementFromBothSides,
 		"PayerCanDisputeAReceiversRecord":                       runPayerCanDisputeAReceiversRecord,
+		"AlreadyRecordedNeedsTheCallersOwnRecord":               runAlreadyRecordedNeedsTheCallersOwnRecord,
+		"PayerCanDisputeAReceiversRecordInAGroup":               runPayerCanDisputeAReceiversRecordInAGroup,
+		"HiddenGroupNameStaysOutOfPromptsAndNotices":            runHiddenGroupNameStaysOutOfPromptsAndNotices,
 		"HiddenGroupSettlementCountsForTheFriendWhoNeverJoined": runHiddenGroupSettlementCountsForTheFriendWhoNeverJoined,
 	} {
 		t.Run(name, func(t *testing.T) {
 			usePostgresEntryKeyDB(t)
 			run(t)
 		})
+	}
+}
+
+// Review fix 1. She owes him ₹500 and records "I paid him ₹500" (pending, and
+// counting). He then records "she paid me ₹500": the app is told the match is
+// pending and his to confirm. Had he tapped "Same payment" (nothing saved) and
+// then "Already recorded" on her claim, the payment would have counted zero
+// times. Already recorded now needs his own record.
+func TestAlreadyRecordedNeedsTheCallersOwnRecord(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	runAlreadyRecordedNeedsTheCallersOwnRecord(t)
+}
+
+func runAlreadyRecordedNeedsTheCallersOwnRecord(t *testing.T) {
+	router := smokeRouter(t)
+	ownerToken, memberToken, ownerFriendForMember, group := joinedSplitGroup(t)
+	memberFriendForOwner := memberRowForOwner(t, router, memberToken, group.ID)
+
+	performJSONRequest[models.SplitBill](t, router, http.MethodPost, "/v1/split/bills", ownerToken,
+		map[string]any{
+			"title": "Rent", "total_amount": "1000.00", "currency": "INR", "date": "2026-12-01",
+			"participants": []map[string]any{{
+				"friend_id": ownerFriendForMember.ID, "share_amount": "500.00", "direction": splitDirectionFriendOwesUser,
+			}},
+		}, http.StatusCreated)
+	claim := performJSONRequest[models.SplitSettlement](t, router, http.MethodPost, "/v1/split/settlements", memberToken,
+		map[string]any{
+			"friend_id": memberFriendForOwner, "amount": "500.00",
+			"direction": settlementDirectionUserPaidFriend, "date": "2026-12-11",
+		}, http.StatusCreated)
+	assertBoth := func(his, hers models.Money, when string) {
+		t.Helper()
+		if got := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance; got != his {
+			t.Fatalf("his side %s: %v, want %v", when, got, his)
+		}
+		if got := balanceFor(t, router, memberToken, memberFriendForOwner).NetBalance; got != hers {
+			t.Fatalf("her side %s: %v, want %v", when, got, hers)
+		}
+	}
+	assertBoth(0, 0, "with her claim")
+
+	response := postSettlement(t, router, ownerToken, "", map[string]any{
+		"friend_id": ownerFriendForMember.ID, "amount": "500.00",
+		"direction": settlementDirectionFriendPaidUser, "date": "2026-12-11", "duplicate_check": true,
+	})
+	var duplicate duplicateSettlementResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &duplicate); err != nil || response.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d %s", response.Code, response.Body.String())
+	}
+	if duplicate.Match.ID != claim.ID || duplicate.Match.Status != models.SplitSettlementPending ||
+		!duplicate.Match.CanConfirm || duplicate.Match.Direction != "they_paid_you" {
+		t.Fatalf("her pending claim is his to confirm: %s", response.Body.String())
+	}
+
+	// He kept no record, so "already recorded" is not true and changes nothing.
+	refused := performJSONRequest[map[string]any](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/split/settlements/%d/deny", claim.ID), ownerToken,
+		map[string]any{"reason": "already_recorded"}, http.StatusConflict)
+	if refused["error"] != "no_matching_record" {
+		t.Fatalf("expected no_matching_record, got %#v", refused)
+	}
+	assertBoth(0, 0, "after the refused denial")
+	if pending := pendingSettlementsFor(t, router, ownerToken); len(pending) != 1 {
+		t.Fatalf("her claim still waits on him: %#v", pending)
+	}
+
+	// A record of his own older than 30 days does not count either.
+	old := performJSONRequest[models.SplitSettlement](t, router, http.MethodPost, "/v1/split/settlements", ownerToken,
+		map[string]any{
+			"friend_id": ownerFriendForMember.ID, "amount": "500.00",
+			"direction": settlementDirectionFriendPaidUser, "date": "2026-10-01",
+		}, http.StatusCreated)
+	if err := database.DB.Model(&models.SplitSettlement{}).Where("id = ?", old.ID).
+		Update("created_at", old.CreatedAt.AddDate(0, 0, -40)).Error; err != nil {
+		t.Fatal(err)
+	}
+	performJSONRequest[map[string]any](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/split/settlements/%d/deny", claim.ID), ownerToken,
+		map[string]any{"reason": "already_recorded"}, http.StatusConflict)
+	performJSONRequest[map[string]any](t, router, http.MethodDelete,
+		fmt.Sprintf("/v1/split/settlements/%d", old.ID), ownerToken, nil, http.StatusOK)
+
+	// "Same payment" confirms hers: counted once, on both sides.
+	performJSONRequest[models.SplitSettlement](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/split/settlements/%d/confirm", duplicate.Match.ID), ownerToken, nil, http.StatusOK)
+	assertBoth(0, 0, "after confirming")
+}
+
+// Review fix 2. Inside a group both can open he records "she paid me ₹400"
+// and she is told "recorded your payment in Home". "Not mine" now works there.
+func TestPayerCanDisputeAReceiversRecordInAGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	runPayerCanDisputeAReceiversRecordInAGroup(t)
+}
+
+func runPayerCanDisputeAReceiversRecordInAGroup(t *testing.T) {
+	router := smokeRouter(t)
+	ownerToken, memberToken, ownerFriendForMember, group := joinedSplitGroup(t)
+	memberFriendForOwner := memberRowForOwner(t, router, memberToken, group.ID)
+
+	performJSONRequest[models.SplitBill](t, router, http.MethodPost, "/v1/split/bills", ownerToken,
+		map[string]any{
+			"title": "Rent", "total_amount": "1000.00", "currency": "INR", "date": "2026-12-01", "group_id": group.ID,
+			"participants": []map[string]any{{
+				"friend_id": ownerFriendForMember.ID, "share_amount": "600.00", "direction": splitDirectionFriendOwesUser,
+			}},
+		}, http.StatusCreated)
+	received := performJSONRequest[models.SplitSettlement](t, router, http.MethodPost, "/v1/split/settlements", ownerToken,
+		map[string]any{
+			"friend_id": ownerFriendForMember.ID, "amount": "400.00", "group_id": group.ID,
+			"direction": settlementDirectionFriendPaidUser, "date": "2026-12-11",
+		}, http.StatusCreated)
+	note := latestNotification(t, *ownerFriendForMember.LinkedUserID, "split.settlement.received")
+	if !strings.Contains(note.Title, "in Home") {
+		t.Fatalf("a group she can open is named: %#v", note)
+	}
+	groupNet := func(token string) models.Money {
+		t.Helper()
+		groups := performJSONRequest[[]models.SplitGroup](t, router, http.MethodGet, "/v1/split/groups", token, nil, http.StatusOK)
+		for _, candidate := range groups {
+			if candidate.ID == group.ID {
+				return candidate.ViewerNetBalance
+			}
+		}
+		t.Fatalf("group %d missing", group.ID)
+		return 0
+	}
+	if his, hers := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance,
+		balanceFor(t, router, memberToken, memberFriendForOwner).NetBalance; his != 20000 || hers != -20000 {
+		t.Fatalf("before the dispute: his %v, hers %v", his, hers)
+	}
+	if his, hers := groupNet(ownerToken), groupNet(memberToken); his != 20000 || hers != -20000 {
+		t.Fatalf("group ledger before the dispute: his %v, hers %v", his, hers)
+	}
+
+	performJSONRequest[map[string]any](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/split/settlements/%d/dispute", received.ID), memberToken, nil, http.StatusOK)
+
+	if his, hers := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance,
+		balanceFor(t, router, memberToken, memberFriendForOwner).NetBalance; his != 60000 || hers != -60000 {
+		t.Fatalf("after the dispute: his %v, hers %v", his, hers)
+	}
+	if his, hers := groupNet(ownerToken), groupNet(memberToken); his != 60000 || hers != -60000 {
+		t.Fatalf("group ledger after the dispute: his %v, hers %v", his, hers)
+	}
+	if types := notificationTypesFor(t, received.UserID); !hasNotificationType(types, "split.settlement.disputed") {
+		t.Fatalf("he is told: %#v", types)
+	}
+	// Once the group is deleted the record has nothing left to dispute.
+	other := performJSONRequest[models.SplitSettlement](t, router, http.MethodPost, "/v1/split/settlements", ownerToken,
+		map[string]any{
+			"friend_id": ownerFriendForMember.ID, "amount": "100.00", "group_id": group.ID,
+			"direction": settlementDirectionFriendPaidUser, "date": "2026-12-11",
+		}, http.StatusCreated)
+	if err := database.DB.Model(&models.SplitGroup{}).Where("id = ?", group.ID).Update("archived", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	refused := performJSONRequest[map[string]any](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/split/settlements/%d/dispute", other.ID), memberToken, nil, http.StatusConflict)
+	if refused["error"] != "split_settlement_not_disputable" {
+		t.Fatalf("expected split_settlement_not_disputable, got %#v", refused)
+	}
+}
+
+// Review fix 2, a friend's EMI: the owner marks month 2 received; Rahul says
+// he never paid it. The month reopens and both balances go back.
+func TestFriendEMIReceivedMonthCanBeDisputed(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	created := f.addPayer(t, nil)
+	f.accept(t, created.Payer.ID)
+	f.bill(t, "2026-09-10") // months 1 and 2
+	second := dueBySeq(t, created.Payer.Dues, 2)
+	rahulRowForOwner := memberRowForOwner(t, f.router, f.rahulToken, created.Payer.GroupID)
+
+	ownerBefore := balanceFor(t, f.router, f.ownerToken, f.friend.ID).NetBalance
+	rahulBefore := balanceFor(t, f.router, f.rahulToken, rahulRowForOwner).NetBalance
+	if ownerBefore != rupees(10000) || rahulBefore != -rupees(10000) {
+		t.Fatalf("two billed months owed: owner %v, rahul %v", ownerBefore, rahulBefore)
+	}
+	received := performJSONRequest[struct {
+		Settlement models.SplitSettlement `json:"settlement"`
+		Plan       cardEMIPlanResponse    `json:"plan"`
+	}](t, f.router, http.MethodPost, fmt.Sprintf("/v1/emi-payer-dues/%d/received", second.ID), f.ownerToken,
+		map[string]any{"payment_mode": "cash"}, http.StatusCreated)
+	if got := balanceFor(t, f.router, f.ownerToken, f.friend.ID).NetBalance; got != rupees(5000) {
+		t.Fatalf("owner after mark received: %v", got)
+	}
+	if got := balanceFor(t, f.router, f.rahulToken, rahulRowForOwner).NetBalance; got != -rupees(5000) {
+		t.Fatalf("rahul after mark received: %v", got)
+	}
+
+	performJSONRequest[map[string]any](t, f.router, http.MethodPost,
+		fmt.Sprintf("/v1/split/settlements/%d/dispute", received.Settlement.ID), f.rahulToken, nil, http.StatusOK)
+
+	if got := balanceFor(t, f.router, f.ownerToken, f.friend.ID).NetBalance; got != ownerBefore {
+		t.Fatalf("owner after the dispute: %v", got)
+	}
+	if got := balanceFor(t, f.router, f.rahulToken, rahulRowForOwner).NetBalance; got != rahulBefore {
+		t.Fatalf("rahul after the dispute: %v", got)
+	}
+	plan := f.ownerPlan(t)
+	if month := dueBySeq(t, plan.Payer.Dues, 2); month.State == emiDuePaid || month.PaidAmount != 0 {
+		t.Fatalf("month 2 reopens: %#v", month)
+	}
+	if plan.Payer.PaidAmount != 0 {
+		t.Fatalf("nothing paid on the plan: %v", plan.Payer.PaidAmount)
+	}
+}
+
+// Review fix 4. A friend's-EMI "received" resent with the key of a payment its
+// author has since removed must not replay the removed payment.
+func TestFriendEMIReceivedKeyOfARemovedPaymentIsNotReplayed(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	created := f.addPayer(t, nil)
+	f.accept(t, created.Payer.ID)
+	f.bill(t, "2026-09-10")
+	second := dueBySeq(t, created.Payer.Dues, 2)
+	path := fmt.Sprintf("/v1/emi-payer-dues/%d/received", second.ID)
+
+	first := moneyWriteRequest(t, f.router, path, f.ownerToken, "received-two", map[string]any{"payment_mode": "cash"})
+	if first.Code != http.StatusCreated {
+		t.Fatalf("mark received: %d %s", first.Code, first.Body.String())
+	}
+	var body struct {
+		Settlement models.SplitSettlement `json:"settlement"`
+	}
+	if err := json.Unmarshal(first.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	performJSONRequest[map[string]any](t, f.router, http.MethodDelete,
+		fmt.Sprintf("/v1/split/settlements/%d", body.Settlement.ID), f.ownerToken, nil, http.StatusOK)
+	again := moneyWriteRequest(t, f.router, path, f.ownerToken, "received-two", map[string]any{"payment_mode": "cash"})
+	if again.Code != http.StatusConflict || !strings.Contains(again.Body.String(), "idempotency_key_deleted") {
+		t.Fatalf("expected 409 idempotency_key_deleted, got %d %s", again.Code, again.Body.String())
+	}
+}
+
+// Review fix 3. Somebody added to "Goa" who never joined is told about their
+// own payments, never the group's name.
+func TestHiddenGroupNameStaysOutOfPromptsAndNotices(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	runHiddenGroupNameStaysOutOfPromptsAndNotices(t)
+}
+
+func runHiddenGroupNameStaysOutOfPromptsAndNotices(t *testing.T) {
+	router := smokeRouter(t)
+	ownerToken, memberToken, ownerFriendForMember, _ := joinedSplitGroup(t)
+	memberID := *ownerFriendForMember.LinkedUserID
+
+	goa := performJSONRequest[models.SplitGroup](t, router, http.MethodPost, "/v1/split/groups", ownerToken,
+		map[string]any{"name": "Goa", "friend_ids": []uint{ownerFriendForMember.ID}}, http.StatusCreated)
+	claim := performJSONRequest[models.SplitSettlement](t, router, http.MethodPost, "/v1/split/settlements", ownerToken,
+		map[string]any{
+			"friend_id": ownerFriendForMember.ID, "amount": "300.00", "group_id": goa.ID,
+			"direction": settlementDirectionUserPaidFriend, "date": "2026-12-11",
+		}, http.StatusCreated)
+	performJSONRequest[models.SplitSettlement](t, router, http.MethodPost, "/v1/split/settlements", ownerToken,
+		map[string]any{
+			"friend_id": ownerFriendForMember.ID, "amount": "400.00", "group_id": goa.ID,
+			"direction": settlementDirectionFriendPaidUser, "date": "2026-12-11",
+		}, http.StatusCreated)
+
+	for _, kind := range []string{"split.settlement.recorded", "split.settlement.received"} {
+		note := latestNotification(t, memberID, kind)
+		if strings.Contains(note.Title, "Goa") || strings.Contains(note.Body, "Goa") {
+			t.Fatalf("%s names a group she cannot open: %#v", kind, note)
+		}
+	}
+	pending := pendingSettlementsFor(t, router, memberToken)
+	if len(pending) != 1 || pending[0].ID != claim.ID || pending[0].GroupID != nil || pending[0].GroupName != "" {
+		t.Fatalf("her prompt must not carry the group: %#v", pending)
+	}
+	decided := performJSONRequest[models.SplitSettlement](t, router, http.MethodPost,
+		fmt.Sprintf("/v1/split/settlements/%d/confirm", claim.ID), memberToken, nil, http.StatusOK)
+	if decided.GroupID != nil || decided.GroupName != "" {
+		t.Fatalf("nor her answer: %#v", decided)
 	}
 }
