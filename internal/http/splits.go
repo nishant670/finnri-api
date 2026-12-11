@@ -1757,6 +1757,11 @@ func (s *Server) listSplitBills(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
 		return
 	}
+	for index := range bills {
+		if bills[index].GroupID == nil && bills[index].UserID != userID {
+			hideForeignDirectBillContacts(bills[index].Participants)
+		}
+	}
 	c.JSON(http.StatusOK, bills)
 }
 
@@ -2346,8 +2351,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 			return ""
 		}
 		if groupID == nil {
-			// A one-on-one expense the other side wrote; settlements carry
-			// their counterpart in the title instead.
+			// A one-on-one expense the other side wrote.
 			if author, ok := directBillAuthors[authorID]; ok {
 				return fallbackSplitFriendName(author)
 			}
@@ -2425,6 +2429,13 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		}
 		friendID := counterpart.ID
 		friendCopy := counterpart
+		// Whoever recorded it is the counterpart. Left empty, the friend's
+		// Settlements screen reads the row as the viewer's own ("Recorded by
+		// you") about a payment the other side wrote.
+		actor := actorName(settlement.GroupID, settlement.UserID)
+		if settlement.GroupID == nil {
+			actor = fallbackSplitFriendName(counterpart)
+		}
 		items = append(items, splitActivityItem{
 			ID:          fmt.Sprintf("settlement-%d", settlement.ID),
 			Type:        "settlement",
@@ -2437,7 +2448,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 			Friend:      &friendCopy,
 			Direction:   direction,
 			Notes:       settlement.Notes,
-			ActorName:   actorName(settlement.GroupID, settlement.UserID),
+			ActorName:   actor,
 			Status:      settlementStatusOrDefault(settlement.Status),
 			PaymentMode: settlement.PaymentMode,
 			GroupName:   groupNameOf(settlement.GroupID),
@@ -2529,7 +2540,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		end = total
 	}
 	pageItems := items[start:end]
-	if err := hydrateSplitActivityBills(database.DB, pageItems); err != nil {
+	if err := hydrateSplitActivityBills(database.DB, pageItems, userID); err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
@@ -2543,7 +2554,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 
 // hydrateSplitActivityBills fills in the participants and group of the bill
 // rows on one page of the feed, in two queries however long the page is.
-func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem) error {
+func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem, viewerID uint) error {
 	billIDs := make([]uint, 0, len(items))
 	for _, item := range items {
 		if item.Type == "bill" {
@@ -2571,6 +2582,9 @@ func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem) error {
 			continue
 		}
 		items[i].Participants = bill.Participants
+		if bill.GroupID == nil && bill.UserID != viewerID {
+			hideForeignDirectBillContacts(items[i].Participants)
+		}
 		items[i].ParticipantCount = len(bill.Participants)
 		if bill.Group != nil && bill.Group.ID != 0 {
 			items[i].Group = bill.Group

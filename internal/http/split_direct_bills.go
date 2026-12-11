@@ -222,3 +222,19 @@ func loadDirectForeignBills(viewerID uint) ([]models.SplitBill, error) {
 	}
 	return bills, nil
 }
+
+// hideForeignDirectBillContacts strips the contact details the author saved
+// for each person on a one-on-one bill before it goes to somebody else. The
+// author's address book is theirs: a bill shared with a third person must not
+// hand the reader that person's phone or email. The names the screens show
+// come from viewer_shares, which is built before this runs.
+func hideForeignDirectBillContacts(participants []models.SplitParticipant) {
+	for index := range participants {
+		friend := &participants[index].Friend
+		friend.Email = ""
+		friend.Phone = ""
+		friend.PhoneNormalized = ""
+		friend.UPIID = ""
+		friend.OwnerUPIID = ""
+	}
+}

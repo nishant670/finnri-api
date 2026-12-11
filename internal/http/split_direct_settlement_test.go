@@ -84,6 +84,10 @@ func TestReceiverRecordedDirectSettlementReachesThePayerWithoutAQuestion(t *test
 	if item := history.Items[0]; item.Direction != settlementDirectionUserPaidFriend || item.GroupID != nil {
 		t.Fatalf("expected it restated as her paying him, outside any group: %#v", item)
 	}
+	// Recorded by him, not by her: an empty actor reads as "Recorded by you".
+	if item := history.Items[0]; item.ActorName == "" {
+		t.Fatalf("his record must carry his name on her screen: %#v", item)
+	}
 }
 
 // The other direction still asks, and now moves both ledgers while it waits:
@@ -168,16 +172,21 @@ func TestDirectBillWithAFinnriFriendCountsAndShowsOnBothSides(t *testing.T) {
 	hisBefore := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance
 	hersBefore := balanceFor(t, router, memberToken, memberFriendForOwner).NetBalance
 
-	// He pays ₹1,000 for medicine and puts ₹333 of it on her, with no group.
+	// He pays ₹1,000 for medicine and puts ₹333 of it on her and ₹100 on a
+	// colleague of his she has never met, with no group.
+	colleague := performJSONRequest[models.SplitFriend](
+		t, router, http.MethodPost, "/v1/split/friends", ownerToken,
+		map[string]any{"name": "Colleague", "phone": "9876543210", "email": "colleague@example.com"}, http.StatusCreated,
+	)
 	bill := performJSONRequest[models.SplitBill](
 		t, router, http.MethodPost, "/v1/split/bills", ownerToken,
 		map[string]any{
 			"title": "Medicine Purchase", "total_amount": "1000.00", "currency": "INR",
 			"date": "2026-10-21",
-			"participants": []map[string]any{{
-				"friend_id": ownerFriendForMember.ID, "share_amount": "333.00",
-				"direction": splitDirectionFriendOwesUser,
-			}},
+			"participants": []map[string]any{
+				{"friend_id": ownerFriendForMember.ID, "share_amount": "333.00", "direction": splitDirectionFriendOwesUser},
+				{"friend_id": colleague.ID, "share_amount": "100.00", "direction": splitDirectionFriendOwesUser},
+			},
 		}, http.StatusCreated,
 	)
 	// And one with somebody she has nothing to do with.
@@ -219,12 +228,20 @@ func TestDirectBillWithAFinnriFriendCountsAndShowsOnBothSides(t *testing.T) {
 	if seen.ViewerCanEdit || seen.ViewerCanDelete {
 		t.Fatalf("only its author can change it: %#v", seen)
 	}
+	// His address book stays his.
+	for _, participant := range seen.Participants {
+		if participant.Friend.Phone != "" || participant.Friend.Email != "" || participant.Friend.PhoneNormalized != "" {
+			t.Fatalf("a one-on-one bill must not hand her his contacts' details: %#v", participant.Friend)
+		}
+	}
 	var mine, his *models.SplitBillViewerShare
 	for index := range seen.ViewerShares {
-		if seen.ViewerShares[index].IsViewer {
-			mine = &seen.ViewerShares[index]
-		} else {
-			his = &seen.ViewerShares[index]
+		share := &seen.ViewerShares[index]
+		switch {
+		case share.IsViewer:
+			mine = share
+		case share.Paid > 0:
+			his = share
 		}
 	}
 	if mine == nil || his == nil || mine.Share != 33300 || mine.Paid != 0 {
@@ -248,6 +265,11 @@ func TestDirectBillWithAFinnriFriendCountsAndShowsOnBothSides(t *testing.T) {
 			found = true
 			if item.ActorName == "" {
 				t.Fatalf("a bill he wrote should say so, or the app reads its rows as hers: %#v", item)
+			}
+			for _, participant := range item.Participants {
+				if participant.Friend.Phone != "" || participant.Friend.Email != "" {
+					t.Fatalf("the feed must not hand her his contacts' details either: %#v", participant.Friend)
+				}
 			}
 		}
 	}

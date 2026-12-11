@@ -3769,11 +3769,11 @@ paths:
       summary: Owner marks a month of a friend's EMI as received
       description: >
         Writes an ordinary split settlement in the plan's group (the friend
-        paid the owner). When the friend has a Finnri account and has accepted
-        the request it is pending until they confirm or deny it through
-        /v1/split/settlements/{id}. A friend who has not answered, declined,
-        left or was removed is not asked: the settlement is confirmed at once
-        and nothing is sent to them. Payments close the oldest unpaid month
+        paid the owner). It is confirmed at once: the owner is the one who
+        received the money, so there is nobody to ask. When the friend has a
+        Finnri account and has accepted the request they are told with a
+        split.settlement.received notice; a friend who has not answered,
+        declined, left or was removed is sent nothing. Payments close the oldest unpaid month
         first, whichever month this is called on. The body is optional; the
         amount defaults to what is still open on the month. Send an
         Idempotency-Key: a part payment leaves the month open, so only the key
