@@ -934,9 +934,10 @@ func TestFriendEMIPaymentsCloseTheOldestMonthFirst(t *testing.T) {
 			"direction": settlementDirectionFriendPaidUser, "date": "2026-10-12",
 		}, http.StatusCreated,
 	)
-	performJSONRequest[models.SplitSettlement](
-		t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/confirm", settlement.ID), f.rahulToken, nil, http.StatusOK,
-	)
+	// The receiver wrote it down, so there is nothing for the payer to confirm.
+	if settlement.Status != models.SplitSettlementConfirmed {
+		t.Fatalf("a receiver's own record should be confirmed on creation, got %q", settlement.Status)
+	}
 	plan = f.ownerPlan(t)
 	for seq, wantPaid := range map[int]models.Money{1: rupees(5000), 2: rupees(5000), 3: rupees(1000), 4: 0} {
 		month := dueBySeq(t, plan.Payer.Dues, seq)
