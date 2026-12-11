@@ -1737,10 +1737,30 @@ func (s *Server) listSplitBills(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
 		return
 	}
+	// And the one-on-one expenses the other side wrote about this user.
+	foreignDirect, err := loadDirectForeignBills(userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
+		return
+	}
+	if len(foreignDirect) > 0 {
+		bills = append(bills, foreignDirect...)
+		sort.SliceStable(bills, func(i, j int) bool {
+			if bills[i].Date != bills[j].Date {
+				return bills[i].Date > bills[j].Date
+			}
+			return bills[i].CreatedAt.After(bills[j].CreatedAt)
+		})
+	}
 	applySplitBillListViewerPermissions(bills, userID)
 	if err := decorateSplitBillsForViewer(database.DB, bills, userID); err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
 		return
+	}
+	for index := range bills {
+		if bills[index].GroupID == nil && bills[index].UserID != userID {
+			hideForeignDirectBillContacts(bills[index].Participants)
+		}
 	}
 	c.JSON(http.StatusOK, bills)
 }
@@ -2089,10 +2109,7 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		return
 	}
 	settlement.CounterpartyUserID = counterpartyID
-	settlement.Status = models.SplitSettlementConfirmed
-	if counterpartyID != nil {
-		settlement.Status = models.SplitSettlementPending
-	}
+	settlement.Status = settlementStatusAtCreation(counterpartyID, settlement.Direction)
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&settlement).Error; err != nil {
 			return err
@@ -2208,6 +2225,20 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
+	// One-on-one expenses the other side wrote about the viewer.
+	directBillIDs, directBillAuthors, err := directForeignBillIDs(database.DB, userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
+		return
+	}
+	if len(directBillIDs) > 0 {
+		var directBills []models.SplitBill
+		if err := database.DB.Where("id IN ?", directBillIDs).Find(&directBills).Error; err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
+			return
+		}
+		bills = append(bills, directBills...)
+	}
 	// Scoped to the ledger that still exists, but *not* filtered by status: a
 	// settlement somebody denied is the one row the person who recorded it most
 	// needs to find again, and dropping it would leave a balance that sprang
@@ -2229,6 +2260,14 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 			return
 		}
 	}
+	// And the ones outside any group that name the viewer, denied included:
+	// they are the viewer's history as much as their author's.
+	directSettlements, directCounterparts, err := directForeignSettlements(database.DB, userID, true)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
+		return
+	}
+	foreignSettlements = append(foreignSettlements, directSettlements...)
 	var groups []models.SplitGroup
 	if err := database.DB.Preload("Members.Friend").
 		Where("user_id = ? AND archived = ?", userID, false).
@@ -2308,7 +2347,14 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 	// name would be a name the viewer has never seen; the friend row they keep
 	// for that person is the one every other screen shows.
 	actorName := func(groupID *uint, authorID uint) string {
-		if groupID == nil || authorID == userID {
+		if authorID == userID {
+			return ""
+		}
+		if groupID == nil {
+			// A one-on-one expense the other side wrote.
+			if author, ok := directBillAuthors[authorID]; ok {
+				return fallbackSplitFriendName(author)
+			}
 			return ""
 		}
 		frame, ok := frames[*groupID]
@@ -2347,16 +2393,27 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 	}
 
 	for _, settlement := range foreignSettlements {
+		var counterpartID uint
 		if settlement.GroupID == nil {
-			continue
+			// A direct payment, already matched to the viewer's row for its author.
+			direct, ok := directCounterparts[settlement.UserID]
+			if !ok {
+				continue
+			}
+			counterpartID = direct.ID
+		} else {
+			frame, ok := frames[*settlement.GroupID]
+			if !ok {
+				continue
+			}
+			restated, aboutViewer := restateForeignSplitRow(frame, userID, settlement.UserID, settlement.FriendID)
+			if !aboutViewer {
+				continue
+			}
+			counterpartID = restated
 		}
-		frame, ok := frames[*settlement.GroupID]
-		if !ok {
-			continue
-		}
-		counterpartID, aboutViewer := restateForeignSplitRow(frame, userID, settlement.UserID, settlement.FriendID)
 		direction := flipSettlementDirection(settlement.Direction)
-		if !aboutViewer || direction == "" {
+		if direction == "" {
 			continue
 		}
 		counterpart, ok := friendsByID[counterpartID]
@@ -2372,6 +2429,13 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		}
 		friendID := counterpart.ID
 		friendCopy := counterpart
+		// Whoever recorded it is the counterpart. Left empty, the friend's
+		// Settlements screen reads the row as the viewer's own ("Recorded by
+		// you") about a payment the other side wrote.
+		actor := actorName(settlement.GroupID, settlement.UserID)
+		if settlement.GroupID == nil {
+			actor = fallbackSplitFriendName(counterpart)
+		}
 		items = append(items, splitActivityItem{
 			ID:          fmt.Sprintf("settlement-%d", settlement.ID),
 			Type:        "settlement",
@@ -2384,7 +2448,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 			Friend:      &friendCopy,
 			Direction:   direction,
 			Notes:       settlement.Notes,
-			ActorName:   actorName(settlement.GroupID, settlement.UserID),
+			ActorName:   actor,
 			Status:      settlementStatusOrDefault(settlement.Status),
 			PaymentMode: settlement.PaymentMode,
 			GroupName:   groupNameOf(settlement.GroupID),
@@ -2476,7 +2540,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		end = total
 	}
 	pageItems := items[start:end]
-	if err := hydrateSplitActivityBills(database.DB, pageItems); err != nil {
+	if err := hydrateSplitActivityBills(database.DB, pageItems, userID); err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
@@ -2490,7 +2554,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 
 // hydrateSplitActivityBills fills in the participants and group of the bill
 // rows on one page of the feed, in two queries however long the page is.
-func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem) error {
+func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem, viewerID uint) error {
 	billIDs := make([]uint, 0, len(items))
 	for _, item := range items {
 		if item.Type == "bill" {
@@ -2518,6 +2582,9 @@ func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem) error {
 			continue
 		}
 		items[i].Participants = bill.Participants
+		if bill.GroupID == nil && bill.UserID != viewerID {
+			hideForeignDirectBillContacts(items[i].Participants)
+		}
 		items[i].ParticipantCount = len(bill.Participants)
 		if bill.Group != nil && bill.Group.ID != 0 {
 			items[i].Group = bill.Group
@@ -3080,7 +3147,114 @@ type splitLedgerAdjustment struct {
 // for the viewer's slot. The counterpart is then the author, named by whichever
 // of the viewer's own rows stands for *them* — and the direction flips, because
 // "they owe me" written by somebody else means "I owe them" here.
+//
+// One-on-one records fold too, by a simpler rule: a settlement naming the
+// viewer as its counterparty, and a bill whose participant row is linked to
+// the viewer's account, are between the viewer and their author. See
+// foldDirectSplitSettlements and foldDirectSplitBills.
 func foldForeignSplitLedger(db *gorm.DB, userID uint) (
+	participants []splitLedgerAdjustment,
+	settlements []splitLedgerAdjustment,
+	err error,
+) {
+	participants, settlements, err = foldForeignGroupLedger(db, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	direct, err := foldDirectSplitSettlements(db, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	directBills, err := foldDirectSplitBills(db, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return append(participants, directBills...), append(settlements, direct...), nil
+}
+
+// counterpartFriendRows maps each Finnri account the viewer keeps a friend row
+// for to that row: the name the viewer's own screens know them by. The oldest
+// live row wins when there are two, the same row every time.
+func counterpartFriendRows(db *gorm.DB, viewerID uint, authorIDs []uint) (map[uint]models.SplitFriend, error) {
+	rows := map[uint]models.SplitFriend{}
+	if len(authorIDs) == 0 {
+		return rows, nil
+	}
+	var friends []models.SplitFriend
+	if err := db.Where("user_id = ? AND archived = ? AND linked_user_id IN ?", viewerID, false, authorIDs).
+		Order("id asc").
+		Find(&friends).Error; err != nil {
+		return nil, err
+	}
+	for _, friend := range friends {
+		if friend.LinkedUserID == nil {
+			continue
+		}
+		if _, seen := rows[*friend.LinkedUserID]; !seen {
+			rows[*friend.LinkedUserID] = friend
+		}
+	}
+	return rows, nil
+}
+
+// directForeignSettlements are the settlements outside any group that somebody
+// else recorded naming the viewer as the other side, paired with the viewer's
+// own row for whoever recorded them. A row with no such pair is left out: the
+// viewer has no friend on their screens it could be shown against.
+//
+// Before this, such a payment moved only its author's ledger. The other side
+// was asked to confirm it, and told it was "already counted in your balance",
+// while their balance never moved — so they went on to settle the same debt a
+// second time (production, 11 Dec 2026).
+func directForeignSettlements(db *gorm.DB, viewerID uint, includeDenied bool) ([]models.SplitSettlement, map[uint]models.SplitFriend, error) {
+	query := db.Where("group_id IS NULL AND counterparty_user_id = ? AND user_id <> ?", viewerID, viewerID)
+	if !includeDenied {
+		query = query.Where("status <> ?", models.SplitSettlementDenied)
+	}
+	var settlements []models.SplitSettlement
+	if err := query.Find(&settlements).Error; err != nil {
+		return nil, nil, err
+	}
+	authorIDs := make([]uint, 0, len(settlements))
+	for _, settlement := range settlements {
+		authorIDs = append(authorIDs, settlement.UserID)
+	}
+	counterparts, err := counterpartFriendRows(db, viewerID, authorIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	kept := settlements[:0]
+	for _, settlement := range settlements {
+		if _, ok := counterparts[settlement.UserID]; ok {
+			kept = append(kept, settlement)
+		}
+	}
+	return kept, counterparts, nil
+}
+
+// foldDirectSplitSettlements restates direct settlements naming the viewer as
+// lines of the viewer's own ledger, with the direction turned round.
+func foldDirectSplitSettlements(db *gorm.DB, userID uint) ([]splitLedgerAdjustment, error) {
+	settlements, counterparts, err := directForeignSettlements(db, userID, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]splitLedgerAdjustment, 0, len(settlements))
+	for _, settlement := range settlements {
+		direction := flipSettlementDirection(settlement.Direction)
+		if direction == "" {
+			continue
+		}
+		out = append(out, splitLedgerAdjustment{
+			FriendID:  counterparts[settlement.UserID].ID,
+			Direction: direction,
+			Amount:    settlement.Amount,
+		})
+	}
+	return out, nil
+}
+
+func foldForeignGroupLedger(db *gorm.DB, userID uint) (
 	participants []splitLedgerAdjustment,
 	settlements []splitLedgerAdjustment,
 	err error,

@@ -848,34 +848,35 @@ func TestFriendEMIPaidAndReceivedAreSettlements(t *testing.T) {
 		t.Fatalf("totals after one month paid: paid %s owed %s", plan.Payer.PaidAmount, plan.Payer.OwedAmount)
 	}
 
-	// The owner marks month 2 received; the friend says no.
+	// The owner marks month 2 received. Money the owner says they got needs
+	// nobody's OK: the friend is told, not asked, and the month is paid.
 	received := performJSONRequest[struct {
 		Settlement models.SplitSettlement `json:"settlement"`
 		Plan       cardEMIPlanResponse    `json:"plan"`
 	}](t, f.router, http.MethodPost, fmt.Sprintf("/v1/emi-payer-dues/%d/received", second.ID), f.ownerToken,
 		map[string]any{"payment_mode": "cash"}, http.StatusCreated)
-	if received.Settlement.Direction != settlementDirectionFriendPaidUser || received.Settlement.Status != models.SplitSettlementPending ||
+	if received.Settlement.Direction != settlementDirectionFriendPaidUser || received.Settlement.Status != models.SplitSettlementConfirmed ||
 		received.Settlement.CounterpartyUserID == nil || *received.Settlement.CounterpartyUserID != f.rahul.ID {
 		t.Fatalf("unexpected received settlement: %#v", received.Settlement)
 	}
-	if month := dueBySeq(t, received.Plan.Payer.Dues, 2); month.State != emiDueClaimed || month.PendingSettlement.ViewerCanRespond {
+	if month := dueBySeq(t, received.Plan.Payer.Dues, 2); month.State != emiDuePaid || month.PaidAmount != rupees(5000) {
 		t.Fatalf("month 2 after mark received = %#v", month)
 	}
-	performJSONRequest[models.SplitSettlement](
-		t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/deny", received.Settlement.ID), f.rahulToken, nil, http.StatusOK,
-	)
-	plan = f.ownerPlan(t)
-	if month := dueBySeq(t, plan.Payer.Dues, 2); emiDueCovered(month.State) || month.PaidAmount != 0 || month.PendingAmount != 0 {
-		t.Fatalf("a denied payment should reopen the month, got %#v", month)
+	if got := len(emiNotificationsOfType(t, f.rahul.ID, "split.settlement.received")); got != 1 {
+		t.Fatalf("the friend should be told once, got %d notices", got)
 	}
+	// There is nothing for the friend to answer.
+	performJSONRequest[map[string]any](
+		t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/deny", received.Settlement.ID), f.rahulToken, nil, http.StatusConflict,
+	)
 
-	// The group's own ledger agrees: one month still owed.
+	// The group's own ledger agrees: nothing still owed.
 	balances, err := buildSplitGroupBalances(database.DB, f.owner.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := balances[created.Payer.GroupID][f.friend.ID]; got != rupees(5000) {
-		t.Fatalf("group balance = %s, want ₹5,000 still owed", got)
+	if got := balances[created.Payer.GroupID][f.friend.ID]; got != 0 {
+		t.Fatalf("group balance = %s, want nothing owed", got)
 	}
 
 	// Nobody else can touch a month.
@@ -902,17 +903,16 @@ func TestFriendEMIPaymentsCloseTheOldestMonthFirst(t *testing.T) {
 	f.bill(t, "2026-10-10") // months 1 to 3
 	third := dueBySeq(t, created.Payer.Dues, 3)
 
-	// A friend with no account behind the row would confirm nothing, so use
-	// the owner's side and have the friend confirm each.
+	// The owner marks each payment received, which is final on save.
 	record := func(target uint, amount string) {
 		t.Helper()
 		response := performJSONRequest[struct {
 			Settlement models.SplitSettlement `json:"settlement"`
 		}](t, f.router, http.MethodPost, fmt.Sprintf("/v1/emi-payer-dues/%d/received", target), f.ownerToken,
 			map[string]any{"amount": amount}, http.StatusCreated)
-		performJSONRequest[models.SplitSettlement](
-			t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/confirm", response.Settlement.ID), f.rahulToken, nil, http.StatusOK,
-		)
+		if response.Settlement.Status != models.SplitSettlementConfirmed {
+			t.Fatalf("a payment the owner marks received is final, got %q", response.Settlement.Status)
+		}
 	}
 
 	// ₹2,000 recorded against month 3 still goes to month 1.
@@ -934,9 +934,10 @@ func TestFriendEMIPaymentsCloseTheOldestMonthFirst(t *testing.T) {
 			"direction": settlementDirectionFriendPaidUser, "date": "2026-10-12",
 		}, http.StatusCreated,
 	)
-	performJSONRequest[models.SplitSettlement](
-		t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/confirm", settlement.ID), f.rahulToken, nil, http.StatusOK,
-	)
+	// The receiver wrote it down, so there is nothing for the payer to confirm.
+	if settlement.Status != models.SplitSettlementConfirmed {
+		t.Fatalf("a receiver's own record should be confirmed on creation, got %q", settlement.Status)
+	}
 	plan = f.ownerPlan(t)
 	for seq, wantPaid := range map[int]models.Money{1: rupees(5000), 2: rupees(5000), 3: rupees(1000), 4: 0} {
 		month := dueBySeq(t, plan.Payer.Dues, seq)
@@ -1613,9 +1614,9 @@ func TestFriendEMIDeletingThePlanRemovesUnpaidMonths(t *testing.T) {
 		Settlement models.SplitSettlement `json:"settlement"`
 	}](t, f.router, http.MethodPost, fmt.Sprintf("/v1/emi-payer-dues/%d/received", first.ID), f.ownerToken,
 		map[string]any{"amount": "7000.00"}, http.StatusCreated)
-	performJSONRequest[models.SplitSettlement](
-		t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/confirm", response.Settlement.ID), f.rahulToken, nil, http.StatusOK,
-	)
+	if response.Settlement.Status != models.SplitSettlementConfirmed {
+		t.Fatalf("a month the owner marks received is final, got %q", response.Settlement.Status)
+	}
 
 	performJSONRequest[map[string]any](
 		t, f.router, http.MethodDelete, fmt.Sprintf("/v1/emi-plans/%d", f.plan.ID), f.ownerToken, nil, http.StatusOK,
@@ -1814,9 +1815,9 @@ func TestFriendEMIDeletingTheGroupReturnsUnpaidMonthsToTheOwner(t *testing.T) {
 	response := performJSONRequest[struct {
 		Settlement models.SplitSettlement `json:"settlement"`
 	}](t, f.router, http.MethodPost, fmt.Sprintf("/v1/emi-payer-dues/%d/received", first.ID), f.ownerToken, nil, http.StatusCreated)
-	performJSONRequest[models.SplitSettlement](
-		t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/settlements/%d/confirm", response.Settlement.ID), f.rahulToken, nil, http.StatusOK,
-	)
+	if response.Settlement.Status != models.SplitSettlementConfirmed {
+		t.Fatalf("a month the owner marks received is final, got %q", response.Settlement.Status)
+	}
 
 	performJSONRequest[map[string]any](
 		t, f.router, http.MethodDelete, fmt.Sprintf("/v1/split/groups/%d", created.Payer.GroupID), f.ownerToken, nil, http.StatusOK,

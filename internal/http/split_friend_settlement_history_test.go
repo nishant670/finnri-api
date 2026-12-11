@@ -40,14 +40,14 @@ func TestFriendSettlementHistoryHasBothSidesAndEveryOutcome(t *testing.T) {
 	performJSONRequest[models.SplitSettlement](t, router, http.MethodPost,
 		fmt.Sprintf("/v1/split/settlements/%d/confirm", fromMember.ID), ownerToken, nil, http.StatusOK)
 
-	// He records one she says never happened.
+	// He says he paid her; she says it never arrived.
 	fromOwner := performJSONRequest[models.SplitSettlement](
 		t, router, http.MethodPost, "/v1/split/settlements", ownerToken,
 		map[string]any{
 			"friend_id": ownerFriendForMember.ID,
 			"group_id":  group.ID,
 			"amount":    "800.00",
-			"direction": settlementDirectionFriendPaidUser,
+			"direction": settlementDirectionUserPaidFriend,
 			"date":      "2026-10-07",
 		}, http.StatusCreated,
 	)
