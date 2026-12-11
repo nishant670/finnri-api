@@ -154,3 +154,104 @@ func TestPayerRecordedDirectSettlementCountsForBothAndADenialUndoesIt(t *testing
 		t.Fatalf("expected the denied claim to stay in his history, got %#v", history.Items)
 	}
 }
+
+// One-on-one expenses read from both sides, like a group's. In production
+// (11 Dec 2026) a ₹333 one-on-one bill he logged for her counted on his
+// screen and did not exist on hers, so their balances never agreed.
+func TestDirectBillWithAFinnriFriendCountsAndShowsOnBothSides(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+
+	ownerToken, memberToken, ownerFriendForMember, group := joinedSplitGroup(t)
+	memberFriendForOwner := memberRowForOwner(t, router, memberToken, group.ID)
+	hisBefore := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance
+	hersBefore := balanceFor(t, router, memberToken, memberFriendForOwner).NetBalance
+
+	// He pays ₹1,000 for medicine and puts ₹333 of it on her, with no group.
+	bill := performJSONRequest[models.SplitBill](
+		t, router, http.MethodPost, "/v1/split/bills", ownerToken,
+		map[string]any{
+			"title": "Medicine Purchase", "total_amount": "1000.00", "currency": "INR",
+			"date": "2026-10-21",
+			"participants": []map[string]any{{
+				"friend_id": ownerFriendForMember.ID, "share_amount": "333.00",
+				"direction": splitDirectionFriendOwesUser,
+			}},
+		}, http.StatusCreated,
+	)
+	// And one with somebody she has nothing to do with.
+	neighbour := performJSONRequest[models.SplitFriend](
+		t, router, http.MethodPost, "/v1/split/friends", ownerToken,
+		map[string]any{"name": "Neighbour"}, http.StatusCreated,
+	)
+	other := performJSONRequest[models.SplitBill](
+		t, router, http.MethodPost, "/v1/split/bills", ownerToken,
+		map[string]any{
+			"title": "Parking", "total_amount": "100.00", "currency": "INR", "date": "2026-10-22",
+			"participants": []map[string]any{{
+				"friend_id": neighbour.ID, "share_amount": "50.00", "direction": splitDirectionFriendOwesUser,
+			}},
+		}, http.StatusCreated,
+	)
+
+	if his := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance; his != hisBefore+33300 {
+		t.Fatalf("expected him to be owed 333 more, got %v from %v", his, hisBefore)
+	}
+	if hers := balanceFor(t, router, memberToken, memberFriendForOwner).NetBalance; hers != hersBefore-33300 {
+		t.Fatalf("expected her to owe 333 more, got %v from %v", hers, hersBefore)
+	}
+
+	// Listed for her, read from her side, and not hers to change.
+	bills := performJSONRequest[[]models.SplitBill](t, router, http.MethodGet, "/v1/split/bills", memberToken, nil, http.StatusOK)
+	var seen *models.SplitBill
+	for index := range bills {
+		if bills[index].ID == other.ID {
+			t.Fatalf("a one-on-one bill with somebody else must not reach her: %#v", bills[index])
+		}
+		if bills[index].ID == bill.ID {
+			seen = &bills[index]
+		}
+	}
+	if seen == nil {
+		t.Fatal("his one-on-one bill about her is missing from her bills")
+	}
+	if seen.ViewerCanEdit || seen.ViewerCanDelete {
+		t.Fatalf("only its author can change it: %#v", seen)
+	}
+	var mine, his *models.SplitBillViewerShare
+	for index := range seen.ViewerShares {
+		if seen.ViewerShares[index].IsViewer {
+			mine = &seen.ViewerShares[index]
+		} else {
+			his = &seen.ViewerShares[index]
+		}
+	}
+	if mine == nil || his == nil || mine.Share != 33300 || mine.Paid != 0 {
+		t.Fatalf("expected her share of 333, paid by him: %#v", seen.ViewerShares)
+	}
+	if his.Paid != 100000 || his.FriendID != memberFriendForOwner {
+		t.Fatalf("expected him as the payer, named by her own row for him: %#v", his)
+	}
+	performJSONRequest[map[string]any](t, router, http.MethodDelete,
+		fmt.Sprintf("/v1/split/bills/%d", bill.ID), memberToken, nil, http.StatusNotFound)
+
+	// In her feed, as his.
+	feed := performJSONRequest[splitActivityPage](t, router, http.MethodGet,
+		"/v1/split/activity?type=bill&page_size=100", memberToken, nil, http.StatusOK)
+	found := false
+	for _, item := range feed.Items {
+		if item.RecordID == other.ID {
+			t.Fatalf("the neighbour's bill must not be in her feed: %#v", item)
+		}
+		if item.RecordID == bill.ID {
+			found = true
+			if item.ActorName == "" {
+				t.Fatalf("a bill he wrote should say so, or the app reads its rows as hers: %#v", item)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("his one-on-one bill about her is missing from her feed")
+	}
+}

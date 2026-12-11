@@ -266,11 +266,11 @@ func TestFriendEMIPaymentSentAgainWithItsKeyIsRecordedOnce(t *testing.T) {
 		t.Fatalf("the retry wrote a second payment: %d settlements, ids %d and %d",
 			settlements(), original.Settlement.ID, retried.Settlement.ID)
 	}
-	if retried.Plan == nil || dueBySeq(t, retried.Plan.Payer.Dues, 1).PendingAmount != rupees(2000) {
+	if retried.Plan == nil || dueBySeq(t, retried.Plan.Payer.Dues, 1).PaidAmount != rupees(2000) {
 		t.Fatalf("the retry should answer with the plan as it stands, got %#v", retried.Plan)
 	}
-	if got := len(emiNotificationsOfType(t, f.rahul.ID, "split.settlement.recorded")); got != 1 {
-		t.Fatalf("the friend was asked to confirm %d times, want once", got)
+	if got := len(emiNotificationsOfType(t, f.rahul.ID, "split.settlement.received")); got != 1 {
+		t.Fatalf("the friend was told %d times, want once", got)
 	}
 
 	// The friend's side, the same way.
