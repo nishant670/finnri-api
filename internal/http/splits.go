@@ -118,6 +118,11 @@ type splitSettlementInput struct {
 	Notes     string       `json:"notes"`
 	// Optional so that app builds which do not ask can still record one.
 	PaymentMode string `json:"payment_mode"`
+	// Optional: ask before saving a one-on-one payment the other person seems
+	// to have recorded already (409 possible_duplicate_settlement). Builds that
+	// do not send it save exactly as before; the app sends false to save one
+	// the person has said is a different payment.
+	DuplicateCheck bool `json:"duplicate_check"`
 }
 
 type splitBalance struct {
@@ -1480,7 +1485,8 @@ func (s *Server) archiveSplitGroup(c *gin.Context) {
 		// and once those are gone it is applying its amount against nothing —
 		// which is how a deleted group used to leave a permanent balance on a
 		// screen with nothing on it.
-		if err := tx.Where("user_id = ? AND group_id = ?", userID, id).
+		// Unscoped: gone with the group, including any taken back.
+		if err := tx.Unscoped().Where("user_id = ? AND group_id = ?", userID, id).
 			Delete(&models.SplitSettlement{}).Error; err != nil {
 			return err
 		}
@@ -2110,6 +2116,36 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	}
 	settlement.CounterpartyUserID = counterpartyID
 	settlement.Status = settlementStatusAtCreation(counterpartyID, settlement.Direction)
+
+	// Both people can write down the same money, and since one-on-one
+	// payments count on both sides that counts it twice. Never dropped
+	// silently — two ₹500 payments an hour apart are both real — so the app
+	// asks first and the person decides. Nothing is saved and no key is
+	// spent: the same Idempotency-Key can carry the answer. A retry of a send
+	// that already saved skips the question and replays below.
+	if input.DuplicateCheck && input.GroupID == nil && counterpartyID != nil {
+		alreadySaved := false
+		if key != "" {
+			_, found, err := findSplitSettlementByKey(database.DB, userID, key)
+			if err != nil {
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"}, "failed_create_split_settlement", err)
+				return
+			}
+			alreadySaved = found
+		}
+		if !alreadySaved {
+			match, err := findDuplicateSettlement(database.DB, userID, *counterpartyID, settlement, time.Now())
+			if err != nil {
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"}, "failed_create_split_settlement", err)
+				return
+			}
+			if match != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": "possible_duplicate_settlement", "match": match})
+				return
+			}
+		}
+	}
+
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&settlement).Error; err != nil {
 			return err
@@ -2120,6 +2156,11 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		if key != "" {
 			prior, found, lookupErr := findSplitSettlementByKey(database.DB, userID, key)
 			if lookupErr == nil && found {
+				if prior.DeletedAt.Valid {
+					// Its author has since taken that payment back.
+					respondMoneyKeyError(c, errMoneyKeyDeleted)
+					return
+				}
 				if !matchesSplitSettlement(prior, settlement) {
 					respondMoneyKeyError(c, errMoneyKeyReused)
 					return
@@ -2226,7 +2267,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		return
 	}
 	// One-on-one expenses the other side wrote about the viewer.
-	directBillIDs, directBillAuthors, err := directForeignBillIDs(database.DB, userID)
+	directBillIDs, directBillAuthors, hiddenGroupBills, err := directForeignBillIDs(database.DB, userID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
@@ -2236,6 +2277,12 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		if err := database.DB.Where("id IN ?", directBillIDs).Find(&directBills).Error; err != nil {
 			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 			return
+		}
+		for index := range directBills {
+			// From a group the viewer cannot open: one-on-one from their side.
+			if hiddenGroupBills[directBills[index].ID] {
+				directBills[index].GroupID = nil
+			}
 		}
 		bills = append(bills, directBills...)
 	}
@@ -2540,7 +2587,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		end = total
 	}
 	pageItems := items[start:end]
-	if err := hydrateSplitActivityBills(database.DB, pageItems, userID); err != nil {
+	if err := hydrateSplitActivityBills(database.DB, pageItems, userID, hiddenGroupBills); err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
@@ -2554,7 +2601,10 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 
 // hydrateSplitActivityBills fills in the participants and group of the bill
 // rows on one page of the feed, in two queries however long the page is.
-func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem, viewerID uint) error {
+//
+// hiddenGroupBills are bills from a group the viewer cannot open, shown as
+// one-on-one (see maskHiddenGroupBill).
+func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem, viewerID uint, hiddenGroupBills map[uint]bool) error {
 	billIDs := make([]uint, 0, len(items))
 	for _, item := range items {
 		if item.Type == "bill" {
@@ -2580,6 +2630,9 @@ func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem, viewerID 
 		bill, ok := byID[items[i].RecordID]
 		if !ok {
 			continue
+		}
+		if hiddenGroupBills[bill.ID] && bill.UserID != viewerID {
+			maskHiddenGroupBill(&bill, viewerID)
 		}
 		items[i].Participants = bill.Participants
 		if bill.GroupID == nil && bill.UserID != viewerID {
@@ -3197,23 +3250,47 @@ func counterpartFriendRows(db *gorm.DB, viewerID uint, authorIDs []uint) (map[ui
 	return rows, nil
 }
 
-// directForeignSettlements are the settlements outside any group that somebody
-// else recorded naming the viewer as the other side, paired with the viewer's
-// own row for whoever recorded them. A row with no such pair is left out: the
-// viewer has no friend on their screens it could be shown against.
+// directForeignSettlements are the settlements somebody else recorded about
+// the viewer that no group fold reaches, paired with the viewer's own row for
+// whoever recorded them. A row with no such pair is left out: the viewer has
+// no friend on their screens it could be shown against.
+//
+// "About the viewer" is the rule bills use: the author's own friend row for
+// the payment is linked to the viewer's account *now*. counterparty_user_id is
+// fixed when the row is written and is NULL for anything recorded before the
+// two were linked, so a pre-link bill folded while the payment against it did
+// not.
+//
+// "No group fold reaches" is a payment outside any group, or one inside a
+// group the viewer cannot open (invited and never joined, or left). Groups the
+// viewer can open are foldForeignGroupLedger's, so nothing is counted twice; a
+// friend's-EMI group is left to its own flow. Rows from a hidden group come
+// back with GroupID cleared: to the viewer they are between two people.
 //
 // Before this, such a payment moved only its author's ledger. The other side
 // was asked to confirm it, and told it was "already counted in your balance",
 // while their balance never moved — so they went on to settle the same debt a
 // second time (production, 11 Dec 2026).
 func directForeignSettlements(db *gorm.DB, viewerID uint, includeDenied bool) ([]models.SplitSettlement, map[uint]models.SplitFriend, error) {
-	query := db.Where("group_id IS NULL AND counterparty_user_id = ? AND user_id <> ?", viewerID, viewerID)
+	accessible, err := accessibleActiveSplitGroupIDs(db, viewerID)
+	if err != nil {
+		return nil, nil, err
+	}
+	reach, reachArgs := foreignReachableGroupClause("split_settlements", accessible)
+	query := db.Model(&models.SplitSettlement{}).
+		Joins("JOIN split_friends ON split_friends.id = split_settlements.friend_id AND split_friends.user_id = split_settlements.user_id").
+		Joins("LEFT JOIN split_groups ON split_groups.id = split_settlements.group_id").
+		Where("split_friends.linked_user_id = ? AND split_settlements.user_id <> ?", viewerID, viewerID).
+		Where(reach, reachArgs...)
 	if !includeDenied {
-		query = query.Where("status <> ?", models.SplitSettlementDenied)
+		query = query.Where("split_settlements.status <> ?", models.SplitSettlementDenied)
 	}
 	var settlements []models.SplitSettlement
 	if err := query.Find(&settlements).Error; err != nil {
 		return nil, nil, err
+	}
+	for index := range settlements {
+		settlements[index].GroupID = nil
 	}
 	authorIDs := make([]uint, 0, len(settlements))
 	for _, settlement := range settlements {
@@ -3321,6 +3398,8 @@ func foldForeignGroupLedger(db *gorm.DB, userID uint) (
 		Where("group_id IN ?", groupIDs).
 		Where("user_id <> ?", userID).
 		Where("status <> ?", models.SplitSettlementDenied).
+		// A raw table read: GORM's soft delete does not reach it.
+		Where("deleted_at IS NULL").
 		Scan(&settlementRows).Error; err != nil {
 		return nil, nil, err
 	}
@@ -3388,6 +3467,7 @@ func buildSplitGroupBalances(db *gorm.DB, userID uint) (map[uint]map[uint]models
 		Joins("JOIN split_groups ON split_groups.id = split_settlements.group_id").
 		Where("split_settlements.user_id = ?", userID).
 		Where("split_settlements.status <> ?", models.SplitSettlementDenied).
+		Where("split_settlements.deleted_at IS NULL").
 		Where("split_groups.archived = ?", false).
 		Scan(&ownSettlements).Error; err != nil {
 		return nil, err

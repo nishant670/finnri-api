@@ -367,6 +367,8 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	split.GET("/settlements/pending", server.listPendingSplitSettlements)
 	split.POST("/settlements/:id/confirm", server.confirmSplitSettlement)
 	split.POST("/settlements/:id/deny", server.denySplitSettlement)
+	split.POST("/settlements/:id/dispute", server.disputeSplitSettlement)
+	split.DELETE("/settlements/:id", server.deleteSplitSettlement)
 	split.GET("/activity", server.listSplitActivity)
 	split.GET("/balances", server.listSplitBalances)
 	authorized.POST("/tools/emi/calculate", server.calculateEMI)

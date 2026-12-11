@@ -2033,6 +2033,10 @@ func coreSchemaStatements() []string {
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_settlements_user_idempotency
 			ON split_settlements (user_id, idempotency_key)
 			WHERE idempotency_key IS NOT NULL`,
+		// See migrations/0101_add_split_settlement_deleted_at.sql: a payment
+		// record its author took back.
+		`ALTER TABLE split_settlements
+			ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`,
 		// See migrations/0058_feedback_attachments.sql.
 		`ALTER TABLE feedbacks
 			ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
