@@ -1795,6 +1795,21 @@ func (s *Server) updateEntry(c *gin.Context) {
 		c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"split": savingsSplitMessage}})
 		return
 	}
+	// An expense with a split bill edited into a set-aside must drop the split
+	// in the same request (the app sends split: null). Otherwise friends would
+	// still owe their share of money that was "set aside".
+	if !input.Split.Set && isSavingsPurpose(purposeType) && !isSavingsPurpose(entry.PurposeType) {
+		var bills int64
+		if err := database.DB.Model(&models.SplitBill{}).
+			Where("user_id = ? AND entry_id = ?", userID, entry.ID).Count(&bills).Error; err != nil {
+			fail(c, 500, gin.H{"error": "split_lookup_failed"}, "split_lookup_failed", err)
+			return
+		}
+		if bills > 0 {
+			c.JSON(422, gin.H{"error": "invalid_entry", "fields": gin.H{"split": savingsSplitMessage}})
+			return
+		}
+	}
 	goalID := entry.GoalID
 	if input.GoalID.Set {
 		goalID = input.GoalID.Value

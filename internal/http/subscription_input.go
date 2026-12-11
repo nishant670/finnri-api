@@ -375,6 +375,15 @@ func (input subscriptionInput) applyRecurringDetails(subscription *models.Subscr
 	if input.StepUpPct != nil {
 		subscription.StepUpPct = *input.StepUpPct
 	}
+	// What the item said before this save: a save that repeats the same
+	// figures (the app sends every field) must not move what counts after them.
+	previousInvested, previousInvestedOn := subscription.InvestedBefore, subscription.InvestedBeforeOn
+	previousOutstandingOn := subscription.OutstandingOn
+	var previousOutstanding *models.Money
+	if subscription.OutstandingAmount != nil {
+		value := *subscription.OutstandingAmount
+		previousOutstanding = &value
+	}
 	if input.InvestedBefore != nil {
 		subscription.InvestedBefore = *input.InvestedBefore
 	}
@@ -400,12 +409,20 @@ func (input subscriptionInput) applyRecurringDetails(subscription *models.Subscr
 	if subscription.InvestedBefore > 0 && subscription.InvestedBeforeOn == "" {
 		subscription.InvestedBeforeOn = today
 	}
+	// A new "already invested" figure already holds the payments marked paid
+	// without a transaction, so they stop being added on top of it.
+	if subscription.InvestedBefore != previousInvested || subscription.InvestedBeforeOn != previousInvestedOn {
+		subscription.UnloggedPaid = 0
+	}
 	if subscription.OutstandingAmount != nil {
 		if subscription.OutstandingOn == "" {
 			subscription.OutstandingOn = today
 		}
-		// EMIs counted from here on come off the lender's figure.
-		if input.OutstandingAmount.Set || input.OutstandingOn != nil {
+		// EMIs counted from a new lender's figure on come off it. The same
+		// figure saved again (a rename) keeps counting from where it was.
+		changed := previousOutstanding == nil || *previousOutstanding != *subscription.OutstandingAmount ||
+			previousOutstandingOn != subscription.OutstandingOn
+		if changed {
 			subscription.OutstandingPaidBase = subscription.InstalmentsPaid
 		}
 	}
