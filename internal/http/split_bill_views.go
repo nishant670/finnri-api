@@ -60,9 +60,22 @@ func decorateSplitBillsForViewer(db *gorm.DB, bills []models.SplitBill, viewerUs
 		nameByFriendID[friend.ID] = fallbackSplitFriendName(friend)
 	}
 
+	directFrames, err := directSplitBillFrames(db, bills, viewerUserID)
+	if err != nil {
+		return err
+	}
+
 	for index := range bills {
 		bill := &bills[index]
 		if bill.GroupID == nil || *bill.GroupID == 0 {
+			if bill.UserID != viewerUserID {
+				// Somebody else's one-on-one bill about the reader, laid out
+				// like a group's so it reads the same way.
+				if frame, ok := directFrames[bill.ID]; ok {
+					bill.ViewerShares = groupSplitBillViewerShares(frame, *bill, viewerUserID, nameByFriendID)
+				}
+				continue
+			}
 			bill.ViewerShares = ownSplitBillViewerShares(*bill, viewerUserID, nameByFriendID)
 			continue
 		}

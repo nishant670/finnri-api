@@ -536,9 +536,11 @@ func readEMIDuePayment(c *gin.Context, due models.EMIPayerDue, plan models.CardE
 var errEMIPaymentKeyReused = errors.New("idempotency_key_reused")
 
 // recordEMISettlement writes the payment as an ordinary settlement in the
-// plan's group, from whichever side is recording it. The other side is asked
-// to confirm — the same prompt, the same Confirm / Deny, as any settle-up —
-// when they have an account and are part of the arrangement: a friend who
+// plan's group, from whichever side is recording it. When the friend says they
+// paid, the owner is asked to confirm — the same prompt, the same Confirm /
+// Deny, as any settle-up; when the owner says they received it, the friend is
+// only told. Either way only when they have an account and are part of the
+// arrangement: a friend who
 // declined, has not answered, left or was removed is not asked to vouch for a
 // payment on an EMI they never agreed to, so the owner's word stands alone.
 //
@@ -610,9 +612,9 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 				return err
 			}
 			settlement.CounterpartyUserID = counterpartyID
-			if counterpartyID != nil {
-				settlement.Status = models.SplitSettlementPending
-			}
+			// The same rule as any settle-up: the owner marking a month
+			// received is told to the friend, not asked of them.
+			settlement.Status = settlementStatusAtCreation(counterpartyID, direction)
 		}
 		return tx.Create(&settlement).Error
 	})

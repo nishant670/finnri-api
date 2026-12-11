@@ -65,7 +65,7 @@ func TestSettlementAgainstAFinnriFriendWaitsForTheirDecision(t *testing.T) {
 			"friend_id": ownerFriendForMember.ID,
 			"group_id":  group.ID,
 			"amount":    "600.00",
-			"direction": settlementDirectionFriendPaidUser,
+			"direction": settlementDirectionUserPaidFriend,
 			"date":      "2026-09-12",
 		}, http.StatusCreated,
 	)
@@ -144,16 +144,20 @@ func TestDeniedSettlementIsRemovedFromBothBalances(t *testing.T) {
 	)
 	before := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance
 
+	// She says she paid him back. Only he can say whether it arrived.
 	settlement := performJSONRequest[models.SplitSettlement](
-		t, router, http.MethodPost, "/v1/split/settlements", ownerToken,
+		t, router, http.MethodPost, "/v1/split/settlements", memberToken,
 		map[string]any{
-			"friend_id": ownerFriendForMember.ID,
+			"friend_id": memberFriendForOwner,
 			"group_id":  group.ID,
 			"amount":    "600.00",
-			"direction": settlementDirectionFriendPaidUser,
+			"direction": settlementDirectionUserPaidFriend,
 			"date":      "2026-09-12",
 		}, http.StatusCreated,
 	)
+	if settlement.Status != models.SplitSettlementPending {
+		t.Fatalf("a payer's claim should wait for the receiver, got %q", settlement.Status)
+	}
 
 	// Pending still counts: the payment is being asserted to have happened, and
 	// a ledger that waited for a tap would disagree with the money.
@@ -164,18 +168,17 @@ func TestDeniedSettlementIsRemovedFromBothBalances(t *testing.T) {
 
 	performJSONRequest[models.SplitSettlement](
 		t, router, http.MethodPost,
-		fmt.Sprintf("/v1/split/settlements/%d/deny", settlement.ID), memberToken, nil, http.StatusOK,
+		fmt.Sprintf("/v1/split/settlements/%d/deny", settlement.ID), ownerToken, nil, http.StatusOK,
 	)
 
 	if after := balanceFor(t, router, ownerToken, ownerFriendForMember.ID).NetBalance; after != before {
 		t.Fatalf("expected the denial to restore the balance to %v, got %v", before, after)
 	}
-	// And from the member's side of the same ledger, which reads the owner's
-	// settlement rows restated rather than its own.
+	// And from the member's side of the same ledger.
 	if memberSide := balanceFor(t, router, memberToken, memberFriendForOwner).NetBalance; memberSide != -before {
-		t.Fatalf("expected the member to owe %v again after denying, got %v", -before, memberSide)
+		t.Fatalf("expected the member to owe %v again after the denial, got %v", -before, memberSide)
 	}
-	if types := notificationTypesFor(t, group.UserID); !hasNotificationType(types, "split.settlement.denied") {
+	if types := notificationTypesFor(t, settlement.UserID); !hasNotificationType(types, "split.settlement.denied") {
 		t.Fatalf("expected the recorder to hear that it was denied, got %#v", types)
 	}
 }

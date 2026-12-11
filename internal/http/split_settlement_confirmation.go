@@ -58,6 +58,22 @@ func splitSettlementCounterparty(db *gorm.DB, userID, friendID uint) (*uint, err
 	return &linked, nil
 }
 
+// settlementStatusAtCreation decides whether a new settlement waits for the
+// other side.
+//
+// Only a claim that costs the other side something needs their word. "I paid
+// you" lowers what the recorder owes, so the person said to have been paid is
+// asked. "You paid me" is the receiver writing down money they got: it only
+// lowers what the other side owes, and nobody needs to be asked whether they
+// accept being owed less. Asking anyway sent the payer a "Did it reach you?"
+// about money they had sent (production, 11 Dec 2026).
+func settlementStatusAtCreation(counterpartyID *uint, direction string) string {
+	if counterpartyID == nil || direction == settlementDirectionFriendPaidUser {
+		return models.SplitSettlementConfirmed
+	}
+	return models.SplitSettlementPending
+}
+
 // settlementCounterpartySentence states the payment from the point of view of
 // the person being asked about it, which is the opposite of the one it was
 // written in. `friend_paid_user` means the recorder says *you* paid them.
@@ -100,16 +116,35 @@ func notifySettlementRecorded(db *gorm.DB, settlement models.SplitSettlement, re
 		return
 	}
 	name := displayNameForUser(recorder)
+	groupName := settlementGroupName(db, settlement.GroupID)
+	sentence := settlementCounterpartySentence(settlement.Direction, settlement.Amount, name, settlement.PaymentMode)
+	actionURL := fmt.Sprintf("/split/settlements/%d", settlement.ID)
+	if settlementStatusOrDefault(settlement.Status) != models.SplitSettlementPending {
+		// Nothing to answer: the recorder wrote down money they received. Told,
+		// not asked, so the payer's balance does not move without a word.
+		title := fmt.Sprintf("%s recorded your payment", name)
+		if groupName != "" {
+			title = fmt.Sprintf("%s recorded your payment in %s", name, groupName)
+		}
+		_ = createNotification(
+			*settlement.CounterpartyUserID,
+			"split.settlement.received",
+			title,
+			sentence+" Your balance is updated.",
+			actionURL,
+		)
+		return
+	}
 	title := fmt.Sprintf("%s recorded a settlement", name)
-	if groupName := settlementGroupName(db, settlement.GroupID); groupName != "" {
+	if groupName != "" {
 		title = fmt.Sprintf("%s settled up in %s", name, groupName)
 	}
 	_ = createNotification(
 		*settlement.CounterpartyUserID,
 		"split.settlement.recorded",
 		title,
-		settlementCounterpartySentence(settlement.Direction, settlement.Amount, name, settlement.PaymentMode)+" Confirm it if that is right, or deny it if it is not.",
-		fmt.Sprintf("/split/settlements/%d", settlement.ID),
+		sentence+" Confirm it if that is right, or deny it if it is not.",
+		actionURL,
 	)
 }
 
