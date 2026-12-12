@@ -70,9 +70,10 @@ func (s *Server) createSubscription(c *gin.Context) {
 	var loggedOn *time.Time
 	if raw := strings.TrimSpace(input.LogPaymentOn); raw != "" {
 		parsed, _ := parseStrictAPIDate(raw) // validate() has checked the format
-		// A day of slack: the app sends the phone's date, which in India runs
-		// up to five and a half hours ahead of the server's.
-		if parsed.After(truncateDate(now.UTC()).AddDate(0, 0, 1)) {
+		// A day of slack past India's today: the app sends the phone's date,
+		// and a phone set to a zone ahead of India (travelling east) is
+		// already on tomorrow.
+		if parsed.After(indiaDay(now).AddDate(0, 0, 1)) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"log_payment_on": "must not be in the future"}})
 			return
 		}
@@ -256,7 +257,7 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
 		return
 	}
-	paidDate := time.Now()
+	paidDate := indiaDay(time.Now())
 	if strings.TrimSpace(input.PaidDate) != "" {
 		parsed, err := parseStrictAPIDate(input.PaidDate)
 		if err != nil {
@@ -386,7 +387,7 @@ func syncSubscriptionReminders(userID uint, today time.Time) (int, error) {
 	for _, subscription := range subscriptions {
 		if subscription.CancelBeforeDue && strings.TrimSpace(subscription.CancelOnDate) != "" {
 			cancelDate, err := parseAPIDate(subscription.CancelOnDate)
-			if err == nil && !truncateDate(cancelDate).After(truncateDate(today)) {
+			if err == nil && !truncateDate(cancelDate).After(indiaDay(today)) {
 				didCreate, createErr := createSubscriptionReminderIfNeeded(database.DB, subscription, subscription.CancelOnDate, subscriptionReminderCancelKind)
 				if createErr != nil {
 					return created, createErr
@@ -419,7 +420,7 @@ func syncSubscriptionReminders(userID uint, today time.Time) (int, error) {
 }
 
 func subscriptionReminderKind(subscription models.Subscription, dueDate, today time.Time) string {
-	today = truncateDate(today)
+	today = indiaDay(today)
 	dueDate = truncateDate(dueDate)
 	if dueDate.Before(today) {
 		return subscriptionReminderOverdueKind
@@ -589,7 +590,7 @@ func buildSubscriptionResponse(subscription models.Subscription, now time.Time) 
 	daysUntilDue := 0
 	dueState := "unknown"
 	if dueDate, err := parseAPIDate(subscription.NextDueDate); err == nil {
-		daysUntilDue = int(truncateDate(dueDate).Sub(truncateDate(now)).Hours() / 24)
+		daysUntilDue = int(truncateDate(dueDate).Sub(indiaDay(now)).Hours() / 24)
 		switch {
 		case subscription.Status != subscriptionStatusActive:
 			dueState = subscription.Status

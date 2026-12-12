@@ -111,7 +111,7 @@ func syncCardStatementsForUser(userID uint, now time.Time) (string, error) {
 // way to know when a cycle ends, and inventing a date would be worse than
 // waiting for the user's first bill to tell us.
 func openDueCardStatementDrafts(userID uint, now time.Time) ([]models.CardStatement, error) {
-	today := truncateDate(now)
+	today := indiaDay(now)
 
 	var cards []models.Account
 	if err := database.DB.
@@ -183,7 +183,7 @@ func createDraftStatement(card models.Account, statementDate time.Time) (models.
 // syncCardStatementReminders emits at most one reminder of each kind per
 // statement, ever.
 func syncCardStatementReminders(userID uint, now time.Time) (int, error) {
-	today := truncateDate(now)
+	today := indiaDay(now)
 	todayString := today.Format(apiDateLayout)
 
 	var statements []models.CardStatement
@@ -365,7 +365,7 @@ func cardStatementReminderCopy(statement models.CardStatement, card models.Accou
 			fmt.Sprintf("%s is due on your %s today.", rupeesForCopy(remaining), name)
 
 	case statementReminderDueSoon:
-		days := daysBetween(truncateDate(time.Now()).Format(apiDateLayout), statement.DueDate)
+		days := daysBetween(indiaToday(time.Now()), statement.DueDate)
 		unit := "days"
 		if days == 1 {
 			unit = "day"

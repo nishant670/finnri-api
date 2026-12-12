@@ -34,7 +34,7 @@ reconciliation gap rather than causing one.
 // Safe to call repeatedly: only `scheduled` rows are touched, and billing
 // moves them out of that state.
 func syncCardEMIInstallments(userID uint, now time.Time) ([]models.CardEMIInstallment, error) {
-	today := truncateDate(now).Format(apiDateLayout)
+	today := indiaToday(now)
 
 	var due []models.CardEMIInstallment
 	if err := database.DB.

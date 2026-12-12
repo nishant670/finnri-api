@@ -29,7 +29,7 @@ func TestDeletingARecurringPaymentEntry(t *testing.T) {
 	router := smokeRouter(t)
 	_, token := createPaidBillingTestUserSession(t)
 
-	today := time.Now().UTC().Format("2006-01-02")
+	today := indiaToday(time.Now())
 	logged := func(name string) (subscriptionResponse, models.SubscriptionOccurrence) {
 		t.Helper()
 		created := performJSONRequest[subscriptionResponse](t, router, http.MethodPost,

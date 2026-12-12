@@ -2905,7 +2905,7 @@ func (s *Server) markCardPaidOff(c *gin.Context) {
 		}
 		paidOn := strings.TrimSpace(input.PaidOn)
 		if paidOn == "" {
-			paidOn = truncateDate(timepkg.Now()).Format(apiDateLayout)
+			paidOn = indiaToday(timepkg.Now())
 		}
 		entry := newCardPaymentEntry(userID, input.FromAccountID, accountTypeMode(source.Type), input.Amount, "INR", paidOn, input.Note)
 		paymentEntry = &entry
