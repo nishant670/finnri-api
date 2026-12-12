@@ -70,8 +70,9 @@ func (s *Server) createSubscription(c *gin.Context) {
 	var loggedOn *time.Time
 	if raw := strings.TrimSpace(input.LogPaymentOn); raw != "" {
 		parsed, _ := parseStrictAPIDate(raw) // validate() has checked the format
-		// A day of slack: the app sends the phone's date, which in India runs
-		// up to five and a half hours ahead of the server's.
+		// A day of slack past India's today: the app sends the phone's date,
+		// and a phone set to a zone ahead of India (travelling east) is
+		// already on tomorrow.
 		if parsed.After(indiaDay(now).AddDate(0, 0, 1)) {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"log_payment_on": "must not be in the future"}})
 			return
