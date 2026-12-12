@@ -63,7 +63,7 @@ func (s *Server) handleBillingWebhook(c *gin.Context) {
 	if !payments.VerifyWebhookSignature(config.WebhookSecret, body, signature) {
 		// Recorded, not silently dropped: a run of these is the only visible
 		// sign of either a rotated secret or somebody probing the endpoint.
-		recordRejectedWebhook(eventID, hashHex, requestClientIP(c))
+		recordRejectedWebhook(hashHex, requestClientIP(c))
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_signature"})
 		return
 	}
@@ -80,40 +80,46 @@ func (s *Server) handleBillingWebhook(c *gin.Context) {
 		eventID = "sha256:" + hashHex
 	}
 
-	event, proceed, err := claimWebhookEvent(eventID, envelope.Event, hashHex)
-	if err != nil {
-		log.Printf("[ERROR] webhook dedupe failed event=%s: %v", eventID, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "webhook_dedupe_failed"})
-		return
-	}
-	if !proceed {
-		// Already handled. 200 stops the provider retrying something that is
-		// done, which is the whole point of the ledger.
-		c.JSON(http.StatusOK, gin.H{"status": "duplicate", "event": envelope.Event})
-		return
-	}
+	status := "duplicate"
+	err = database.DB.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		event, proceed, err := claimWebhookEvent(tx, eventID, envelope.Event, hashHex)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errWebhookDedupe, err)
+		}
+		if !proceed {
+			return nil
+		}
 
-	status, detail, err := s.applyWebhookEvent(envelope)
+		var detail string
+		status, detail, err = s.applyWebhookEvent(tx, envelope)
+		if err != nil {
+			return err
+		}
+		return finishWebhookEvent(tx, event, status, detail)
+	})
 	if err != nil {
-		// Leave the row as failed so the retry is allowed to reprocess it,
-		// and answer 5xx so the provider actually sends one.
-		finishWebhookEvent(event, models.WebhookStatusFailed, err.Error())
-		log.Printf("[ERROR] webhook processing failed event=%s type=%s: %v", eventID, envelope.Event, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "webhook_processing_failed"})
+		if errors.Is(err, errWebhookDedupe) {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "webhook_dedupe_failed"}, "webhook_dedupe_failed", err)
+			return
+		}
+		// The transaction rolled back all money writes. Keep a retryable
+		// failure row if no concurrent delivery has already recorded it.
+		_ = database.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.PaymentWebhookEvent{
+			Provider: payments.ProviderRazorpay, EventID: eventID, EventType: envelope.Event,
+			PayloadHash: hashHex, Status: models.WebhookStatusFailed, Detail: "processing failed",
+		}).Error
+		fail(c, http.StatusInternalServerError, gin.H{"error": "webhook_processing_failed"}, "webhook_processing_failed", err)
 		return
 	}
-
-	finishWebhookEvent(event, status, detail)
 	c.JSON(http.StatusOK, gin.H{"status": status, "event": envelope.Event})
 }
 
-// claimWebhookEvent takes ownership of an event id, returning false when the
-// event has already been handled.
-//
-// The insert is the lock: two concurrent deliveries race on the unique index
-// and exactly one wins. A row left behind by an earlier failure is reclaimed,
-// because a failed attempt is not a completed one.
-func claimWebhookEvent(eventID, eventType, payloadHash string) (models.PaymentWebhookEvent, bool, error) {
+var errWebhookDedupe = errors.New("claim webhook event")
+
+const legacyWebhookClaimAge = 5 * time.Minute
+
+// The event row stays locked until all effects and the final status commit.
+func claimWebhookEvent(tx *gorm.DB, eventID, eventType, payloadHash string) (models.PaymentWebhookEvent, bool, error) {
 	event := models.PaymentWebhookEvent{
 		Provider:    payments.ProviderRazorpay,
 		EventID:     eventID,
@@ -121,46 +127,51 @@ func claimWebhookEvent(eventID, eventType, payloadHash string) (models.PaymentWe
 		PayloadHash: payloadHash,
 		Status:      "received",
 	}
-	err := database.DB.Create(&event).Error
-	if err == nil {
-		return event, true, nil
+	insert := tx.Clauses(clause.OnConflict{Columns: []clause.Column{
+		{Name: "provider"}, {Name: "event_id"},
+	}, DoNothing: true}).Create(&event)
+	if insert.Error != nil || insert.RowsAffected == 1 {
+		return event, insert.RowsAffected == 1, insert.Error
 	}
 
 	var existing models.PaymentWebhookEvent
-	lookupErr := database.DB.
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("provider = ? AND event_id = ?", payments.ProviderRazorpay, eventID).
-		First(&existing).Error
-	if lookupErr != nil {
-		// The insert failed for a reason other than the unique index.
-		return models.PaymentWebhookEvent{}, false, err
+		First(&existing).Error; err != nil {
+		return existing, false, err
 	}
-	if existing.Status == models.WebhookStatusFailed {
+	existing.EventType = eventType
+	existing.PayloadHash = payloadHash
+	switch existing.Status {
+	case models.WebhookStatusFailed:
 		return existing, true, nil
+	case "received":
+		if time.Since(existing.UpdatedAt) < legacyWebhookClaimAge {
+			return existing, false, errors.New("legacy webhook claim is still fresh")
+		}
+		return existing, true, nil
+	default:
+		// Older builds used the received header as the id for a rejection.
+		// A verified event must still be allowed to claim such a row.
+		return existing, existing.Status == models.WebhookStatusRejected &&
+			existing.Detail == "signature verification failed", nil
 	}
-	return existing, false, nil
 }
 
-func finishWebhookEvent(event models.PaymentWebhookEvent, status, detail string) {
-	now := time.Now().UTC()
+func finishWebhookEvent(tx *gorm.DB, event models.PaymentWebhookEvent, status, detail string) error {
 	if len(detail) > 255 {
 		detail = detail[:255]
 	}
-	if err := database.DB.Model(&models.PaymentWebhookEvent{}).
+	return tx.Model(&models.PaymentWebhookEvent{}).
 		Where("id = ?", event.ID).
 		Updates(map[string]any{
-			"status":       status,
-			"detail":       detail,
-			"processed_at": now,
-			"updated_at":   now,
-		}).Error; err != nil {
-		log.Printf("[ERROR] could not finalise webhook event %d: %v", event.ID, err)
-	}
+			"status": status, "detail": detail, "processed_at": time.Now().UTC(),
+			"event_type": event.EventType, "payload_hash": event.PayloadHash,
+		}).Error
 }
 
-func recordRejectedWebhook(eventID, payloadHash, clientIP string) {
-	if eventID == "" {
-		eventID = "unsigned:" + payloadHash
-	}
+func recordRejectedWebhook(payloadHash, clientIP string) {
+	eventID := "unsigned:" + payloadHash
 	event := models.PaymentWebhookEvent{
 		Provider:    payments.ProviderRazorpay,
 		EventID:     eventID,
@@ -177,14 +188,14 @@ func recordRejectedWebhook(eventID, payloadHash, clientIP string) {
 // applyWebhookEvent turns a verified event into ledger changes. It returns the
 // status to record, a short human detail, and an error only when the event
 // should be retried.
-func (s *Server) applyWebhookEvent(envelope payments.WebhookEnvelope) (string, string, error) {
+func (s *Server) applyWebhookEvent(tx *gorm.DB, envelope payments.WebhookEnvelope) (string, string, error) {
 	switch envelope.Event {
 	case "payment.captured", "order.paid":
-		return s.applyPaymentCaptured(envelope.Payload.Payment.Entity)
+		return s.applyPaymentCaptured(tx, envelope.Payload.Payment.Entity)
 	case "payment.failed":
-		return applyPaymentFailed(envelope.Payload.Payment.Entity)
+		return applyPaymentFailed(tx, envelope.Payload.Payment.Entity)
 	case "refund.created", "refund.processed":
-		return applyRefund(envelope.Payload.Refund.Entity)
+		return applyRefund(tx, envelope.Payload.Refund.Entity)
 	default:
 		// Razorpay lets an account subscribe to more events than this handles.
 		// An unknown event is not an error — acknowledging it stops a pointless
@@ -195,13 +206,13 @@ func (s *Server) applyWebhookEvent(envelope payments.WebhookEnvelope) (string, s
 
 // applyPaymentCaptured is the money-in path: it marks the payment captured,
 // grants the subscription period, and issues the credits that come with it.
-func (s *Server) applyPaymentCaptured(entity payments.WebhookPayment) (string, string, error) {
+func (s *Server) applyPaymentCaptured(tx *gorm.DB, entity payments.WebhookPayment) (string, string, error) {
 	if entity.OrderID == "" {
 		return models.WebhookStatusIgnored, "capture event carried no order id", nil
 	}
 
 	var payment models.Payment
-	err := database.DB.Where("provider = ? AND provider_order_id = ?", payments.ProviderRazorpay, entity.OrderID).
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("provider = ? AND provider_order_id = ?", payments.ProviderRazorpay, entity.OrderID).
 		First(&payment).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		// An order this deployment never created. Retrying will not conjure
@@ -211,7 +222,13 @@ func (s *Server) applyPaymentCaptured(entity payments.WebhookPayment) (string, s
 	if err != nil {
 		return "", "", err
 	}
+	if payment.Status == models.PaymentStatusRefunded {
+		return models.WebhookStatusIgnored, "payment already refunded", nil
+	}
 	if payment.Status == models.PaymentStatusCaptured {
+		if err := repairCapturedPaymentCredits(tx, payment); err != nil {
+			return "", "", err
+		}
 		return models.WebhookStatusIgnored, "payment already captured", nil
 	}
 
@@ -227,7 +244,7 @@ func (s *Server) applyPaymentCaptured(entity payments.WebhookPayment) (string, s
 	// a period to; the log is what lets support refund it.
 	if payment.UserID == nil {
 		now := time.Now().UTC()
-		if err := database.DB.Model(&models.Payment{}).Where("id = ?", payment.ID).Updates(map[string]any{
+		if err := tx.Model(&models.Payment{}).Where("id = ?", payment.ID).Updates(map[string]any{
 			"status":              models.PaymentStatusCaptured,
 			"provider_payment_id": entity.ID,
 			"method":              entity.Method,
@@ -242,7 +259,7 @@ func (s *Server) applyPaymentCaptured(entity payments.WebhookPayment) (string, s
 	userID := *payment.UserID
 
 	var plan models.Plan
-	if err := database.DB.First(&plan, payment.PlanID).Error; err != nil {
+	if err := tx.First(&plan, payment.PlanID).Error; err != nil {
 		return "", "", err
 	}
 
@@ -251,7 +268,7 @@ func (s *Server) applyPaymentCaptured(entity payments.WebhookPayment) (string, s
 	// The money is taken by then, so the period is granted; the log is what
 	// lets support refund the difference.
 	if payment.PromotionCode == launchOfferCode {
-		if used, err := userHasUsedLaunchOffer(userID); err != nil {
+		if used, err := userHasUsedLaunchOfferOn(tx, userID); err != nil {
 			return "", "", err
 		} else if used || isSupersededLaunchOrder(payment) {
 			log.Printf("[WARN] launch offer paid a second time order=%s user=%d superseded=%t",
@@ -259,45 +276,50 @@ func (s *Server) applyPaymentCaptured(entity payments.WebhookPayment) (string, s
 		}
 	}
 
-	now := time.Now().UTC()
-	var subscription models.UserSubscription
-	err = database.DB.Transaction(func(tx *gorm.DB) error {
-		created, err := activateSubscriptionForPayment(tx, &payment, plan, now)
-		if err != nil {
-			return err
-		}
-		subscription = created
-
-		return tx.Model(&models.Payment{}).Where("id = ?", payment.ID).Updates(map[string]any{
-			"status":              models.PaymentStatusCaptured,
-			"provider_payment_id": entity.ID,
-			"method":              entity.Method,
-			"subscription_id":     created.ID,
-			"captured_at":         now,
-			"updated_at":          now,
-		}).Error
-	})
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	subscription, err := activateSubscriptionForPayment(tx, &payment, plan, now)
 	if err != nil {
 		return "", "", err
 	}
-
-	// Credits are granted outside the activation transaction on purpose: the
-	// credit service opens transactions of its own, and its grants are keyed
-	// idempotently on (subscription, valid_from), so a retry after a failure
-	// here re-grants nothing.
-	subscription.Plan = plan
-	if err := grantCreditsForSubscription(billing.NewCreditService(database.DB), subscription, plan, now); err != nil {
+	if err := tx.Model(&models.Payment{}).Where("id = ?", payment.ID).Updates(map[string]any{
+		"status":              models.PaymentStatusCaptured,
+		"provider_payment_id": entity.ID,
+		"method":              entity.Method,
+		"subscription_id":     subscription.ID,
+		"captured_at":         now,
+		"updated_at":          now,
+	}).Error; err != nil {
 		return "", "", err
 	}
 
-	log.Printf("[INFO] payment captured order=%s user=%d plan=%s subscription=%d period=%s..%s",
-		entity.OrderID, userID, plan.Code, subscription.ID,
-		subscription.CurrentPeriodStart.Format(time.RFC3339), subscription.CurrentPeriodEnd.Format(time.RFC3339))
+	// The credit service uses a savepoint inside the caller's transaction.
+	// A failed grant must also roll back activation and the event claim.
+	subscription.Plan = plan
+	if err := grantCreditsForSubscription(billing.NewCreditService(tx), subscription, plan, now); err != nil {
+		return "", "", err
+	}
 
 	return models.WebhookStatusProcessed, "activated subscription " + fmt.Sprint(subscription.ID), nil
 }
 
-func applyPaymentFailed(entity payments.WebhookPayment) (string, string, error) {
+// Older versions could commit the pass without committing its first grant.
+// Reuse that pass and the credit ledger's period deduplication on redelivery.
+func repairCapturedPaymentCredits(tx *gorm.DB, payment models.Payment) error {
+	if payment.UserID == nil || payment.SubscriptionID == nil {
+		return nil
+	}
+	var subscription models.UserSubscription
+	if err := tx.Preload("Plan").First(&subscription, *payment.SubscriptionID).Error; err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if subscription.Status != "active" || !subscription.CurrentPeriodEnd.After(now) {
+		return nil
+	}
+	return grantCreditsForSubscription(billing.NewCreditService(tx), subscription, subscription.Plan, now)
+}
+
+func applyPaymentFailed(tx *gorm.DB, entity payments.WebhookPayment) (string, string, error) {
 	if entity.OrderID == "" {
 		return models.WebhookStatusIgnored, "failure event carried no order id", nil
 	}
@@ -313,7 +335,7 @@ func applyPaymentFailed(entity payments.WebhookPayment) (string, string, error) 
 	// Only a payment still waiting is failed. A capture that already succeeded
 	// must not be undone by a late failure event for an earlier attempt on the
 	// same order.
-	result := database.DB.Model(&models.Payment{}).
+	result := tx.Model(&models.Payment{}).
 		Where("provider = ? AND provider_order_id = ? AND status = ?",
 			payments.ProviderRazorpay, entity.OrderID, models.PaymentStatusCreated).
 		Updates(map[string]any{
@@ -338,13 +360,13 @@ func applyPaymentFailed(entity payments.WebhookPayment) (string, string, error) 
 // provider cost, the ledger is append-only by design, and driving a balance
 // negative would break every allowance check that reads it. The unspent rest
 // does go: left in place, it kept a refunded pass spendable.
-func applyRefund(entity payments.WebhookRefund) (string, string, error) {
+func applyRefund(tx *gorm.DB, entity payments.WebhookRefund) (string, string, error) {
 	if entity.PaymentID == "" {
 		return models.WebhookStatusIgnored, "refund event carried no payment id", nil
 	}
 
 	var payment models.Payment
-	err := database.DB.Where("provider = ? AND provider_payment_id = ?", payments.ProviderRazorpay, entity.PaymentID).
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("provider = ? AND provider_payment_id = ?", payments.ProviderRazorpay, entity.PaymentID).
 		First(&payment).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return models.WebhookStatusIgnored, "no local payment for refund " + entity.PaymentID, nil
@@ -363,7 +385,7 @@ func applyRefund(entity payments.WebhookRefund) (string, string, error) {
 	alreadyCounted := false
 	fullyRefunded := false
 	refunded := payment.AmountRefundedMinor
-	err = database.DB.Transaction(func(tx *gorm.DB) error {
+	err = tx.Transaction(func(tx *gorm.DB) error {
 		refund := models.PaymentRefund{
 			PaymentID:        payment.ID,
 			Provider:         payments.ProviderRazorpay,

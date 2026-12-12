@@ -8,9 +8,9 @@ import (
 
 	"gorm.io/gorm"
 
-	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 /*
@@ -45,22 +45,14 @@ const (
 // prompt the user has just answered.
 const itemizeReminderDelayDays = 2
 
-// StartCardStatementAutomation runs the draft-opening and reminder sweeps on
+// startCardStatementAutomation runs the draft-opening and reminder sweeps on
 // the same one-minute cadence as the subscription job.
-func StartCardStatementAutomation(_ *config.Config) {
-	go func() {
-		run := func() {
-			if err := syncAllCardStatements(time.Now()); err != nil {
-				log.Printf("card statement automation failed: %v", err)
-			}
+func startCardStatementAutomation(jobs *backgroundJobs) {
+	jobs.start("card_statement_automation", time.Minute, func() {
+		if err := syncAllCardStatements(time.Now()); err != nil {
+			monitoring.ReportFailure("card_statement_automation", err)
 		}
-		run()
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
-		}
-	}()
+	})
 }
 
 // syncAllCardStatements runs the sweep for every user with a credit card.

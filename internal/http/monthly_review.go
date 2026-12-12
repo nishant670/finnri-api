@@ -15,6 +15,7 @@ import (
 	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 // The monthly review is the app's only closed retention loop: one message a
@@ -83,6 +84,10 @@ type MonthlyReviewResponse struct {
 	// been sent, so the screen can be honest about whether it is showing
 	// something the user was told or something they went looking for.
 	NotifiedAt *time.Time `json:"notified_at,omitempty"`
+
+	// MoneyCheckOpen is how many money-check findings for the month are still
+	// open (B4a). Only the push uses it; the screen reads /v1/money-check.
+	MoneyCheckOpen int `json:"-"`
 }
 
 // monthlyReviewRange turns "2026-08" into the whole of that calendar month.
@@ -264,6 +269,17 @@ func monthlyReviewCopy(review MonthlyReviewResponse) (string, string) {
 	if review.BiggestChange != nil {
 		sentence += fmt.Sprintf(" Biggest change: %s.", review.BiggestChange.Category)
 	}
+	// The goals clause (B2, D7): the same one push, never a new one. Only
+	// what was logged as set aside, net of take-outs; nothing when none.
+	if review.Summary.TotalSetAside >= 1 {
+		sentence += fmt.Sprintf(" You set aside %s for your goals.", formatReviewMoney(review.Summary.TotalSetAside))
+	}
+	// The money check clause (B4a): the same one push, never its own.
+	if review.MoneyCheckOpen == 1 {
+		sentence += " Your money check found 1 thing worth a look."
+	} else if review.MoneyCheckOpen > 1 {
+		sentence += fmt.Sprintf(" Your money check found %d things worth a look.", review.MoneyCheckOpen)
+	}
 	return title, sentence
 }
 
@@ -329,33 +345,25 @@ func groupIndianDigits(digits string) string {
 	return strings.Join(parts, ",") + "," + tail
 }
 
-// StartMonthlyReviewJob emits reviews for the closed month.
+// startMonthlyReviewJob emits reviews for the closed month.
 //
 // Hourly rather than daily: a daily ticker started at 14:00 fires at 14:00, so
 // a review would land in the middle of the afternoon of whichever day the
 // process last restarted. Hourly, combined with the send window and the unique
 // index, means the review goes out within an hour of the server having a chance
 // to send it, once.
-func StartMonthlyReviewJob(cfg *config.Config) {
-	go func() {
-		location := loadLocationOrIndia("", cfg.TZDefault)
-		run := func() {
-			sent, err := runMonthlyReviewOnce(time.Now().In(location), location)
-			if err != nil {
-				log.Printf("monthly review job failed: %v", err)
-				return
-			}
-			if sent > 0 {
-				log.Printf("monthly review job sent %d reviews", sent)
-			}
+func startMonthlyReviewJob(jobs *backgroundJobs, cfg *config.Config) {
+	location := loadLocationOrIndia("", cfg.TZDefault)
+	jobs.start("monthly_review", time.Hour, func() {
+		sent, err := runMonthlyReviewOnce(time.Now().In(location), location)
+		if err != nil {
+			monitoring.ReportFailure("monthly_review", err)
+			return
 		}
-		run()
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
+		if sent > 0 {
+			log.Printf("monthly review job sent %d reviews", sent)
 		}
-	}()
+	})
 }
 
 func runMonthlyReviewOnce(now time.Time, location *time.Location) (int, error) {
@@ -399,12 +407,29 @@ func runMonthlyReviewOnce(now time.Time, location *time.Location) (int, error) {
 // resolve in the database: the second insert violates the unique index and this
 // returns false rather than sending a second notification.
 func sendMonthlyReview(userID uint, month string, dateRange dashboardRange) (bool, error) {
+	// The job revisits every user hourly for three days; skip the review's
+	// and the check's queries once the month is already claimed (the
+	// transaction below still decides races).
+	var alreadySent int64
+	if err := database.DB.Model(&models.MonthlyReview{}).
+		Where("user_id = ? AND month = ?", userID, month).Count(&alreadySent).Error; err != nil {
+		return false, err
+	}
+	if alreadySent > 0 {
+		return false, nil
+	}
 	review, err := buildMonthlyReview(userID, month, dateRange)
 	if err != nil {
 		return false, err
 	}
 	if !review.Available {
 		return false, nil
+	}
+	// A failed check drops the clause, never the review.
+	if open, err := countOpenMoneyCheckFindings(userID, month, dateRange.Start.Location(), monthlyReviewNow()); err != nil {
+		log.Printf("[WARN] money check count for monthly review user=%d month=%s: %v", userID, month, err)
+	} else {
+		review.MoneyCheckOpen = open
 	}
 
 	title, body := monthlyReviewCopy(review)
@@ -504,7 +529,7 @@ func (s *Server) getMonthlyReview(c *gin.Context) {
 
 	review, err := buildMonthlyReview(userID, month, dateRange)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_monthly_review"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_monthly_review"}, "failed_load_monthly_review", err)
 		return
 	}
 
@@ -532,12 +557,12 @@ func (s *Server) sendMonthlyReviewNow(c *gin.Context) {
 
 	dateRange, err := monthlyReviewRange(month, location)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"}, "failed_send_monthly_review", err)
 		return
 	}
 	sent, err := sendMonthlyReview(userID, month, dateRange)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_send_monthly_review"}, "failed_send_monthly_review", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"month": month, "sent": sent})

@@ -15,6 +15,7 @@ import (
 	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 // The first-week ritual (B3, finnri/docs/first-week/PLAN_2026-12-09.md):
@@ -284,7 +285,7 @@ func (s *Server) getFirstWeek(c *gin.Context) {
 	}
 	facts, err := loadFirstWeekFacts(user, now, location)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "first_week_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "first_week_failed"}, "first_week_failed", err)
 		return
 	}
 	response.Active = true
@@ -326,7 +327,7 @@ func (s *Server) updateFirstWeekSetting(c *gin.Context) {
 		return
 	}
 	if err := database.DB.Model(&models.User{}).Where("id = ?", userID).Update("first_week_off", *payload.Off).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_first_week"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_first_week"}, "failed_update_first_week", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"off": *payload.Off})
@@ -334,33 +335,25 @@ func (s *Server) updateFirstWeekSetting(c *gin.Context) {
 
 // --- the pushes ----------------------------------------------------------------
 
-// StartFirstWeekJob checks every ten minutes for first-week steps that are
+// startFirstWeekJob checks every ten minutes for first-week steps that are
 // due. Each step is claimed by a unique row before its push, so a restart or
 // an overlapping tick sends nothing twice.
-func StartFirstWeekJob(cfg *config.Config) {
+func startFirstWeekJob(jobs *backgroundJobs, cfg *config.Config) {
 	if cfg.FirstWeekSince.IsZero() {
 		log.Printf("first week: FIRST_WEEK_SINCE not set, ritual off")
 		return
 	}
-	go func() {
-		location := loadLocationOrIndia("", cfg.TZDefault)
-		run := func() {
-			sent, err := runFirstWeekOnce(cfg, time.Now(), location)
-			if err != nil {
-				log.Printf("first week job failed: %v", err)
-				return
-			}
-			if sent > 0 {
-				log.Printf("first week job sent %d pushes", sent)
-			}
+	location := loadLocationOrIndia("", cfg.TZDefault)
+	jobs.start("first_week", 10*time.Minute, func() {
+		sent, err := runFirstWeekOnce(cfg, time.Now(), location)
+		if err != nil {
+			monitoring.ReportFailure("first_week", err)
+			return
 		}
-		run()
-		ticker := time.NewTicker(10 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
+		if sent > 0 {
+			log.Printf("first week job sent %d pushes", sent)
 		}
-	}()
+	})
 }
 
 func firstWeekStepFor(day int) string {

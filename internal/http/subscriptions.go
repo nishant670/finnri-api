@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,7 +46,7 @@ func (s *Server) createSubscription(c *gin.Context) {
 	}
 	if input.AccountID != nil {
 		if ok, err := userOwnsAccount(userID, *input.AccountID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"account_id": "must belong to the current user"}})
@@ -80,6 +81,9 @@ func (s *Server) createSubscription(c *gin.Context) {
 
 	subscription := models.Subscription{UserID: userID}
 	input.apply(&subscription)
+	if respondSubscriptionGoalProblem(c, userID, subscription) {
+		return
+	}
 	if idempotencyKey != "" {
 		subscription.IdempotencyKey = &idempotencyKey
 	}
@@ -99,7 +103,7 @@ func (s *Server) createSubscription(c *gin.Context) {
 		if idempotencyKey != "" && respondWithReplayedSubscription(c, userID, idempotencyKey) {
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_subscription"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_subscription"}, "failed_create_subscription", err)
 		return
 	}
 	if loggedEntry != nil {
@@ -121,7 +125,7 @@ func respondWithReplayedSubscription(c *gin.Context, userID uint, idempotencyKey
 		First(&existing).Error
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "idempotency_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "idempotency_lookup_failed"}, "idempotency_lookup_failed", err)
 			return true
 		}
 		return false
@@ -148,7 +152,7 @@ func (s *Server) listSubscriptions(c *gin.Context) {
 
 	var subscriptions []models.Subscription
 	if err := query.Order("next_due_date asc, name asc").Find(&subscriptions).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_subscriptions"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_subscriptions"}, "failed_list_subscriptions", err)
 		return
 	}
 	c.JSON(http.StatusOK, buildSubscriptionResponses(subscriptions, time.Now()))
@@ -179,7 +183,7 @@ func (s *Server) updateSubscription(c *gin.Context) {
 	}
 	if input.AccountID != nil {
 		if ok, err := userOwnsAccount(userID, *input.AccountID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"account_id": "must belong to the current user"}})
@@ -188,8 +192,15 @@ func (s *Server) updateSubscription(c *gin.Context) {
 	}
 
 	input.apply(&subscription)
+	if !input.GoalID.Set && subscription.GoalID != nil && subscription.Kind != recurringKindInvestment {
+		// No longer an investment: it stops counting towards the goal.
+		subscription.GoalID = nil
+	}
+	if respondSubscriptionGoalProblem(c, userID, subscription) {
+		return
+	}
 	if err := database.DB.Save(&subscription).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_subscription"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_subscription"}, "failed_update_subscription", err)
 		return
 	}
 	_ = database.DB.Preload("Account").First(&subscription, subscription.ID).Error
@@ -226,7 +237,7 @@ func (s *Server) deleteSubscription(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_subscription"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_subscription"}, "failed_delete_subscription", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "subscription deleted"})
@@ -261,7 +272,7 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 	}
 	if input.AccountID != nil {
 		if ok, err := userOwnsAccount(userID, *input.AccountID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "account_lookup_failed"}, "account_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"account_id": "must belong to the current user"}})
@@ -304,6 +315,11 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 	// too — from the account the user names for this payment, else the item's
 	// own — and filed against the due date it settled, so autopay cannot add
 	// that date again.
+	// An investment paid without writing a transaction is still money put in.
+	if !input.LogTransaction && subscription.Kind == recurringKindInvestment {
+		subscription.UnloggedPaid += subscription.Amount
+		subscription.UnloggedPayments++
+	}
 	var loggedEntry *models.Entry
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if input.LogTransaction {
@@ -323,7 +339,7 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 		}
 		return tx.Omit("Account").Save(&subscription).Error
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_mark_subscription_paid"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_mark_subscription_paid"}, "failed_mark_subscription_paid", err)
 		return
 	}
 	if loggedEntry != nil {
@@ -351,7 +367,7 @@ func (s *Server) createSubscriptionReminders(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 	created, err := syncSubscriptionReminders(userID, time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_subscription_reminders"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_subscription_reminders"}, "failed_create_subscription_reminders", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"created": created})
@@ -550,6 +566,11 @@ var nseMutualFundHolidays = map[string]bool{
 }
 
 func buildSubscriptionResponses(subscriptions []models.Subscription, now time.Time) []subscriptionResponse {
+	// Investments and loans read their confirmed payments; one query for all.
+	// A failure leaves the figures they cannot back off, not the list.
+	if err := loadConfirmedPayments(database.DB, subscriptions); err != nil {
+		log.Printf("load confirmed recurring payments: %v", err)
+	}
 	responses := make([]subscriptionResponse, 0, len(subscriptions))
 	for _, subscription := range subscriptions {
 		responses = append(responses, buildSubscriptionResponse(subscription, now))
@@ -558,6 +579,13 @@ func buildSubscriptionResponses(subscriptions []models.Subscription, now time.Ti
 }
 
 func buildSubscriptionResponse(subscription models.Subscription, now time.Time) subscriptionResponse {
+	if subscription.ConfirmedPayments == nil {
+		one := []models.Subscription{subscription}
+		if err := loadConfirmedPayments(database.DB, one); err != nil {
+			log.Printf("load confirmed recurring payments: %v", err)
+		}
+		subscription = one[0]
+	}
 	daysUntilDue := 0
 	dueState := "unknown"
 	if dueDate, err := parseAPIDate(subscription.NextDueDate); err == nil {
@@ -581,4 +609,29 @@ func buildSubscriptionResponse(subscription models.Subscription, now time.Time) 
 
 func truncateDate(value time.Time) time.Time {
 	return time.Date(value.Year(), value.Month(), value.Day(), 0, 0, 0, 0, value.Location())
+}
+
+// respondSubscriptionGoalProblem answers 422 when a recurring item links to a
+// goal it cannot: only an investment counts towards a goal, and only the
+// user's own goal.
+func respondSubscriptionGoalProblem(c *gin.Context, userID uint, subscription models.Subscription) bool {
+	if subscription.GoalID == nil {
+		return false
+	}
+	message := ""
+	if subscription.Kind != recurringKindInvestment {
+		message = "can be set only on an investment"
+	} else {
+		problem, err := goalOwnershipProblem(userID, *subscription.GoalID)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "goal_lookup_failed"}, "goal_lookup_failed", err)
+			return true
+		}
+		message = problem
+	}
+	if message == "" {
+		return false
+	}
+	c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"goal_id": message}})
+	return true
 }

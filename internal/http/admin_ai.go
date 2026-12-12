@@ -32,7 +32,7 @@ func (s *Server) getAIMetricsTimeseries(c *gin.Context) {
 	}
 	var events []models.AIUsageEvent
 	if err := database.DB.Where("started_at >= ? AND started_at < ?", start, end).Order("started_at ASC").Find(&events).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_ai_timeseries"})
+		fail(c, 500, gin.H{"error": "failed_load_ai_timeseries"}, "failed_load_ai_timeseries", err)
 		return
 	}
 	points := map[string]*adminAITimeseriesPoint{}
@@ -109,12 +109,12 @@ func (s *Server) listAIUsageForAdmin(c *gin.Context, userID string) {
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_count_ai_usage"})
+		fail(c, 500, gin.H{"error": "failed_count_ai_usage"}, "failed_count_ai_usage", err)
 		return
 	}
 	var events []models.AIUsageEvent
 	if err := query.Order("started_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&events).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_ai_usage"})
+		fail(c, 500, gin.H{"error": "failed_list_ai_usage"}, "failed_list_ai_usage", err)
 		return
 	}
 	c.JSON(200, gin.H{"events": events, "page": page, "page_size": pageSize, "total": total})
@@ -133,7 +133,7 @@ func (s *Server) listAdminAILimitEvents(c *gin.Context) {
 	_ = query.Count(&total).Error
 	var rows []models.AIUsageLimitEvent
 	if err := query.Order("created_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_limit_events"})
+		fail(c, 500, gin.H{"error": "failed_list_limit_events"}, "failed_list_limit_events", err)
 		return
 	}
 	c.JSON(200, gin.H{"events": rows, "page": page, "page_size": pageSize, "total": total})
@@ -143,7 +143,7 @@ func (s *Server) getAdminCreditsSummary(c *gin.Context) {
 	now := time.Now().UTC()
 	var grants []models.CreditGrant
 	if err := database.DB.Find(&grants).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_credit_summary"})
+		fail(c, 500, gin.H{"error": "failed_load_credit_summary"}, "failed_load_credit_summary", err)
 		return
 	}
 	type sourceSummary struct {
@@ -189,7 +189,7 @@ func (s *Server) listAdminCreditLedger(c *gin.Context) {
 	_ = query.Count(&total).Error
 	var rows []models.CreditLedger
 	if err := query.Order("created_at DESC").Limit(pageSize).Offset((page - 1) * pageSize).Find(&rows).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_credit_ledger"})
+		fail(c, 500, gin.H{"error": "failed_list_credit_ledger"}, "failed_list_credit_ledger", err)
 		return
 	}
 	c.JSON(200, gin.H{"ledger": rows, "page": page, "page_size": pageSize, "total": total})

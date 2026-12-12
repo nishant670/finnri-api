@@ -63,7 +63,7 @@ func (s *Server) listMerchantSuggestions(c *gin.Context) {
 		Order("date DESC, created_at DESC").
 		Limit(merchantSuggestionScanLimit).
 		Find(&entries).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_merchant_suggestions"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_merchant_suggestions"}, "failed_load_merchant_suggestions", err)
 		return
 	}
 

@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"finnri/internal/billing"
-	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -33,26 +33,18 @@ const (
 // local server.
 var expoPushURL = "https://exp.host/--/api/v2/push/send"
 
-func StartSubscriptionAutomation(_ *config.Config) {
-	go func() {
-		run := func() {
-			if _, err := syncAllSubscriptionAutomation(time.Now()); err != nil {
-				log.Printf("subscription automation sync failed: %v", err)
-			}
-			if _, err := syncPaidSubscriptionCreditTranches(time.Now().UTC()); err != nil {
-				log.Printf("paid subscription credit tranche sync failed: %v", err)
-			}
-			if _, err := billing.NewCreditService(database.DB).ExpireCredits(); err != nil {
-				log.Printf("credit expiry sync failed: %v", err)
-			}
+func startSubscriptionAutomation(jobs *backgroundJobs) {
+	jobs.start("subscription_automation", time.Minute, func() {
+		if _, err := syncAllSubscriptionAutomation(time.Now()); err != nil {
+			monitoring.ReportFailure("subscription_automation", err)
 		}
-		run()
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
+		if _, err := syncPaidSubscriptionCreditTranches(time.Now().UTC()); err != nil {
+			monitoring.ReportFailure("subscription_credit_tranches", err)
 		}
-	}()
+		if _, err := billing.NewCreditService(database.DB).ExpireCredits(); err != nil {
+			monitoring.ReportFailure("subscription_credit_expiry", err)
+		}
+	})
 }
 
 func syncPaidSubscriptionCreditTranches(now time.Time) (int, error) {
@@ -234,7 +226,19 @@ func newSubscriptionEntry(subscription models.Subscription, due string) models.E
 		Category: category, Merchant: subscription.Merchant, PurposeType: purpose, Tag: tag,
 		Tags: tags, Notes: subscription.Notes, Date: due,
 		Time: "9:00 AM", IdempotencyKey: &idempotencyKey,
+		// An investment linked to a goal counts each instalment towards it.
+		GoalID: occurrenceGoalID(subscription, entryType, purpose, tag),
 	}
+}
+
+// occurrenceGoalID is the goal an instalment counts towards: the item's own,
+// when the entry it writes is one a goal can hold.
+func occurrenceGoalID(subscription models.Subscription, entryType, purpose, tag string) *uint {
+	if subscription.GoalID == nil || !entryFitsGoal(entryType, purpose, tag) {
+		return nil
+	}
+	goalID := *subscription.GoalID
+	return &goalID
 }
 
 // logSubscriptionPayment records a payment the user says is already made: a
@@ -357,12 +361,12 @@ func (s *Server) syncSubscriptionAutomationNow(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 	created, err := syncSubscriptionAutomation(userID, time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_sync_subscription_automation"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_sync_subscription_automation"}, "failed_sync_subscription_automation", err)
 		return
 	}
 	reminders, err := syncSubscriptionReminders(userID, time.Now())
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_subscription_reminders"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_subscription_reminders"}, "failed_create_subscription_reminders", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"created": len(created), "reminders_created": reminders})
@@ -381,7 +385,7 @@ func (s *Server) listSubscriptionOccurrences(c *gin.Context) {
 	}
 	var occurrences []models.SubscriptionOccurrence
 	if err := query.Order("created_at desc").Find(&occurrences).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_subscription_occurrences"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_subscription_occurrences"}, "failed_list_subscription_occurrences", err)
 		return
 	}
 	c.JSON(http.StatusOK, occurrences)
@@ -418,7 +422,7 @@ func (s *Server) updateSubscriptionOccurrenceStatus(c *gin.Context, status strin
 			Where("id = ? OR action_url = ?", occurrenceNotificationID(occurrence), fmt.Sprintf("/subscription-occurrences/%d", occurrence.ID)).
 			Updates(map[string]any{"resolved_at": now, "read_at": gorm.Expr("COALESCE(read_at, ?)", now)}).Error
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_subscription_occurrence"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_subscription_occurrence"}, "failed_update_subscription_occurrence", err)
 		return
 	}
 	occurrence.Status = status

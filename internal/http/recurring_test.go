@@ -113,14 +113,72 @@ func TestMonthlyEquivalentAcrossIntervals(t *testing.T) {
 	}
 }
 
-func TestInvestmentCountsWhatHasGoneInSinceItStarted(t *testing.T) {
+// The gap this closes (audit I1): "invested so far" was the amount times the
+// scheduled dates since the start, so a skipped month, a changed amount and
+// everything paid before Finnri were all wrong. It now counts what was really
+// confirmed, plus the figure the user gave for before.
+func TestInvestmentCountsConfirmedPaymentsNotScheduledDates(t *testing.T) {
 	sip := models.Subscription{
 		Kind: recurringKindInvestment, Amount: rupees(5000), BillingInterval: subscriptionIntervalMonthly,
 		StartDate: "2026-01-10", LastChargedDate: "2026-10-10",
 	}
-	schedule := computeRecurringSchedule(sip, mustDate(t, "2026-10-20"))
-	if schedule.InvestedSoFar == nil || *schedule.InvestedSoFar != rupees(50000) {
-		t.Fatalf("Jan–Oct is 10 instalments of ₹5,000: %v", schedule.InvestedSoFar)
+	today := mustDate(t, "2026-10-20")
+	// Nothing confirmed and nothing given: no figure, not ₹50,000.
+	none := computeRecurringSchedule(sip, today)
+	if none.InvestedSoFar != nil || none.PaymentsScheduled != 10 || none.PaymentsConfirmed != 0 {
+		t.Fatalf("with nothing confirmed: %+v", none)
+	}
+
+	// Seven of the ten confirmed, one of them after a step-up to ₹6,000,
+	// and ₹1,20,000 already in before tracking started on 2026-03-31.
+	sip.InvestedBefore = rupees(120000)
+	sip.InvestedBeforeOn = "2026-03-31"
+	for _, due := range []string{"2026-02-10", "2026-03-10", "2026-04-10", "2026-05-10", "2026-07-10", "2026-08-10"} {
+		sip.ConfirmedPayments = append(sip.ConfirmedPayments, models.ConfirmedPayment{DueDate: due, Amount: rupees(5000)})
+	}
+	sip.ConfirmedPayments = append(sip.ConfirmedPayments, models.ConfirmedPayment{DueDate: "2026-10-10", Amount: rupees(6000)})
+	got := computeRecurringSchedule(sip, today)
+	// Feb and Mar are inside the ₹1,20,000; Apr, May, Jul, Aug at ₹5,000 and
+	// Oct at ₹6,000 come on top.
+	if got.InvestedSoFar == nil || *got.InvestedSoFar != rupees(120000+4*5000+6000) {
+		t.Fatalf("invested so far = %v", got.InvestedSoFar)
+	}
+	if got.PaymentsConfirmed != 7 || got.PaymentsScheduled != 10 {
+		t.Fatalf("paid %d of %d", got.PaymentsConfirmed, got.PaymentsScheduled)
+	}
+}
+
+// Audit N1: start a loan from what the lender's app shows today. The figure
+// rolls forward with each EMI confirmed after that day.
+func TestLoanOutstandingStartsFromWhatTheLenderShows(t *testing.T) {
+	outstanding := rupees(400000)
+	loan := models.Subscription{
+		Kind: recurringKindLoan, Amount: rupees(12000), BillingInterval: subscriptionIntervalMonthly,
+		NextDueDate: "2027-01-05", TotalInstalments: 48, InstalmentsPaid: 8,
+		// The figure was typed when 6 EMIs were counted; 2 have been since.
+		OutstandingPaidBase: 6,
+		Principal:           rupees(500000), AnnualRatePct: 12,
+		OutstandingAmount: &outstanding, OutstandingOn: "2026-11-01",
+		ConfirmedPayments: []models.ConfirmedPayment{
+			{DueDate: "2026-10-05", Amount: rupees(12000)}, // before the figure: already in it
+			{DueDate: "2026-11-05", Amount: rupees(12000)},
+			{DueDate: "2026-12-05", Amount: rupees(12000)},
+		},
+	}
+	got := computeRecurringSchedule(loan, mustDate(t, "2026-12-11"))
+	want := outstandingPrincipal(rupees(400000), 12, rupees(12000), 2)
+	if got.OutstandingPrincipal == nil || *got.OutstandingPrincipal != want || got.OutstandingSource != "entered" {
+		t.Fatalf("outstanding = %v (%s), want %v", got.OutstandingPrincipal, got.OutstandingSource, want)
+	}
+	if got.TotalInterest == nil || *got.TotalInterest != rupees(12000*48-500000) {
+		t.Fatalf("total interest = %v", got.TotalInterest)
+	}
+
+	// Without the lender's figure it is worked out as before.
+	loan.OutstandingAmount = nil
+	worked := computeRecurringSchedule(loan, mustDate(t, "2026-12-11"))
+	if worked.OutstandingSource != "worked_out" || *worked.OutstandingPrincipal != outstandingPrincipal(rupees(500000), 12, rupees(12000), 8) {
+		t.Fatalf("worked out = %+v", worked)
 	}
 }
 

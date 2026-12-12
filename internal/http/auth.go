@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"finnri/internal/billing"
 	"finnri/internal/config"
@@ -89,7 +90,7 @@ func (s *Server) authLogout(c *gin.Context) {
 		Where("id = ? AND revoked_at IS NULL", sessionID).
 		Update("revoked_at", now)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_revoke_session"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_revoke_session"}, "failed_revoke_session", nil)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "signed_out"})
@@ -102,7 +103,7 @@ func (s *Server) authRevokeAllSessions(c *gin.Context) {
 		Where("user_id = ? AND revoked_at IS NULL", userID).
 		Update("revoked_at", now)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_revoke_sessions"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_revoke_sessions"}, "failed_revoke_sessions", nil)
 		return
 	}
 	// Those phones are signed out and can't unregister themselves, and nothing
@@ -344,33 +345,46 @@ func clearExpiredLoginLock(user *models.User, now time.Time) error {
 	if user.LoginLockedUntil == nil || user.LoginLockedUntil.After(now) {
 		return nil
 	}
-	return resetLoginLock(user)
+	// A request holding a stale copy must not erase failures recorded after
+	// another request cleared the expired lock.
+	cleared := database.DB.Model(&models.User{}).
+		Where("id = ? AND login_locked_until <= ?", user.ID, now).
+		Updates(map[string]interface{}{"failed_login_attempts": 0, "login_locked_until": nil})
+	if cleared.Error != nil {
+		return cleared.Error
+	}
+	if cleared.RowsAffected == 1 {
+		user.FailedLoginAttempts = 0
+		user.LoginLockedUntil = nil
+		return nil
+	}
+	return database.DB.Select("failed_login_attempts", "login_locked_until").First(user, user.ID).Error
 }
 
 func recordFailedLoginAttempt(user *models.User, now time.Time) (int, *time.Time, error) {
-	attempts := user.FailedLoginAttempts + 1
-	updates := map[string]interface{}{
-		"failed_login_attempts": attempts,
+	var result models.User
+	lockUntil := now.Add(loginLockDuration)
+	update := database.DB.Model(&result).Where("id = ?", user.ID).
+		Clauses(clause.Returning{Columns: []clause.Column{
+			{Name: "failed_login_attempts"},
+			{Name: "login_locked_until"},
+		}}).
+		Updates(map[string]interface{}{
+			"failed_login_attempts": gorm.Expr("failed_login_attempts + 1"),
+			"login_locked_until": gorm.Expr(`CASE
+				WHEN failed_login_attempts + 1 >= ? AND
+					(login_locked_until IS NULL OR login_locked_until < ?) THEN ?
+				ELSE login_locked_until END`, maxPINAttempts, lockUntil, lockUntil),
+		})
+	if update.Error != nil {
+		return 0, nil, update.Error
 	}
-
-	var lockedUntil *time.Time
-	if attempts >= maxPINAttempts {
-		lockUntil := now.Add(loginLockDuration)
-		lockedUntil = &lockUntil
-		updates["login_locked_until"] = lockedUntil
+	if update.RowsAffected != 1 {
+		return 0, nil, gorm.ErrRecordNotFound
 	}
-
-	if err := database.DB.Model(user).Updates(updates).Error; err != nil {
-		return 0, nil, err
-	}
-
-	user.FailedLoginAttempts = attempts
-	user.LoginLockedUntil = lockedUntil
-	remaining := maxPINAttempts - attempts
-	if remaining < 0 {
-		remaining = 0
-	}
-	return remaining, lockedUntil, nil
+	user.FailedLoginAttempts = result.FailedLoginAttempts
+	user.LoginLockedUntil = result.LoginLockedUntil
+	return max(0, maxPINAttempts-result.FailedLoginAttempts), result.LoginLockedUntil, nil
 }
 
 // POST /v1/auth/guest
@@ -513,7 +527,7 @@ func (s *Server) authGuest(c *gin.Context) {
 			// and secret; the loser finds the row the winner just wrote.
 			user, found, err = s.resolveGuest(deviceID, secretHash)
 			if err == nil && !found {
-				c.JSON(500, gin.H{"error": "failed_create_guest"})
+				fail(c, 500, gin.H{"error": "failed_create_guest"}, "failed_create_guest", createErr)
 				return
 			}
 		}
@@ -526,23 +540,23 @@ func (s *Server) authGuest(c *gin.Context) {
 		c.JSON(http.StatusUpgradeRequired, gin.H{"error": "guest_secret_required"})
 		return
 	case err != nil:
-		c.JSON(500, gin.H{"error": "failed_lookup_guest"})
+		fail(c, 500, gin.H{"error": "failed_lookup_guest"}, "failed_lookup_guest", nil)
 		return
 	}
 
 	if err := ensureDefaultCashAccount(user.ID); err != nil {
-		c.JSON(500, gin.H{"error": "failed_ensure_default_account"})
+		fail(c, 500, gin.H{"error": "failed_ensure_default_account"}, "failed_ensure_default_account", err)
 		return
 	}
 	if _, _, err := billing.NewCreditService(database.DB).EnsureGuestTrialGrant(deviceID, requestClientIP(c)); err != nil {
-		c.JSON(500, gin.H{"error": "failed_ensure_guest_credits"})
+		fail(c, 500, gin.H{"error": "failed_ensure_guest_credits"}, "failed_ensure_guest_credits", err)
 		return
 	}
 
 	user.HasPin = user.PinHash != ""
 	response, err := s.authResponse(&user)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_create_session"})
+		fail(c, 500, gin.H{"error": "failed_create_session"}, "failed_create_session", err)
 		return
 	}
 	c.JSON(200, response)
@@ -641,7 +655,7 @@ func (s *Server) authIdentify(c *gin.Context) {
 		c.JSON(200, gin.H{"exists": false})
 		return
 	} else if err != nil {
-		c.JSON(500, gin.H{"error": "db_error"})
+		fail(c, 500, gin.H{"error": "db_error"}, "db_error", err)
 		return
 	}
 
@@ -719,14 +733,14 @@ func (s *Server) authOtpSend(c *gin.Context) {
 	if !s.cfg.OTPDebugResponse || !validOTPCode(otp) {
 		generatedOTP, err := generateOTPCode()
 		if err != nil {
-			c.JSON(500, gin.H{"error": "otp_generation_failed"})
+			fail(c, 500, gin.H{"error": "otp_generation_failed"}, "otp_generation_failed", err)
 			return
 		}
 		otp = generatedOTP
 	}
 	otpHash, err := hashOTP(otp)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "otp_hash_failed"})
+		fail(c, 500, gin.H{"error": "otp_hash_failed"}, "otp_hash_failed", err)
 		return
 	}
 
@@ -738,7 +752,7 @@ func (s *Server) authOtpSend(c *gin.Context) {
 		OTPExpiresAt:   expiresAt,
 	}
 	if err := database.DB.Create(&verification).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_create_otp"})
+		fail(c, 500, gin.H{"error": "failed_create_otp"}, "failed_create_otp", err)
 		return
 	}
 
@@ -860,7 +874,7 @@ func (s *Server) authOtpVerify(c *gin.Context) {
 	verification.ClaimTokenHash = &claimTokenHash
 	verification.ClaimExpiresAt = &claimExpiresAt
 	if err := database.DB.Save(&verification).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_create_claim"})
+		fail(c, 500, gin.H{"error": "failed_create_claim"}, "failed_create_claim", err)
 		return
 	}
 
@@ -895,7 +909,7 @@ func (s *Server) authRegister(c *gin.Context) {
 			c.JSON(400, gin.H{"error": "weak_pin"})
 			return
 		}
-		c.JSON(500, gin.H{"error": "encryption_failed"})
+		fail(c, 500, gin.H{"error": "encryption_failed"}, "encryption_failed", err)
 		return
 	}
 
@@ -1017,7 +1031,7 @@ func (s *Server) authRegister(c *gin.Context) {
 			c.JSON(401, gin.H{"error": "invalid_claim_token"})
 			return
 		}
-		c.JSON(500, gin.H{"error": "failed_register_user"})
+		fail(c, 500, gin.H{"error": "failed_register_user"}, "failed_register_user", err)
 		return
 	}
 
@@ -1027,7 +1041,7 @@ func (s *Server) authRegister(c *gin.Context) {
 	user.HasPin = user.PinHash != ""
 	response, err := s.authResponse(&user)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_create_session"})
+		fail(c, 500, gin.H{"error": "failed_create_session"}, "failed_create_session", err)
 		return
 	}
 	c.JSON(201, response)
@@ -1186,23 +1200,23 @@ func (s *Server) authGoogle(c *gin.Context) {
 			c.JSON(409, gin.H{"error": "email_linked_to_different_google_account"})
 			return
 		}
-		c.JSON(500, gin.H{"error": "google_login_failed"})
+		fail(c, 500, gin.H{"error": "google_login_failed"}, "google_login_failed", err)
 		return
 	}
 
 	if err := ensureDefaultCashAccount(user.ID); err != nil {
-		c.JSON(500, gin.H{"error": "failed_ensure_default_account"})
+		fail(c, 500, gin.H{"error": "failed_ensure_default_account"}, "failed_ensure_default_account", err)
 		return
 	}
 	if _, _, err := billing.NewCreditService(database.DB).EnsureLoggedInFreeTrialGrant(user.ID); err != nil {
-		c.JSON(500, gin.H{"error": "failed_ensure_trial_credits"})
+		fail(c, 500, gin.H{"error": "failed_ensure_trial_credits"}, "failed_ensure_trial_credits", err)
 		return
 	}
 
 	user.HasPin = user.PinHash != ""
 	response, err := s.authResponse(&user)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_create_session"})
+		fail(c, 500, gin.H{"error": "failed_create_session"}, "failed_create_session", err)
 		return
 	}
 	c.JSON(200, response)
@@ -1236,7 +1250,7 @@ func (s *Server) authPinReset(c *gin.Context) {
 			c.JSON(400, gin.H{"error": "weak_pin"})
 			return
 		}
-		c.JSON(500, gin.H{"error": "encryption_failed"})
+		fail(c, 500, gin.H{"error": "encryption_failed"}, "encryption_failed", err)
 		return
 	}
 
@@ -1268,18 +1282,18 @@ func (s *Server) authPinReset(c *gin.Context) {
 	}
 
 	if err := database.DB.Model(&user).Updates(updates).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_reset_pin"})
+		fail(c, 500, gin.H{"error": "failed_reset_pin"}, "failed_reset_pin", err)
 		return
 	}
 	if err := database.DB.First(&user, user.ID).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_user"})
+		fail(c, 500, gin.H{"error": "failed_load_user"}, "failed_load_user", err)
 		return
 	}
 
 	user.HasPin = user.PinHash != ""
 	response, err := s.authResponse(&user)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_create_session"})
+		fail(c, 500, gin.H{"error": "failed_create_session"}, "failed_create_session", err)
 		return
 	}
 	c.JSON(200, response)
@@ -1313,7 +1327,7 @@ func (s *Server) authLogin(c *gin.Context) {
 
 	now := time.Now().UTC()
 	if err := clearExpiredLoginLock(&user, now); err != nil {
-		c.JSON(500, gin.H{"error": "failed_update_login_lock"})
+		fail(c, 500, gin.H{"error": "failed_update_login_lock"}, "failed_update_login_lock", err)
 		return
 	}
 	if user.LoginLockedUntil != nil && user.LoginLockedUntil.After(now) {
@@ -1327,7 +1341,7 @@ func (s *Server) authLogin(c *gin.Context) {
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PinHash), []byte(input.PIN)); err != nil {
 		attemptsRemaining, lockedUntil, updateErr := recordFailedLoginAttempt(&user, now)
 		if updateErr != nil {
-			c.JSON(500, gin.H{"error": "failed_update_login_attempts"})
+			fail(c, 500, gin.H{"error": "failed_update_login_attempts"}, "failed_update_login_attempts", updateErr)
 			return
 		}
 		if lockedUntil != nil {
@@ -1358,7 +1372,7 @@ func (s *Server) authLogin(c *gin.Context) {
 	}
 	if user.FailedLoginAttempts != 0 || user.LoginLockedUntil != nil {
 		if err := resetLoginLock(&user); err != nil {
-			c.JSON(500, gin.H{"error": "failed_update_login_lock"})
+			fail(c, 500, gin.H{"error": "failed_update_login_lock"}, "failed_update_login_lock", err)
 			return
 		}
 	}
@@ -1366,7 +1380,7 @@ func (s *Server) authLogin(c *gin.Context) {
 	user.HasPin = user.PinHash != ""
 	response, err := s.authResponse(&user)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_create_session"})
+		fail(c, 500, gin.H{"error": "failed_create_session"}, "failed_create_session", err)
 		return
 	}
 	c.JSON(200, response)

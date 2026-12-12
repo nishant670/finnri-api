@@ -114,6 +114,15 @@ func buildFilteredEntriesQuery(
 		}
 	}
 
+	if goalID := strings.TrimSpace(get("goal_id")); goalID != "" {
+		parsed, err := strconv.ParseUint(goalID, 10, 32)
+		if err != nil || parsed == 0 {
+			fields["goal_id"] = "must be a positive integer"
+		} else {
+			query = query.Where("entries.goal_id = ?", parsed)
+		}
+	}
+
 	var minAmount, maxAmount *models.Money
 	if minStr := get("min_amount"); minStr != "" {
 		min, err := models.ParseMoney(minStr)

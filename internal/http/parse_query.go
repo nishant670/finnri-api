@@ -527,8 +527,9 @@ func answerLedgerQuestion(userID uint, question ledgerQuestion) (ledgerAnswer, e
 		return unsupportedLedgerAnswer(question), nil
 	}
 	// An answer is about the user's own money: a friend's EMI on their card
-	// is in the list the answer opens, but never in the number.
-	query = ownSpendingOnly(query)
+	// is in the list the answer opens, but never in the number; nor is money
+	// set aside for a goal.
+	query = ownSpendingForAnswers(query)
 
 	summary, err := loadTransactionReportSummary(query)
 	if err != nil {
@@ -841,7 +842,7 @@ func (s *Server) answerParsedQuestion(c *gin.Context, request answeredQuestionRe
 			TotalTokens:      questionTotal,
 		})
 		log.Printf("question lookup error: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "question_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "question_lookup_failed"}, "question_lookup_failed", err)
 		return
 	}
 
@@ -859,7 +860,7 @@ func (s *Server) answerParsedQuestion(c *gin.Context, request answeredQuestionRe
 		request.reported,
 	)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return
 	}
 

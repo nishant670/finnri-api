@@ -100,7 +100,7 @@ func (s *Server) getTransactionSummaryReport(c *gin.Context) {
 
 	report, err := buildTransactionSummaryReport(query)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_transaction_report"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_transaction_report"}, "failed_load_transaction_report", err)
 		return
 	}
 	c.JSON(http.StatusOK, report)
@@ -114,6 +114,18 @@ func (s *Server) getTransactionSummaryReport(c *gin.Context) {
 // so no total anywhere calls it the user's spending. See notForFriendClause.
 func ownSpendingOnly(query *gorm.DB) *gorm.DB {
 	return query.Session(&gorm.Session{}).Where(notForFriendEntriesClause)
+}
+
+// notSavingsEntriesClause is notSavingsClause for queries that qualify the
+// table, without the leading AND.
+const notSavingsEntriesClause = "COALESCE(entries.purpose_type, '') <> '" + savingsPurposeType + "'"
+
+// ownSpendingForAnswers is what an Ask Finnri total is worked out over: the
+// user's own money, without set-asides and take-outs, so "how much did I
+// spend" never counts ₹25,000 put aside for a goal. The transaction report
+// keeps them, because it totals whatever list the user filtered to.
+func ownSpendingForAnswers(query *gorm.DB) *gorm.DB {
+	return ownSpendingOnly(query).Where(notSavingsEntriesClause)
 }
 
 func buildTransactionSummaryReport(query *gorm.DB) (TransactionReportResponse, error) {

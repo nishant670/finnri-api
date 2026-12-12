@@ -118,6 +118,11 @@ type splitSettlementInput struct {
 	Notes     string       `json:"notes"`
 	// Optional so that app builds which do not ask can still record one.
 	PaymentMode string `json:"payment_mode"`
+	// Optional: ask before saving a one-on-one payment the other person seems
+	// to have recorded already (409 possible_duplicate_settlement). Builds that
+	// do not send it save exactly as before; the app sends false to save one
+	// the person has said is a different payment.
+	DuplicateCheck bool `json:"duplicate_check"`
 }
 
 type splitBalance struct {
@@ -271,7 +276,7 @@ func (s *Server) createSplitFriend(c *gin.Context) {
 
 	friend := input.toModel(userID)
 	if err := database.DB.Create(&friend).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_friend"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_friend"}, "failed_create_split_friend", err)
 		return
 	}
 	friend.ShowUPIID()
@@ -282,6 +287,17 @@ func (s *Server) getSplitGroupInvite(c *gin.Context) {
 	invite, group, owner, ok := loadActiveSplitGroupInvite(c)
 	if !ok {
 		return
+	}
+
+	// Keep the roster names and the existing response shape for released
+	// clients. Private friend fields are only needed on the accept path.
+	for index := range group.Members {
+		friend := &group.Members[index].Friend
+		friend.Email = ""
+		friend.Phone = ""
+		friend.PhoneNormalized = ""
+		friend.LinkedUserID = nil
+		friend.OwnerUPIID = ""
 	}
 
 	c.JSON(http.StatusOK, splitGroupInviteDetailsResponse{
@@ -414,7 +430,7 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		// Expenses the owner recorded as "split with everyone" take them in.
 		return resplitGroupSharedBills(tx, group.ID)
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_accept_split_group_invite"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_accept_split_group_invite"}, "failed_accept_split_group_invite", err)
 		return
 	}
 	// Taking the new member in can have given them shares past the limit.
@@ -589,7 +605,7 @@ func (s *Server) createSplitGroupInvite(c *gin.Context) {
 
 	invite, err := getOrCreateActiveSplitGroupInvite(database.DB, userID, group.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_invite"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_invite"}, "failed_create_split_group_invite", err)
 		return
 	}
 	url := splitInviteURL(webBaseURL, invite.Token)
@@ -670,7 +686,7 @@ func (s *Server) createSplitGroupDirectInvite(c *gin.Context) {
 		userQuery = userQuery.Where("phone_normalized = ?", identity.NormalizePhone(targetPhone))
 	}
 	if err := userQuery.First(&invitedUser).Error; err != nil && err != gorm.ErrRecordNotFound {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_lookup_invited_user"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_lookup_invited_user"}, "failed_lookup_invited_user", nil)
 		return
 	} else if err == nil {
 		if invitedUser.ID == userID {
@@ -683,13 +699,13 @@ func (s *Server) createSplitGroupDirectInvite(c *gin.Context) {
 
 	invite, err := getOrCreateActiveSplitGroupInvite(database.DB, userID, group.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_invite"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_invite"}, "failed_create_split_group_invite", err)
 		return
 	}
 
 	directInvite, err := getOrCreateSplitGroupDirectInvite(database.DB, userID, group.ID, invite.ID, targetEmail, targetPhone, invitedUserID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_direct_invite"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_direct_invite"}, "failed_create_split_group_direct_invite", err)
 		return
 	}
 
@@ -734,13 +750,13 @@ func (s *Server) listPendingSplitGroupInvites(c *gin.Context) {
 		Where("invited_user_id = ? AND status = ?", userID, "pending").
 		Order("created_at desc").
 		Find(&invites).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_group_invites"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_group_invites"}, "failed_list_pending_split_group_invites", err)
 		return
 	}
 
 	joinedGroupIDs, err := activeSharedSplitGroupIDs(database.DB, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_group_invites"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_pending_split_group_invites"}, "failed_list_pending_split_group_invites", err)
 		return
 	}
 	joined := map[uint]bool{}
@@ -817,7 +833,7 @@ func (s *Server) listSplitGroupDirectInvites(c *gin.Context) {
 		Where("user_id = ? AND group_id = ? AND status = ?", userID, group.ID, "pending").
 		Order("created_at desc").
 		Find(&invites).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_group_invites"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_group_invites"}, "failed_list_split_group_invites", err)
 		return
 	}
 
@@ -851,7 +867,7 @@ func (s *Server) revokeSplitGroupDirectInvite(c *gin.Context) {
 		Where("id = ? AND user_id = ? AND group_id = ? AND status = ?", inviteID, userID, group.ID, "pending").
 		Update("status", "revoked")
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_revoke_split_group_invite"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_revoke_split_group_invite"}, "failed_revoke_split_group_invite", nil)
 		return
 	}
 	if result.RowsAffected == 0 {
@@ -871,7 +887,7 @@ func (s *Server) listSplitFriends(c *gin.Context) {
 
 	var friends []models.SplitFriend
 	if err := query.Order("name asc, created_at desc").Find(&friends).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_friends"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_friends"}, "failed_list_split_friends", err)
 		return
 	}
 	for index := range friends {
@@ -904,15 +920,15 @@ func (s *Server) updateSplitFriend(c *gin.Context) {
 	}
 	input.apply(&friend)
 	if err := database.DB.Save(&friend).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_split_friend"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_friend"}, "failed_update_split_friend", err)
 		return
 	}
 	if matchedUser, err := splitFriendUser(database.DB, friend); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_reconcile_split_friend"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_reconcile_split_friend"}, "failed_reconcile_split_friend", err)
 		return
 	} else if matchedUser != nil {
 		if err := reconcileSplitIdentities(database.DB, matchedUser.ID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_reconcile_split_friend"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_reconcile_split_friend"}, "failed_reconcile_split_friend", err)
 			return
 		}
 		_ = database.DB.First(&friend, friend.ID).Error
@@ -982,7 +998,7 @@ func (s *Server) archiveSplitFriend(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_friend_not_found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_archive_split_friend"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_archive_split_friend"}, "failed_archive_split_friend", err)
 		return
 	}
 	// And the other way round: archiving the row for somebody whose EMI the
@@ -1007,7 +1023,7 @@ func (s *Server) createSplitGroup(c *gin.Context) {
 		return
 	}
 	if fields, err := validateSplitGroupFriends(userID, input.FriendIDs); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_group", "fields": fields})
@@ -1036,7 +1052,7 @@ func (s *Server) createSplitGroup(c *gin.Context) {
 		addedFriendIDs = added
 		return err
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_group"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_group"}, "failed_create_split_group", err)
 		return
 	}
 	// Invites are raised after the group is committed: a notification that
@@ -1079,13 +1095,13 @@ func (s *Server) listSplitGroups(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 
 	if err := backfillSplitGroupMemberLinks(database.DB, userID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
 		return
 	}
 
 	sharedGroupIDs, err := activeSharedSplitGroupIDs(database.DB, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
 		return
 	}
 
@@ -1101,17 +1117,17 @@ func (s *Server) listSplitGroups(c *gin.Context) {
 
 	var groups []models.SplitGroup
 	if err := query.Order("name asc, created_at desc").Find(&groups).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
 		return
 	}
 	applySplitGroupListViewerPermissions(groups, userID)
 	if err := decorateSplitGroupsForViewer(database.DB, groups, userID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
 		return
 	}
 	groupBalances, err := buildSplitGroupBalances(database.DB, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
 		return
 	}
 	for index := range groups {
@@ -1155,7 +1171,7 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 		return
 	}
 	if fields, err := validateSplitGroupFriends(userID, input.FriendIDs); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_group", "fields": fields})
@@ -1224,7 +1240,7 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_group_not_found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_split_group"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_group"}, "failed_update_split_group", err)
 		return
 	}
 	deleteDroppedFiles([]string{previousPhoto}, group.PhotoURL)
@@ -1265,7 +1281,7 @@ func (s *Server) updateSplitGroupDefaultSplit(c *gin.Context) {
 
 	accessible, err := viewerCanAccessSplitGroup(database.DB, group, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_split_group_default_split"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_group_default_split"}, "failed_update_split_group_default_split", err)
 		return
 	}
 	if !accessible {
@@ -1288,7 +1304,7 @@ func (s *Server) updateSplitGroupDefaultSplit(c *gin.Context) {
 	// and GORM would read a typed nil pointer in a struct as "leave it alone".
 	if err := database.DB.Model(&models.SplitGroup{ID: group.ID}).
 		Updates(map[string]any{"default_split": normalized}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_split_group_default_split"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_group_default_split"}, "failed_update_split_group_default_split", err)
 		return
 	}
 
@@ -1297,7 +1313,7 @@ func (s *Server) updateSplitGroupDefaultSplit(c *gin.Context) {
 	// value that was just cleared.
 	var saved models.SplitGroup
 	if err := database.DB.Preload("Members.Friend").First(&saved, group.ID).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_split_group_default_split"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_group_default_split"}, "failed_update_split_group_default_split", err)
 		return
 	}
 	applySplitGroupViewerPermissions(&saved, userID)
@@ -1469,7 +1485,8 @@ func (s *Server) archiveSplitGroup(c *gin.Context) {
 		// and once those are gone it is applying its amount against nothing —
 		// which is how a deleted group used to leave a permanent balance on a
 		// screen with nothing on it.
-		if err := tx.Where("user_id = ? AND group_id = ?", userID, id).
+		// Unscoped: gone with the group, including any taken back.
+		if err := tx.Unscoped().Where("user_id = ? AND group_id = ?", userID, id).
 			Delete(&models.SplitSettlement{}).Error; err != nil {
 			return err
 		}
@@ -1525,7 +1542,7 @@ func (s *Server) archiveSplitGroup(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_group_not_found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_archive_split_group"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_archive_split_group"}, "failed_archive_split_group", err)
 		return
 	}
 	deleteLocalUploadFiles(droppedFiles)
@@ -1577,7 +1594,7 @@ func (s *Server) leaveSplitGroup(c *gin.Context) {
 		Where("group_id = ? AND user_id = ? AND status = ?", id, userID, "active").
 		Update("status", "removed")
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_leave_split_group"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_leave_split_group"}, "failed_leave_split_group", nil)
 		return
 	}
 	if result.RowsAffected == 0 {
@@ -1589,7 +1606,7 @@ func (s *Server) leaveSplitGroup(c *gin.Context) {
 	// history outlives leaving it.
 	if err := database.DB.Where("group_id = ? AND user_id = ?", id, userID).
 		Delete(&models.SplitGroupMemberLink{}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_leave_split_group"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_leave_split_group"}, "failed_leave_split_group", err)
 		return
 	}
 	// Leaving the group of an EMI they were paying back stops its reminders,
@@ -1610,12 +1627,20 @@ func (s *Server) createSplitBill(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": fields})
 		return
 	}
+	key, ok := moneyWriteKey(c, "invalid_split_bill")
+	if !ok {
+		return
+	}
+	// Validation can rewrite participant IDs, but a retry's digest is based
+	// on what the client sent.
+	request := input
+	request.Participants = append([]splitParticipantInput(nil), input.Participants...)
 	if !ensureAttachable(c, userID, "invalid_split_bill", "attachment", optionalValue(input.Attachment)) {
 		return
 	}
 	if input.EntryID != nil {
 		if ok, err := userOwnsEntry(userID, *input.EntryID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "entry_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "entry_lookup_failed"}, "entry_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"entry_id": "must belong to the current user"}})
@@ -1623,11 +1648,11 @@ func (s *Server) createSplitBill(c *gin.Context) {
 		}
 	}
 	if err := resolveMergedSplitBillParticipants(userID, input.GroupID, input.Participants); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	if fields, err := validateSplitBillParticipantFriends(userID, input.GroupID, input.Participants); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": fields})
@@ -1635,7 +1660,7 @@ func (s *Server) createSplitBill(c *gin.Context) {
 	}
 	if input.GroupID != nil {
 		if ok, err := userCanAccessActiveSplitGroup(userID, *input.GroupID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"}, "split_group_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"group_id": "must be a group you can access"}})
@@ -1647,8 +1672,23 @@ func (s *Server) createSplitBill(c *gin.Context) {
 		return
 	}
 
+	const operation = "split_bill"
 	var bill models.SplitBill
+	replayed := false
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		previousID, err := claimMoneyWrite(tx, userID, operation, key, request)
+		if err != nil {
+			return err
+		}
+		if previousID != 0 {
+			replayed = true
+			err := tx.Preload("Group").Preload("Participants.Friend").
+				Where("id = ? AND user_id = ?", previousID, userID).First(&bill).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errMoneyKeyDeleted
+			}
+			return err
+		}
 		bill = input.toModel(userID)
 		if err := tx.Create(&bill).Error; err != nil {
 			return err
@@ -1660,16 +1700,24 @@ func (s *Server) createSplitBill(c *gin.Context) {
 		if err := tx.Create(&participants).Error; err != nil {
 			return err
 		}
-		return tx.Preload("Group").Preload("Participants.Friend").First(&bill, bill.ID).Error
+		if err := tx.Preload("Group").Preload("Participants.Friend").First(&bill, bill.ID).Error; err != nil {
+			return err
+		}
+		return recordMoneyWriteResult(tx, userID, operation, key, bill.ID)
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_bill"})
+		if respondMoneyKeyError(c, err) {
+			return
+		}
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_bill"}, "failed_create_split_bill", err)
 		return
 	}
-	checkSplitGroupBalanceAlerts(database.DB, derefUint(bill.GroupID))
+	if !replayed {
+		checkSplitGroupBalanceAlerts(database.DB, derefUint(bill.GroupID))
+	}
 
 	applySplitBillViewerPermissions(&bill, userID)
 	decorateSplitBillForViewer(database.DB, &bill, userID)
-	c.JSON(http.StatusCreated, bill)
+	c.JSON(moneyWriteStatus(c, replayed), bill)
 }
 
 func (s *Server) listSplitBills(c *gin.Context) {
@@ -1677,7 +1725,7 @@ func (s *Server) listSplitBills(c *gin.Context) {
 
 	accessibleGroupIDs, err := accessibleActiveSplitGroupIDs(database.DB, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
 		return
 	}
 
@@ -1692,13 +1740,33 @@ func (s *Server) listSplitBills(c *gin.Context) {
 	if err := query.
 		Order("date desc, created_at desc").
 		Find(&bills).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
 		return
+	}
+	// And the one-on-one expenses the other side wrote about this user.
+	foreignDirect, err := loadDirectForeignBills(userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
+		return
+	}
+	if len(foreignDirect) > 0 {
+		bills = append(bills, foreignDirect...)
+		sort.SliceStable(bills, func(i, j int) bool {
+			if bills[i].Date != bills[j].Date {
+				return bills[i].Date > bills[j].Date
+			}
+			return bills[i].CreatedAt.After(bills[j].CreatedAt)
+		})
 	}
 	applySplitBillListViewerPermissions(bills, userID)
 	if err := decorateSplitBillsForViewer(database.DB, bills, userID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_bills"}, "failed_list_split_bills", err)
 		return
+	}
+	for index := range bills {
+		if bills[index].GroupID == nil && bills[index].UserID != userID {
+			hideForeignDirectBillContacts(bills[index].Participants)
+		}
 	}
 	c.JSON(http.StatusOK, bills)
 }
@@ -1721,7 +1789,7 @@ func (s *Server) getSplitBillByEntry(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_get_split_bill"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_get_split_bill"}, "failed_get_split_bill", err)
 		return
 	}
 
@@ -1751,7 +1819,7 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 	}
 	if input.EntryID != nil {
 		if ok, err := userOwnsEntry(userID, *input.EntryID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "entry_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "entry_lookup_failed"}, "entry_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"entry_id": "must belong to the current user"}})
@@ -1759,11 +1827,11 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 		}
 	}
 	if err := resolveMergedSplitBillParticipants(userID, input.GroupID, input.Participants); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	if fields, err := validateSplitBillParticipantFriends(userID, input.GroupID, input.Participants); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	} else if len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": fields})
@@ -1771,7 +1839,7 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 	}
 	if input.GroupID != nil {
 		if ok, err := userCanAccessActiveSplitGroup(userID, *input.GroupID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"}, "split_group_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_bill", "fields": gin.H{"group_id": "must be a group you can access"}})
@@ -1880,7 +1948,7 @@ func (s *Server) updateSplitBill(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "split_bill_not_found"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_split_bill"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_bill"}, "failed_update_split_bill", err)
 		return
 	}
 	deleteDroppedFiles(previousFiles, bill.Attachment)
@@ -1951,7 +2019,7 @@ func (s *Server) deleteSplitBill(c *gin.Context) {
 			respondSplitBillIsEMIDue(c)
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_split_bill"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_split_bill"}, "failed_delete_split_bill", err)
 		return
 	}
 	deleteLocalUploadFiles([]string{receipt})
@@ -1972,11 +2040,15 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_settlement", "fields": fields})
 		return
 	}
+	key, ok := moneyWriteKey(c, "invalid_split_settlement")
+	if !ok {
+		return
+	}
 	// Checked before the friend, because whether the caller can reach the group
 	// decides which rule the friend is judged by.
 	if input.GroupID != nil {
 		if ok, err := userCanAccessActiveSplitGroup(userID, *input.GroupID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "split_group_lookup_failed"}, "split_group_lookup_failed", err)
 			return
 		} else if !ok {
 			c.JSON(http.StatusUnprocessableEntity, gin.H{
@@ -1992,7 +2064,7 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	// away since the screen was opened becomes the row that absorbed it.
 	rewrite, err := splitGroupLocalFriendRewrite(userID, input.GroupID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	if local, ok := rewrite[input.FriendID]; ok {
@@ -2000,7 +2072,7 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	}
 	resolvedFriendID, err := resolveMergedSplitFriendID(database.DB, userID, input.FriendID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	input.FriendID = resolvedFriendID
@@ -2012,7 +2084,7 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	if input.GroupID != nil {
 		allowed, err := splitGroupBillableFriendIDs(*input.GroupID, userID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 			return
 		}
 		if !allowed[input.FriendID] {
@@ -2023,7 +2095,7 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 			return
 		}
 	} else if ok, err := userOwnsActiveSplitFriend(userID, input.FriendID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	} else if !ok {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_split_settlement", "fields": gin.H{"friend_id": "must belong to the current user"}})
@@ -2031,19 +2103,49 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	}
 
 	settlement := input.toModel(userID)
+	if key != "" {
+		settlement.IdempotencyKey = &key
+	}
 	// Who, if anybody, has to agree this payment happened. A settlement moves
 	// somebody else's ledger as well as the caller's, and until this lookup
 	// existed that person was neither asked nor told.
 	counterpartyID, err := splitSettlementCounterparty(database.DB, userID, input.FriendID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "split_friend_lookup_failed"}, "split_friend_lookup_failed", err)
 		return
 	}
 	settlement.CounterpartyUserID = counterpartyID
-	settlement.Status = models.SplitSettlementConfirmed
-	if counterpartyID != nil {
-		settlement.Status = models.SplitSettlementPending
+	settlement.Status = settlementStatusAtCreation(counterpartyID, settlement.Direction)
+
+	// Both people can write down the same money, and since one-on-one
+	// payments count on both sides that counts it twice. Never dropped
+	// silently — two ₹500 payments an hour apart are both real — so the app
+	// asks first and the person decides. Nothing is saved and no key is
+	// spent: the same Idempotency-Key can carry the answer. A retry of a send
+	// that already saved skips the question and replays below.
+	if input.DuplicateCheck && input.GroupID == nil && counterpartyID != nil {
+		alreadySaved := false
+		if key != "" {
+			_, found, err := findSplitSettlementByKey(database.DB, userID, key)
+			if err != nil {
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"}, "failed_create_split_settlement", err)
+				return
+			}
+			alreadySaved = found
+		}
+		if !alreadySaved {
+			match, err := findDuplicateSettlement(database.DB, userID, *counterpartyID, settlement, time.Now())
+			if err != nil {
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"}, "failed_create_split_settlement", err)
+				return
+			}
+			if match != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": "possible_duplicate_settlement", "match": match})
+				return
+			}
+		}
 	}
+
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&settlement).Error; err != nil {
 			return err
@@ -2051,7 +2153,24 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 		// Shares paid against stop following the group's roster.
 		return freezeSharedSplitsForSettlement(tx, settlement)
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"})
+		if key != "" {
+			prior, found, lookupErr := findSplitSettlementByKey(database.DB, userID, key)
+			if lookupErr == nil && found {
+				if prior.DeletedAt.Valid {
+					// Its author has since taken that payment back.
+					respondMoneyKeyError(c, errMoneyKeyDeleted)
+					return
+				}
+				if !matchesSplitSettlement(prior, settlement) {
+					respondMoneyKeyError(c, errMoneyKeyReused)
+					return
+				}
+				_ = database.DB.Preload("Friend").First(&prior, prior.ID).Error
+				c.JSON(moneyWriteStatus(c, true), prior)
+				return
+			}
+		}
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_settlement"}, "failed_create_split_settlement", err)
 		return
 	}
 	_ = database.DB.Preload("Friend").First(&settlement, settlement.ID).Error
@@ -2068,6 +2187,14 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	c.JSON(http.StatusCreated, settlement)
 }
 
+func matchesSplitSettlement(existing, request models.SplitSettlement) bool {
+	return existing.FriendID == request.FriendID &&
+		derefUint(existing.GroupID) == derefUint(request.GroupID) &&
+		existing.Amount == request.Amount && existing.Direction == request.Direction &&
+		existing.Date == request.Date && existing.Notes == request.Notes &&
+		existing.PaymentMode == request.PaymentMode
+}
+
 func (s *Server) listSplitSettlements(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 
@@ -2075,7 +2202,7 @@ func (s *Server) listSplitSettlements(c *gin.Context) {
 	if err := activeLedgerSettlements(database.DB, userID).Preload("Friend").
 		Order("split_settlements.date desc, split_settlements.created_at desc").
 		Find(&settlements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_settlements"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_settlements"}, "failed_list_split_settlements", err)
 		return
 	}
 	c.JSON(http.StatusOK, settlements)
@@ -2112,12 +2239,12 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 	// very same expenses were listed on the group's own screen.
 	accessibleGroupIDs, err := accessibleActiveSplitGroupIDs(database.DB, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
 	frames, err := loadSplitGroupFrames(database.DB, accessibleGroupIDs)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
 
@@ -2136,8 +2263,28 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		billQuery = billQuery.Where("split_bills.user_id = ? AND split_bills.group_id IS NULL", userID)
 	}
 	if err := billQuery.Find(&bills).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
+	}
+	// One-on-one expenses the other side wrote about the viewer.
+	directBillIDs, directBillAuthors, hiddenGroupBills, err := directForeignBillIDs(database.DB, userID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
+		return
+	}
+	if len(directBillIDs) > 0 {
+		var directBills []models.SplitBill
+		if err := database.DB.Where("id IN ?", directBillIDs).Find(&directBills).Error; err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
+			return
+		}
+		for index := range directBills {
+			// From a group the viewer cannot open: one-on-one from their side.
+			if hiddenGroupBills[directBills[index].ID] {
+				directBills[index].GroupID = nil
+			}
+		}
+		bills = append(bills, directBills...)
 	}
 	// Scoped to the ledger that still exists, but *not* filtered by status: a
 	// settlement somebody denied is the one row the person who recorded it most
@@ -2146,7 +2293,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 	var settlements []models.SplitSettlement
 	if err := splitSettlementHistory(database.DB, userID).Preload("Friend").
 		Find(&settlements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
 	// Payments the other side recorded. Restated below, because a settlement's
@@ -2156,15 +2303,23 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		if err := database.DB.
 			Where("group_id IN ? AND user_id <> ?", accessibleGroupIDs, userID).
 			Find(&foreignSettlements).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 			return
 		}
 	}
+	// And the ones outside any group that name the viewer, denied included:
+	// they are the viewer's history as much as their author's.
+	directSettlements, directCounterparts, err := directForeignSettlements(database.DB, userID, true)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
+		return
+	}
+	foreignSettlements = append(foreignSettlements, directSettlements...)
 	var groups []models.SplitGroup
 	if err := database.DB.Preload("Members.Friend").
 		Where("user_id = ? AND archived = ?", userID, false).
 		Find(&groups).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
 	// Groups the viewer joined rather than made. Dated from when they joined,
@@ -2174,14 +2329,14 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 	if err := database.DB.Preload("Group").Preload("Group.Members").
 		Where("user_id = ? AND status = ?", userID, "active").
 		Find(&sharedMemberships).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
 	var friends []models.SplitFriend
 	if err := database.DB.
 		Where("user_id = ? AND archived = ?", userID, false).
 		Find(&friends).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
 
@@ -2239,7 +2394,14 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 	// name would be a name the viewer has never seen; the friend row they keep
 	// for that person is the one every other screen shows.
 	actorName := func(groupID *uint, authorID uint) string {
-		if groupID == nil || authorID == userID {
+		if authorID == userID {
+			return ""
+		}
+		if groupID == nil {
+			// A one-on-one expense the other side wrote.
+			if author, ok := directBillAuthors[authorID]; ok {
+				return fallbackSplitFriendName(author)
+			}
 			return ""
 		}
 		frame, ok := frames[*groupID]
@@ -2278,16 +2440,27 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 	}
 
 	for _, settlement := range foreignSettlements {
+		var counterpartID uint
 		if settlement.GroupID == nil {
-			continue
+			// A direct payment, already matched to the viewer's row for its author.
+			direct, ok := directCounterparts[settlement.UserID]
+			if !ok {
+				continue
+			}
+			counterpartID = direct.ID
+		} else {
+			frame, ok := frames[*settlement.GroupID]
+			if !ok {
+				continue
+			}
+			restated, aboutViewer := restateForeignSplitRow(frame, userID, settlement.UserID, settlement.FriendID)
+			if !aboutViewer {
+				continue
+			}
+			counterpartID = restated
 		}
-		frame, ok := frames[*settlement.GroupID]
-		if !ok {
-			continue
-		}
-		counterpartID, aboutViewer := restateForeignSplitRow(frame, userID, settlement.UserID, settlement.FriendID)
 		direction := flipSettlementDirection(settlement.Direction)
-		if !aboutViewer || direction == "" {
+		if direction == "" {
 			continue
 		}
 		counterpart, ok := friendsByID[counterpartID]
@@ -2303,6 +2476,13 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		}
 		friendID := counterpart.ID
 		friendCopy := counterpart
+		// Whoever recorded it is the counterpart. Left empty, the friend's
+		// Settlements screen reads the row as the viewer's own ("Recorded by
+		// you") about a payment the other side wrote.
+		actor := actorName(settlement.GroupID, settlement.UserID)
+		if settlement.GroupID == nil {
+			actor = fallbackSplitFriendName(counterpart)
+		}
 		items = append(items, splitActivityItem{
 			ID:          fmt.Sprintf("settlement-%d", settlement.ID),
 			Type:        "settlement",
@@ -2315,7 +2495,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 			Friend:      &friendCopy,
 			Direction:   direction,
 			Notes:       settlement.Notes,
-			ActorName:   actorName(settlement.GroupID, settlement.UserID),
+			ActorName:   actor,
 			Status:      settlementStatusOrDefault(settlement.Status),
 			PaymentMode: settlement.PaymentMode,
 			GroupName:   groupNameOf(settlement.GroupID),
@@ -2407,8 +2587,8 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		end = total
 	}
 	pageItems := items[start:end]
-	if err := hydrateSplitActivityBills(database.DB, pageItems); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"})
+	if err := hydrateSplitActivityBills(database.DB, pageItems, userID, hiddenGroupBills); err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_activity"}, "failed_list_split_activity", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -2421,7 +2601,10 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 
 // hydrateSplitActivityBills fills in the participants and group of the bill
 // rows on one page of the feed, in two queries however long the page is.
-func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem) error {
+//
+// hiddenGroupBills are bills from a group the viewer cannot open, shown as
+// one-on-one (see maskHiddenGroupBill).
+func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem, viewerID uint, hiddenGroupBills map[uint]bool) error {
 	billIDs := make([]uint, 0, len(items))
 	for _, item := range items {
 		if item.Type == "bill" {
@@ -2448,7 +2631,13 @@ func hydrateSplitActivityBills(db *gorm.DB, items []splitActivityItem) error {
 		if !ok {
 			continue
 		}
+		if hiddenGroupBills[bill.ID] && bill.UserID != viewerID {
+			maskHiddenGroupBill(&bill, viewerID)
+		}
 		items[i].Participants = bill.Participants
+		if bill.GroupID == nil && bill.UserID != viewerID {
+			hideForeignDirectBillContacts(items[i].Participants)
+		}
 		items[i].ParticipantCount = len(bill.Participants)
 		if bill.Group != nil && bill.Group.ID != 0 {
 			items[i].Group = bill.Group
@@ -2462,7 +2651,7 @@ func (s *Server) listSplitBalances(c *gin.Context) {
 
 	balances, err := buildSplitBalances(database.DB, userID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_split_balances"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_balances"}, "failed_list_split_balances", err)
 		return
 	}
 	c.JSON(http.StatusOK, balances)
@@ -3011,7 +3200,138 @@ type splitLedgerAdjustment struct {
 // for the viewer's slot. The counterpart is then the author, named by whichever
 // of the viewer's own rows stands for *them* — and the direction flips, because
 // "they owe me" written by somebody else means "I owe them" here.
+//
+// One-on-one records fold too, by a simpler rule: a settlement naming the
+// viewer as its counterparty, and a bill whose participant row is linked to
+// the viewer's account, are between the viewer and their author. See
+// foldDirectSplitSettlements and foldDirectSplitBills.
 func foldForeignSplitLedger(db *gorm.DB, userID uint) (
+	participants []splitLedgerAdjustment,
+	settlements []splitLedgerAdjustment,
+	err error,
+) {
+	participants, settlements, err = foldForeignGroupLedger(db, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	direct, err := foldDirectSplitSettlements(db, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	directBills, err := foldDirectSplitBills(db, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return append(participants, directBills...), append(settlements, direct...), nil
+}
+
+// counterpartFriendRows maps each Finnri account the viewer keeps a friend row
+// for to that row: the name the viewer's own screens know them by. The oldest
+// live row wins when there are two, the same row every time.
+func counterpartFriendRows(db *gorm.DB, viewerID uint, authorIDs []uint) (map[uint]models.SplitFriend, error) {
+	rows := map[uint]models.SplitFriend{}
+	if len(authorIDs) == 0 {
+		return rows, nil
+	}
+	var friends []models.SplitFriend
+	if err := db.Where("user_id = ? AND archived = ? AND linked_user_id IN ?", viewerID, false, authorIDs).
+		Order("id asc").
+		Find(&friends).Error; err != nil {
+		return nil, err
+	}
+	for _, friend := range friends {
+		if friend.LinkedUserID == nil {
+			continue
+		}
+		if _, seen := rows[*friend.LinkedUserID]; !seen {
+			rows[*friend.LinkedUserID] = friend
+		}
+	}
+	return rows, nil
+}
+
+// directForeignSettlements are the settlements somebody else recorded about
+// the viewer that no group fold reaches, paired with the viewer's own row for
+// whoever recorded them. A row with no such pair is left out: the viewer has
+// no friend on their screens it could be shown against.
+//
+// "About the viewer" is the rule bills use: the author's own friend row for
+// the payment is linked to the viewer's account *now*. counterparty_user_id is
+// fixed when the row is written and is NULL for anything recorded before the
+// two were linked, so a pre-link bill folded while the payment against it did
+// not.
+//
+// "No group fold reaches" is a payment outside any group, or one inside a
+// group the viewer cannot open (invited and never joined, or left). Groups the
+// viewer can open are foldForeignGroupLedger's, so nothing is counted twice; a
+// friend's-EMI group is left to its own flow. Rows from a hidden group come
+// back with GroupID cleared: to the viewer they are between two people.
+//
+// Before this, such a payment moved only its author's ledger. The other side
+// was asked to confirm it, and told it was "already counted in your balance",
+// while their balance never moved — so they went on to settle the same debt a
+// second time (production, 11 Dec 2026).
+func directForeignSettlements(db *gorm.DB, viewerID uint, includeDenied bool) ([]models.SplitSettlement, map[uint]models.SplitFriend, error) {
+	accessible, err := accessibleActiveSplitGroupIDs(db, viewerID)
+	if err != nil {
+		return nil, nil, err
+	}
+	reach, reachArgs := foreignReachableGroupClause("split_settlements", accessible)
+	query := db.Model(&models.SplitSettlement{}).
+		Joins("JOIN split_friends ON split_friends.id = split_settlements.friend_id AND split_friends.user_id = split_settlements.user_id").
+		Joins("LEFT JOIN split_groups ON split_groups.id = split_settlements.group_id").
+		Where("split_friends.linked_user_id = ? AND split_settlements.user_id <> ?", viewerID, viewerID).
+		Where(reach, reachArgs...)
+	if !includeDenied {
+		query = query.Where("split_settlements.status <> ?", models.SplitSettlementDenied)
+	}
+	var settlements []models.SplitSettlement
+	if err := query.Find(&settlements).Error; err != nil {
+		return nil, nil, err
+	}
+	for index := range settlements {
+		settlements[index].GroupID = nil
+	}
+	authorIDs := make([]uint, 0, len(settlements))
+	for _, settlement := range settlements {
+		authorIDs = append(authorIDs, settlement.UserID)
+	}
+	counterparts, err := counterpartFriendRows(db, viewerID, authorIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	kept := settlements[:0]
+	for _, settlement := range settlements {
+		if _, ok := counterparts[settlement.UserID]; ok {
+			kept = append(kept, settlement)
+		}
+	}
+	return kept, counterparts, nil
+}
+
+// foldDirectSplitSettlements restates direct settlements naming the viewer as
+// lines of the viewer's own ledger, with the direction turned round.
+func foldDirectSplitSettlements(db *gorm.DB, userID uint) ([]splitLedgerAdjustment, error) {
+	settlements, counterparts, err := directForeignSettlements(db, userID, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]splitLedgerAdjustment, 0, len(settlements))
+	for _, settlement := range settlements {
+		direction := flipSettlementDirection(settlement.Direction)
+		if direction == "" {
+			continue
+		}
+		out = append(out, splitLedgerAdjustment{
+			FriendID:  counterparts[settlement.UserID].ID,
+			Direction: direction,
+			Amount:    settlement.Amount,
+		})
+	}
+	return out, nil
+}
+
+func foldForeignGroupLedger(db *gorm.DB, userID uint) (
 	participants []splitLedgerAdjustment,
 	settlements []splitLedgerAdjustment,
 	err error,
@@ -3078,6 +3398,8 @@ func foldForeignSplitLedger(db *gorm.DB, userID uint) (
 		Where("group_id IN ?", groupIDs).
 		Where("user_id <> ?", userID).
 		Where("status <> ?", models.SplitSettlementDenied).
+		// A raw table read: GORM's soft delete does not reach it.
+		Where("deleted_at IS NULL").
 		Scan(&settlementRows).Error; err != nil {
 		return nil, nil, err
 	}
@@ -3145,6 +3467,7 @@ func buildSplitGroupBalances(db *gorm.DB, userID uint) (map[uint]map[uint]models
 		Joins("JOIN split_groups ON split_groups.id = split_settlements.group_id").
 		Where("split_settlements.user_id = ?", userID).
 		Where("split_settlements.status <> ?", models.SplitSettlementDenied).
+		Where("split_settlements.deleted_at IS NULL").
 		Where("split_groups.archived = ?", false).
 		Scan(&ownSettlements).Error; err != nil {
 		return nil, err

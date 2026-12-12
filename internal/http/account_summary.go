@@ -1,7 +1,6 @@
 package http
 
 import (
-	"math"
 	"time"
 
 	"finnri/internal/database"
@@ -70,8 +69,53 @@ type accountSummary struct {
 	AnnualFee *annualFeeStatus `json:"annual_fee,omitempty"`
 
 	// Everything else, and only when an opening balance was actually entered:
-	// opening + money in - money out.
+	// opening + money in - money out. On a bank account that includes what
+	// its linked debit card and UPI accounts moved; a linked account itself
+	// never has one. See account_link.go.
 	RunningBalance *float64 `json:"running_balance,omitempty"`
+
+	// Bank accounts with a debit card or UPI account linked to them: what
+	// those ways to pay moved. Already counted in RunningBalance, and kept out
+	// of the account's own month and lifetime figures above so that adding
+	// accounts up never counts an entry twice.
+	Linked *linkedWaysSummary `json:"linked,omitempty"`
+}
+
+// linkedWaysSummary is the activity of the ways to pay linked to one bank
+// account, added together.
+type linkedWaysSummary struct {
+	Accounts          int     `json:"accounts"`
+	SpentThisMonth    float64 `json:"spent_this_month"`
+	ReceivedThisMonth float64 `json:"received_this_month"`
+	EntriesThisMonth  int     `json:"entries_this_month"`
+	LifetimeSpent     float64 `json:"lifetime_spent"`
+	LifetimeReceived  float64 `json:"lifetime_received"`
+	// Transfers into the linked ways less transfers out of them, from before
+	// they were linked (a linked account cannot be a transfer end).
+	TransferNet float64 `json:"-"`
+}
+
+// linkedWaysFor adds up the ledger totals of every account linked to the given
+// one. Nil when nothing is linked.
+func linkedWaysFor(accountID uint, accounts []models.Account, totals map[uint]accountLedgerTotals) *linkedWaysSummary {
+	var linked *linkedWaysSummary
+	for _, candidate := range accounts {
+		if candidate.LinkedAccountID == nil || *candidate.LinkedAccountID != accountID {
+			continue
+		}
+		if linked == nil {
+			linked = &linkedWaysSummary{}
+		}
+		way := totals[candidate.ID]
+		linked.Accounts++
+		linked.SpentThisMonth += way.SpentThisMonth
+		linked.ReceivedThisMonth += way.ReceivedThisMonth
+		linked.EntriesThisMonth += way.EntriesThisMonth
+		linked.LifetimeSpent += way.LifetimeSpent
+		linked.LifetimeReceived += way.LifetimeReceived
+		linked.TransferNet += way.TransferIn - way.TransferOut
+	}
+	return linked
 }
 
 // accountWithSummary is the account as clients have always received it, with
@@ -94,6 +138,11 @@ type accountLedgerTotals struct {
 	CardReceivedSinceReset float64
 	EntriesTotal           int
 	LastActivityDate       string
+	// Money moved in from and out to the user's other accounts (transfers).
+	// Not spending or income: only the running balance counts them. Filled
+	// from the transfers table, not the entries query.
+	TransferIn  float64 `gorm:"-"`
+	TransferOut float64 `gorm:"-"`
 }
 
 // monthToDateWindow is the range the accounts screen reports on: the 1st of the
@@ -143,12 +192,24 @@ func loadAccountLedgerTotals(userID uint, monthStart, monthEnd string) (map[uint
 	for _, row := range rows {
 		totals[row.AccountID] = row
 	}
+	moved, err := loadTransferTotals(database.DB, userID)
+	if err != nil {
+		return nil, err
+	}
+	for accountID, flow := range moved {
+		row := totals[accountID]
+		row.AccountID = accountID
+		row.TransferIn = flow.In
+		row.TransferOut = flow.Out
+		totals[accountID] = row
+	}
 	return totals, nil
 }
 
 // summariseAccount turns one account's raw totals into the figures a screen can
-// render without doing arithmetic of its own.
-func summariseAccount(account models.Account, totals accountLedgerTotals, statement cardStatementContext, today string) accountSummary {
+// render without doing arithmetic of its own. linked is what the account's
+// linked ways to pay moved, or nil when it has none.
+func summariseAccount(account models.Account, totals accountLedgerTotals, linked *linkedWaysSummary, statement cardStatementContext, today string) accountSummary {
 	summary := accountSummary{
 		SpentThisMonth:    totals.SpentThisMonth,
 		ReceivedThisMonth: totals.ReceivedThisMonth,
@@ -218,8 +279,20 @@ func summariseAccount(account models.Account, totals accountLedgerTotals, statem
 	// dressed up as a bank balance, which is the class of lie this task exists
 	// to remove. Spent-this-month carries the row instead. BalanceTracked
 	// covers an opening that is genuinely ₹0.
+	//
+	// A linked debit card or UPI account holds nothing of its own: the bank
+	// account it pays from carries the balance, and counts its entries.
+	if account.LinkedAccountID != nil {
+		return summary
+	}
+	summary.Linked = linked
 	if opening != 0 || account.BalanceTracked {
-		running := opening + totals.LifetimeReceived - totals.LifetimeSpent
+		// Transfers move the balance and nothing else: they are not in the
+		// spent or received figures above.
+		running := opening + totals.LifetimeReceived - totals.LifetimeSpent + totals.TransferIn - totals.TransferOut
+		if linked != nil {
+			running += linked.LifetimeReceived - linked.LifetimeSpent + linked.TransferNet
+		}
 		summary.RunningBalance = &running
 	}
 	return summary
@@ -236,7 +309,7 @@ func summariseAccounts(
 	for _, account := range accounts {
 		summarised = append(summarised, accountWithSummary{
 			Account: account,
-			Summary: summariseAccount(account, totals[account.ID], statements[account.ID], today),
+			Summary: summariseAccount(account, totals[account.ID], linkedWaysFor(account.ID, accounts, totals), statements[account.ID], today),
 		})
 	}
 	return summarised
@@ -258,18 +331,13 @@ func creditCardIDs(accounts []models.Account) []uint {
 // received, plus everything spent. People know today's balance — a wallet's
 // top-up message prints it — and not what the account held before the first
 // entry they ever logged, which is what the opening balance field used to ask.
+//
+// A bank account's balance counts its linked debit card and UPI entries too
+// (potNet), so the opening is worked back across all of them.
 func openingForCurrentBalance(userID, accountID uint, current models.Money) (models.Money, error) {
-	var totals struct {
-		Spent    float64
-		Received float64
-	}
-	if err := database.DB.Model(&models.Entry{}).
-		Select(`COALESCE(SUM(CASE WHEN LOWER(type) = 'expense' THEN amount ELSE 0 END), 0) AS spent,
-			COALESCE(SUM(CASE WHEN LOWER(type) <> 'expense' THEN amount ELSE 0 END), 0) AS received`).
-		Where("user_id = ? AND account_id = ?", userID, accountID).
-		Scan(&totals).Error; err != nil {
+	net, err := potNet(database.DB, userID, accountID)
+	if err != nil {
 		return 0, err
 	}
-	net := models.Money(math.Round((totals.Received - totals.Spent) * 100))
 	return current - net, nil
 }

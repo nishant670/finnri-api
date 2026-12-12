@@ -1,10 +1,12 @@
 package database
 
 import (
+	"log"
 	"sort"
 	"strings"
 
 	"finnri/internal/models"
+	"gorm.io/gorm"
 )
 
 // Migrate is the sole production schema-change path. It is invoked by the
@@ -14,18 +16,22 @@ import (
 // below applies constraints, indexes, backfills, and tables GORM cannot express.
 // Any error aborts the deployment before traffic moves to the new release.
 func Migrate() error {
-	if err := reconcileLegacyConstraints(); err != nil {
+	return withMigrationLock(DB, migrate)
+}
+
+func migrate(db *gorm.DB) error {
+	if err := reconcileLegacyConstraints(db); err != nil {
 		return err
 	}
 	// Data-shape migrations that GORM cannot safely infer run before model
 	// reconciliation. In particular, AutoMigrate must never get the first try
 	// at casting legacy free-form text into a date column.
 	for _, statement := range preAutoMigrateStatements() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
-	if err := DB.AutoMigrate(
+	if err := db.AutoMigrate(
 		&models.User{},
 		&models.AuthSession{},
 		&models.AuthVerification{},
@@ -62,15 +68,16 @@ func Migrate() error {
 		&models.PaymentRefund{},
 		&models.PaymentWebhookEvent{},
 		&models.ProductEvent{},
+		&models.Upload{},
 	); err != nil {
 		return err
 	}
-	if err := EnsureRuntimeSchema(); err != nil {
+	if err := ensureRuntimeSchema(db); err != nil {
 		return err
 	}
 	// Data, not schema, but it needs the table above and must reach every
 	// environment with the release that reads it.
-	return SeedCardProducts(DB)
+	return SeedCardProducts(db)
 }
 
 func preAutoMigrateStatements() []string {
@@ -130,9 +137,9 @@ func preAutoMigrateStatements() []string {
 // carrying the existing constraint across prevents AutoMigrate from trying to
 // drop a name that never existed. Once every deployed database has crossed this
 // migration, this shim can be removed without changing the server boot path.
-func reconcileLegacyConstraints() error {
+func reconcileLegacyConstraints(db *gorm.DB) error {
 	for _, statement := range legacyConstraintRenames() {
-		if err := DB.Exec(statement).Error; err != nil {
+		if err := db.Exec(statement).Error; err != nil {
 			return err
 		}
 	}
@@ -209,8 +216,76 @@ func backfillServerEntryModesStatement() string {
 		$$`
 }
 
-func EnsureRuntimeSchema() error {
+func ensureRuntimeSchema(db *gorm.DB) error {
 	for _, statement := range runtimeSchemaStatements() {
+		if err := db.Exec(statement).Error; err != nil {
+			return err
+		}
+	}
+	return ensureUploadLookupIndexes()
+}
+
+func runtimeSchemaStatements() []string {
+	return append(coreSchemaStatements(), uploadSchemaStatements()...)
+}
+
+// uploadSchemaStatements: see migrations/0083_create_uploads.sql and
+// 0092_add_upload_sweep_quarantine.sql. AutoMigrate creates the uploads table
+// and its created_at index from the model.
+func uploadSchemaStatements() []string {
+	return []string{
+		`CREATE INDEX IF NOT EXISTS idx_uploads_user_created
+			ON uploads (user_id, created_at)`,
+		`ALTER TABLE uploads ADD COLUMN IF NOT EXISTS trashed_at TIMESTAMPTZ`,
+		`ALTER TABLE uploads ADD COLUMN IF NOT EXISTS sweep_verdict VARCHAR(16) NOT NULL DEFAULT ''`,
+		`ALTER TABLE uploads ADD COLUMN IF NOT EXISTS sweep_checked_at TIMESTAMPTZ`,
+		// On its own, and allowed to fail: the indexes below are only for speed,
+		// so a database that will not give the extension still deploys.
+		// ensureUploadLookupIndexes says so in the log; pgx drops the warning.
+		`DO $$
+		BEGIN
+			CREATE EXTENSION IF NOT EXISTS pg_trgm;
+		EXCEPTION WHEN OTHERS THEN
+			RAISE WARNING 'pg_trgm unavailable (%); upload lookups stay unindexed', SQLERRM;
+		END
+		$$`,
+	}
+}
+
+// uploadLookupIndexStatements are the trigram indexes that make "which record
+// names this file" an index lookup; the queries use LIKE '%name%', which an
+// ordinary index cannot serve.
+//
+// One statement each, run one at a time. Together in one block they held SHARE
+// locks on all four tables until the last index was built, on every deploy;
+// apart, each table is locked only for its own index.
+func uploadLookupIndexStatements() []string {
+	return []string{
+		`CREATE INDEX IF NOT EXISTS idx_entries_attachment_trgm
+			ON entries USING gin (attachment gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_bills_attachment_trgm
+			ON split_bills USING gin (attachment gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_groups_photo_url_trgm
+			ON split_groups USING gin (photo_url gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_feedbacks_attachments_trgm
+			ON feedbacks USING gin ((attachments::text) gin_trgm_ops)`,
+	}
+}
+
+// ensureUploadLookupIndexes builds those indexes when the database has pg_trgm
+// and says so in the deploy log when it does not.
+func ensureUploadLookupIndexes() error {
+	var available bool
+	if err := DB.Raw(`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')`).
+		Scan(&available).Error; err != nil {
+		return err
+	}
+	if !available {
+		log.Printf("pg_trgm_unavailable: the extension could not be created, so upload reference lookups " +
+			"are unindexed (slower, still correct). Nothing else depends on it.")
+		return nil
+	}
+	for _, statement := range uploadLookupIndexStatements() {
 		if err := DB.Exec(statement).Error; err != nil {
 			return err
 		}
@@ -218,7 +293,7 @@ func EnsureRuntimeSchema() error {
 	return nil
 }
 
-func runtimeSchemaStatements() []string {
+func coreSchemaStatements() []string {
 	return []string{
 		// Must run before any composite FK that references accounts(user_id, id):
 		// Postgres requires the unique constraint to exist first.
@@ -671,6 +746,21 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_card_network_check`,
 		`ALTER TABLE accounts ADD CONSTRAINT accounts_card_network_check
 			CHECK (card_network IN ` + sqlList(append([]string{""}, models.CardNetworks...)) + `)`,
+		// See migrations/0098_add_account_link_and_method_defaults.sql.
+		// AutoMigrate adds the column from the model; the foreign key is made
+		// here so deleting a bank account unlinks its debit card and UPI
+		// instead of being blocked by GORM's NO ACTION.
+		`ALTER TABLE accounts
+			ADD COLUMN IF NOT EXISTS linked_account_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_accounts_linked_account_id
+			ON accounts (linked_account_id) WHERE linked_account_id IS NOT NULL`,
+		`ALTER TABLE accounts DROP CONSTRAINT IF EXISTS fk_accounts_linked_account`,
+		`ALTER TABLE accounts ADD CONSTRAINT fk_accounts_linked_account
+			FOREIGN KEY (linked_account_id) REFERENCES accounts(id) ON DELETE SET NULL`,
+		`ALTER TABLE accounts DROP CONSTRAINT IF EXISTS accounts_linked_account_check`,
+		`ALTER TABLE accounts ADD CONSTRAINT accounts_linked_account_check
+			CHECK (linked_account_id IS NULL
+				OR (type IN ` + sqlList(models.LinkableAccountTypes) + ` AND linked_account_id <> id))`,
 		// See migrations/0064_create_events.sql. AutoMigrate adds
 		// entries.event_id; the table and the foreign key are created here, and
 		// the key is replaced rather than trusted, because a GORM-made one would
@@ -695,6 +785,7 @@ func runtimeSchemaStatements() []string {
 		`ALTER TABLE events ADD CONSTRAINT events_budget_check
 			CHECK (budget IS NULL OR budget > 0)`,
 		`ALTER TABLE entries ADD COLUMN IF NOT EXISTS event_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_user_date ON entries (user_id, date DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_entries_event_id
 			ON entries (event_id) WHERE event_id IS NOT NULL`,
 		`ALTER TABLE entries DROP CONSTRAINT IF EXISTS fk_entries_event`,
@@ -1301,6 +1392,137 @@ func runtimeSchemaStatements() []string {
 			ADD CONSTRAINT split_payment_claims_amount_check CHECK (amount > 0)`,
 		// See migrations/0091_add_split_bill_split_with_group.sql.
 		`ALTER TABLE split_bills ADD COLUMN IF NOT EXISTS split_with_group BOOLEAN NOT NULL DEFAULT FALSE`,
+		// See migrations/0092_add_savings_goals.sql. The table and the keys
+		// pointing at it are created here, not by AutoMigrate, so deleting a
+		// goal sets entries.goal_id and subscriptions.goal_id to NULL rather
+		// than being blocked by a NO ACTION key.
+		`CREATE TABLE IF NOT EXISTS goals (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			name VARCHAR(60) NOT NULL,
+			emoji VARCHAR(16) NOT NULL DEFAULT '',
+			kind VARCHAR(16) NOT NULL DEFAULT 'other',
+			target_amount NUMERIC(19,2) NOT NULL,
+			target_date DATE,
+			monthly_amount NUMERIC(19,2),
+			starting_amount NUMERIC(19,2) NOT NULL DEFAULT 0,
+			status VARCHAR(16) NOT NULL DEFAULT 'active',
+			pinned BOOLEAN NOT NULL DEFAULT FALSE,
+			achieved_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_goals_user_id ON goals (user_id)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_pinned_per_user ON goals (user_id) WHERE pinned`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_kind_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_kind_check
+			CHECK (kind IN ` + sqlList(models.GoalKinds) + `)`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_status_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_status_check
+			CHECK (status IN ` + sqlList(models.GoalStatuses) + `)`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_amounts_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_amounts_check
+			CHECK (target_amount > 0 AND starting_amount >= 0 AND (monthly_amount IS NULL OR monthly_amount > 0))`,
+		`ALTER TABLE goals DROP CONSTRAINT IF EXISTS goals_plan_check`,
+		`ALTER TABLE goals ADD CONSTRAINT goals_plan_check
+			CHECK (target_date IS NOT NULL OR monthly_amount IS NOT NULL)`,
+		`ALTER TABLE entries ADD COLUMN IF NOT EXISTS goal_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_entries_goal_id ON entries (goal_id) WHERE goal_id IS NOT NULL`,
+		`ALTER TABLE entries DROP CONSTRAINT IF EXISTS fk_entries_goal`,
+		`ALTER TABLE entries ADD CONSTRAINT fk_entries_goal
+			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS goal_id BIGINT`,
+		`CREATE INDEX IF NOT EXISTS idx_subscriptions_goal_id ON subscriptions (goal_id) WHERE goal_id IS NOT NULL`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS fk_subscriptions_goal`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT fk_subscriptions_goal
+			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		// See migrations/0093_add_money_check_decisions.sql. Created here, not
+		// by AutoMigrate, so the user key cascades instead of being NO ACTION.
+		`CREATE TABLE IF NOT EXISTS money_check_decisions (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			finding_key VARCHAR(255) NOT NULL,
+			decision VARCHAR(16) NOT NULL,
+			snooze_until DATE,
+			month VARCHAR(7) NOT NULL DEFAULT '',
+			finding JSONB,
+			decided_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_money_check_decisions_user_key
+			ON money_check_decisions (user_id, finding_key)`,
+		`ALTER TABLE money_check_decisions DROP CONSTRAINT IF EXISTS money_check_decisions_decision_check`,
+		`ALTER TABLE money_check_decisions ADD CONSTRAINT money_check_decisions_decision_check
+			CHECK (decision IN ` + sqlList(models.MoneyCheckDecisions) + `)`,
+		`ALTER TABLE money_check_decisions DROP CONSTRAINT IF EXISTS money_check_decisions_snooze_check`,
+		`ALTER TABLE money_check_decisions ADD CONSTRAINT money_check_decisions_snooze_check
+			CHECK (decision <> 'snoozed' OR snooze_until IS NOT NULL)`,
+		// See migrations/0094_add_budget_goal_pledges.sql. AutoMigrate adds
+		// the columns from the model; the key is made here so deleting a goal
+		// clears budgets.goal_id instead of being blocked by NO ACTION.
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS goal_id BIGINT`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledge_amount NUMERIC(19,2)`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledge_baseline NUMERIC(19,2)`,
+		`ALTER TABLE budgets ADD COLUMN IF NOT EXISTS pledged_at TIMESTAMPTZ`,
+		`CREATE INDEX IF NOT EXISTS idx_budgets_goal_id ON budgets (goal_id) WHERE goal_id IS NOT NULL`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS fk_budgets_goal`,
+		`ALTER TABLE budgets ADD CONSTRAINT fk_budgets_goal
+			FOREIGN KEY (goal_id) REFERENCES goals(id) ON DELETE SET NULL`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_amount_check`,
+		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_amount_check
+			CHECK (pledge_amount IS NULL OR pledge_amount > 0)`,
+		`ALTER TABLE budgets DROP CONSTRAINT IF EXISTS budgets_pledge_baseline_check`,
+		`ALTER TABLE budgets ADD CONSTRAINT budgets_pledge_baseline_check
+			CHECK (pledge_baseline IS NULL OR pledge_baseline > 0)`,
+		// See migrations/0099_add_transfers.sql. The table and its keys are
+		// made here, not by AutoMigrate: deleting the user cascades, an
+		// account with transfers cannot be deleted (RESTRICT), and the CHECKs
+		// keep a transfer positive and between two accounts.
+		`CREATE TABLE IF NOT EXISTS transfers (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			from_account_id BIGINT NOT NULL,
+			to_account_id BIGINT NOT NULL,
+			amount NUMERIC(19,2) NOT NULL,
+			date DATE NOT NULL,
+			note VARCHAR(200) NOT NULL DEFAULT '',
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_user_date ON transfers (user_id, date DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_from_account_id ON transfers (from_account_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_transfers_to_account_id ON transfers (to_account_id)`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_from_account`,
+		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_from_account
+			FOREIGN KEY (from_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS fk_transfers_to_account`,
+		`ALTER TABLE transfers ADD CONSTRAINT fk_transfers_to_account
+			FOREIGN KEY (to_account_id) REFERENCES accounts(id) ON DELETE RESTRICT`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_amount_check`,
+		`ALTER TABLE transfers ADD CONSTRAINT transfers_amount_check CHECK (amount > 0)`,
+		`ALTER TABLE transfers DROP CONSTRAINT IF EXISTS transfers_ends_check`,
+		`ALTER TABLE transfers ADD CONSTRAINT transfers_ends_check CHECK (from_account_id <> to_account_id)`,
+		// See migrations/0100_add_investment_and_loan_fields.sql. AutoMigrate
+		// adds the columns from the model; these keep them on a database that
+		// was migrated by SQL alone, and apply the CHECKs.
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS invested_before NUMERIC(19,2) NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS invested_before_on VARCHAR(10) NOT NULL DEFAULT ''`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS expected_return_pct DOUBLE PRECISION`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS invest_until VARCHAR(10) NOT NULL DEFAULT ''`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS outstanding_amount NUMERIC(19,2)`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS outstanding_on VARCHAR(10) NOT NULL DEFAULT ''`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS outstanding_paid_base INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS unlogged_paid NUMERIC(19,2) NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS unlogged_payments INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_invested_before_check`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_invested_before_check CHECK (invested_before >= 0)`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_expected_return_check`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_expected_return_check
+			CHECK (expected_return_pct IS NULL OR (expected_return_pct >= 0 AND expected_return_pct <= 50))`,
+		`ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_outstanding_amount_check`,
+		`ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_outstanding_amount_check
+			CHECK (outstanding_amount IS NULL OR outstanding_amount >= 0)`,
 		`CREATE TABLE IF NOT EXISTS ai_usage_limit_events (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
@@ -1800,9 +2022,21 @@ func runtimeSchemaStatements() []string {
 		// "received" on a friend's EMI sent again finds the first settlement.
 		`ALTER TABLE split_settlements
 			ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)`,
+		`CREATE TABLE IF NOT EXISTS money_write_claims (
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    operation VARCHAR(32) NOT NULL,
+    key VARCHAR(128) NOT NULL,
+    digest CHAR(64) NOT NULL,
+    resource_id BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, operation, key)
+)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_settlements_user_idempotency
 			ON split_settlements (user_id, idempotency_key)
 			WHERE idempotency_key IS NOT NULL`,
+		// See migrations/0101_add_split_settlement_deleted_at.sql: a payment
+		// record its author took back.
+		`ALTER TABLE split_settlements
+			ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ`,
 		// See migrations/0058_feedback_attachments.sql.
 		`ALTER TABLE feedbacks
 			ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
@@ -1846,6 +2080,18 @@ func runtimeSchemaStatements() []string {
 
 		// A ledger for one-time repairs, so a destructive fix can ship in this
 		// function without running again on the next start.
+		`CREATE TABLE IF NOT EXISTS product_installs (
+    id VARCHAR(36) PRIMARY KEY,
+    opened_at TIMESTAMPTZ,
+    onboarding_completed_at TIMESTAMPTZ,
+    signed_in_at TIMESTAMPTZ,
+    utm_source VARCHAR(32) NOT NULL DEFAULT '',
+    utm_medium VARCHAR(32) NOT NULL DEFAULT '',
+    utm_campaign VARCHAR(32) NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`,
+		`CREATE INDEX IF NOT EXISTS idx_product_installs_opened_at ON product_installs (opened_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_product_installs_created_at ON product_installs (created_at)`,
 		`CREATE TABLE IF NOT EXISTS schema_repairs (
 			name TEXT PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

@@ -26,7 +26,7 @@ export default defineRailway((ctx) => {
     // Production deploys main; staging deploys the integration branch.
     source: github("nishant670/finnri-api", {
       branch: production ? "main" : "testing/receipts-and-statements",
-      checkSuites: false,
+      checkSuites: true,
     }),
     build: { buildEnvironment: "V3", builder: "DOCKERFILE", dockerfilePath: "Dockerfile" },
     // Migrations run before the new release takes traffic (cmd/migrate).

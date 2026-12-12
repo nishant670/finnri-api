@@ -35,7 +35,7 @@ func (s *Server) createBudget(c *gin.Context) {
 	budget := models.Budget{UserID: userID}
 	input.apply(&budget)
 	if err := database.DB.Create(&budget).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_budget"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_budget"}, "failed_create_budget", err)
 		return
 	}
 	c.JSON(http.StatusCreated, budget)
@@ -45,7 +45,7 @@ func (s *Server) listBudgets(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 	var budgets []models.Budget
 	if err := database.DB.Where("user_id = ?", userID).Order("active desc, name asc").Find(&budgets).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_budgets"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_budgets"}, "failed_list_budgets", err)
 		return
 	}
 	c.JSON(http.StatusOK, budgets)
@@ -75,9 +75,15 @@ func (s *Server) updateBudget(c *gin.Context) {
 		return
 	}
 
+	pledgedCategory := budget.Category
 	input.apply(&budget)
+	// A pledge is a promise about one category. Moving its budget to another
+	// category ends the pledge rather than carrying it silently along.
+	if budget.GoalID != nil && !strings.EqualFold(strings.TrimSpace(budget.Category), strings.TrimSpace(pledgedCategory)) {
+		budget.GoalID, budget.PledgeAmount, budget.PledgeBaseline, budget.PledgedAt = nil, nil, nil, nil
+	}
 	if err := database.DB.Save(&budget).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_budget"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_budget"}, "failed_update_budget", err)
 		return
 	}
 	c.JSON(http.StatusOK, budget)
@@ -109,7 +115,7 @@ func (s *Server) deleteBudget(c *gin.Context) {
 		return
 	}
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_budget"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_budget"}, "failed_delete_budget", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "budget deleted"})
@@ -156,7 +162,8 @@ func budgetPeriodSpend(db *gorm.DB, userID uint, budget models.Budget, periodSta
 	var entries []models.Entry
 	// A friend's EMI on the user's card is not the user's spending, so it
 	// neither uses up a budget nor raises its alerts (see notForFriendClause).
-	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?"+notForFriendClause, userID, "expense", periodStart, periodEnd)
+	// Nor does money set aside for a goal: it was saved, not spent.
+	query := db.Where("user_id = ? AND type = ? AND date >= ? AND date <= ?"+notForFriendClause+notSavingsClause, userID, "expense", periodStart, periodEnd)
 	if strings.TrimSpace(budget.Category) != "" {
 		query = query.Where("LOWER(category) = LOWER(?)", strings.TrimSpace(budget.Category))
 	}

@@ -1,6 +1,7 @@
 package http
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"finnri/internal/database"
 	"finnri/internal/models"
@@ -84,7 +86,7 @@ func (s *Server) listCardStatements(c *gin.Context) {
 		Where("user_id = ? AND account_id = ?", userID, accountID).
 		Order("statement_date DESC").
 		Find(&statements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_statements"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_statements"}, "failed_list_statements", err)
 		return
 	}
 
@@ -151,7 +153,7 @@ func (s *Server) saveCardStatement(c *gin.Context) {
 		// bill: price it rather than leave a phantom unpaid one beside it.
 		draft, draftErr := statementInSameCycle(userID, accountID, statementDate, true)
 		if draftErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", draftErr)
 			return
 		}
 		if draft.ID != 0 {
@@ -161,7 +163,7 @@ func (s *Server) saveCardStatement(c *gin.Context) {
 
 	cycleStart, cycleEnd, err := cardStatementCycle(userID, accountID, statement.ID, statementDate, account.StatementDay)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 		return
 	}
 
@@ -190,7 +192,7 @@ func (s *Server) saveCardStatement(c *gin.Context) {
 	statement.Status = deriveStatementStatus(statement.Status, statement.TotalDue, statement.PaidAmount)
 
 	if err := database.DB.Save(&statement).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_statement"}, "failed_save_statement", err)
 		return
 	}
 
@@ -349,7 +351,7 @@ func (s *Server) deleteCardStatement(c *gin.Context) {
 	})
 	if err != nil {
 		log.Printf("card statement: could not delete statement %d: %v", statement.ID, err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_statement"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_statement"}, "failed_delete_statement", err)
 		return
 	}
 
@@ -360,9 +362,9 @@ func (s *Server) deleteCardStatement(c *gin.Context) {
 }
 
 // countStatementImports is how many transactions a statement's import created.
-func countStatementImports(userID, statementID uint) (int64, error) {
+func countStatementImports(db *gorm.DB, userID, statementID uint) (int64, error) {
 	var count int64
-	err := database.DB.Model(&models.Entry{}).
+	err := db.Model(&models.Entry{}).
 		Where("user_id = ? AND source = ? AND idempotency_key LIKE ?",
 			userID, models.EntrySourceStatement, statementImportKeyPrefix(statementID)+"%").
 		Count(&count).Error
@@ -401,22 +403,104 @@ func (s *Server) recordCardStatementPayment(c *gin.Context) {
 		return
 	}
 
+	key, ok := moneyWriteKey(c, "invalid_payment")
+	if !ok {
+		return
+	}
+	const operation = "card_statement_payment"
+	replayed := false
+	var response cardStatementResponse
+	var files []string
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockCardPaymentStatement(tx, statementID, userID, &statement); err != nil {
+			return err
+		}
+		if statement.Status == statementStatusDraft {
+			return errPaymentStatementDraft
+		}
+		request := struct {
+			StatementID uint
+			Input       cardStatementPaymentInput
+		}{statementID, input}
+		previousID, err := claimMoneyWrite(tx, userID, operation, key, request)
+		if err != nil {
+			return err
+		}
+		if previousID != 0 {
+			var previous models.CardStatementPayment
+			err := tx.Where("id = ? AND user_id = ? AND statement_id = ?", previousID, userID, statementID).
+				First(&previous).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errMoneyKeyDeleted
+			}
+			replayed = true
+			if err != nil {
+				return err
+			}
+		} else {
+			payment, err := createCardStatementPayment(tx, &statement, input)
+			if err != nil {
+				return err
+			}
+			if err := recordMoneyWriteResult(tx, userID, operation, key, payment.ID); err != nil {
+				return err
+			}
+		}
+		response, err = buildStatementResponseOn(tx, &statement, &files)
+		return err
+	})
+	if err != nil {
+		switch {
+		case respondMoneyKeyError(c, err), respondStatementResponseError(c, err):
+		case errors.Is(err, errPaymentStatementMissing):
+			c.JSON(http.StatusNotFound, gin.H{"error": "statement not found"})
+		case errors.Is(err, errPaymentStatementDraft):
+			c.JSON(http.StatusConflict, gin.H{"error": "statement_amount_missing"})
+		case errors.Is(err, errPaymentSourceMissing), errors.Is(err, errPaymentSourceSameCard):
+			c.JSON(http.StatusUnprocessableEntity, gin.H{
+				"error": "invalid_payment", "fields": gin.H{"from_account_id": err.Error()},
+			})
+		default:
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_record_payment"}, "failed_record_payment", err)
+		}
+		return
+	}
+	// Paid in full: its due and overdue reminders are done (P49).
+	if !replayed && statement.Status == statementStatusPaid {
+		resolveCardBillReminders(statement.UserID, statement.ID)
+	}
+	deleteLocalUploadFiles(files)
+	c.JSON(moneyWriteStatus(c, replayed), response)
+}
+
+var (
+	errPaymentStatementMissing = errors.New("statement not found")
+	errPaymentStatementDraft   = errors.New("statement_amount_missing")
+	errPaymentSourceMissing    = errors.New("account not found")
+	errPaymentSourceSameCard   = errors.New("cannot be the card being paid")
+	errCardPaymentMissing      = errors.New("payment not found")
+)
+
+func lockCardPaymentStatement(tx *gorm.DB, statementID, userID uint, statement *models.CardStatement) error {
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND user_id = ?", statementID, userID).First(statement).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return errPaymentStatementMissing
+	}
+	return err
+}
+
+func createCardStatementPayment(tx *gorm.DB, statement *models.CardStatement, input cardStatementPaymentInput) (models.CardStatementPayment, error) {
 	paidOn := input.PaidOn
 	if paidOn == "" {
 		paidOn = truncateDate(time.Now()).Format(apiDateLayout)
 	}
-
-	// Paying a card from the same card is not a thing.
 	if input.FromAccountID != nil && *input.FromAccountID == statement.AccountID {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{
-			"error":  "invalid_payment",
-			"fields": gin.H{"from_account_id": "cannot be the card being paid"},
-		})
-		return
+		return models.CardStatementPayment{}, errPaymentSourceSameCard
 	}
 
 	payment := models.CardStatementPayment{
-		UserID:        userID,
+		UserID:        statement.UserID,
 		StatementID:   statement.ID,
 		AccountID:     statement.AccountID,
 		FromAccountID: input.FromAccountID,
@@ -426,44 +510,23 @@ func (s *Server) recordCardStatementPayment(c *gin.Context) {
 		Note:          input.Note,
 	}
 
-	// Only when the user says where the money came from: one expense on that
-	// bank account, so its balance drops. Nothing is written against the card
-	// itself — its outstanding comes from the statement, not from ledger
-	// arithmetic.
+	// Only write a bank debit when the user says where the money came from.
 	if input.FromAccountID != nil {
 		var source models.Account
-		if err := database.DB.
-			Where("id = ? AND user_id = ?", *input.FromAccountID, userID).
+		if err := tx.Where("id = ? AND user_id = ?", *input.FromAccountID, statement.UserID).
 			First(&source).Error; err != nil {
-			c.JSON(http.StatusUnprocessableEntity, gin.H{
-				"error":  "invalid_payment",
-				"fields": gin.H{"from_account_id": "account not found"},
-			})
-			return
+			return models.CardStatementPayment{}, errPaymentSourceMissing
 		}
-		entry := newCardPaymentEntry(userID, input.FromAccountID, accountTypeMode(source.Type), input.Amount, statement.Currency, paidOn, input.Note)
-		if err := database.DB.Create(&entry).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_payment"})
-			return
+		entry := newCardPaymentEntry(statement.UserID, input.FromAccountID, accountTypeMode(source.Type), input.Amount, statement.Currency, paidOn, input.Note)
+		if err := tx.Create(&entry).Error; err != nil {
+			return models.CardStatementPayment{}, err
 		}
 		payment.BankEntryID = &entry.ID
 	}
-
-	if err := database.DB.Create(&payment).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_payment"})
-		return
+	if err := tx.Create(&payment).Error; err != nil {
+		return models.CardStatementPayment{}, err
 	}
-
-	if err := refreshStatementPaidAmount(&statement); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_record_payment"})
-		return
-	}
-	// Paid in full: its due and overdue reminders are done (P49).
-	if statement.Status == statementStatusPaid {
-		resolveCardBillReminders(statement.UserID, statement.ID)
-	}
-
-	respondWithStatement(c, &statement, true)
+	return payment, refreshStatementPaidAmountOn(tx, statement)
 }
 
 // newCardPaymentEntry is the money leaving the account a card bill was paid
@@ -505,45 +568,51 @@ func (s *Server) deleteCardStatementPayment(c *gin.Context) {
 	}
 
 	var statement models.CardStatement
-	if err := database.DB.
-		Where("id = ? AND user_id = ?", statementID, userID).
-		First(&statement).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "statement not found"})
-		return
-	}
-
-	var payment models.CardStatementPayment
-	if err := database.DB.
-		Where("id = ? AND user_id = ? AND statement_id = ?", paymentID, userID, statementID).
-		First(&payment).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "payment not found"})
-		return
-	}
-
-	if payment.BankEntryID != nil {
-		files := entryFiles(database.DB, userID, *payment.BankEntryID)
-		if err := database.DB.
-			Where("id = ? AND user_id = ?", *payment.BankEntryID, userID).
-			Delete(&models.Entry{}).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_payment"})
+	var files []string
+	var response cardStatementResponse
+	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockCardPaymentStatement(tx, statementID, userID, &statement); err != nil {
+			return err
+		}
+		var payment models.CardStatementPayment
+		err := tx.Where("id = ? AND user_id = ? AND statement_id = ?", paymentID, userID, statementID).
+			First(&payment).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errCardPaymentMissing
+		}
+		if err != nil {
+			return err
+		}
+		if err := tx.Delete(&payment).Error; err != nil {
+			return err
+		}
+		if payment.BankEntryID != nil {
+			files = entryFiles(tx, userID, *payment.BankEntryID)
+			if err := tx.Where("id = ? AND user_id = ?", *payment.BankEntryID, userID).
+				Delete(&models.Entry{}).Error; err != nil {
+				return err
+			}
+		}
+		if err := refreshStatementPaidAmountOn(tx, &statement); err != nil {
+			return err
+		}
+		response, err = buildStatementResponseOn(tx, &statement, &files)
+		return err
+	}); err != nil {
+		if errors.Is(err, errPaymentStatementMissing) || errors.Is(err, errCardPaymentMissing) {
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 			return
 		}
-		deleteLocalUploadFiles(files)
-	}
-	if err := database.DB.Delete(&payment).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_payment"})
-		return
-	}
-	if err := refreshStatementPaidAmount(&statement); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_delete_payment"})
+		if !respondStatementResponseError(c, err) {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_delete_payment"}, "failed_delete_payment", err)
+		}
 		return
 	}
 
-	respondWithStatement(c, &statement, false)
+	deleteLocalUploadFiles(files)
+	c.JSON(http.StatusOK, response)
 }
 
-// listUpcomingStatements is every unsettled bill across every card, soonest
-// due first — what the home screen and the notification tray read.
 func (s *Server) listUpcomingStatements(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
 
@@ -553,7 +622,7 @@ func (s *Server) listUpcomingStatements(c *gin.Context) {
 			[]string{statementStatusUnpaid, statementStatusPartial}).
 		Order("due_date ASC").
 		Find(&statements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_list_statements"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_statements"}, "failed_list_statements", err)
 		return
 	}
 
@@ -577,8 +646,12 @@ func (s *Server) listUpcomingStatements(c *gin.Context) {
 // payment rows and re-derives status from it. The rows are the record; this
 // keeps the cache from ever disagreeing with them.
 func refreshStatementPaidAmount(statement *models.CardStatement) error {
+	return refreshStatementPaidAmountOn(database.DB, statement)
+}
+
+func refreshStatementPaidAmountOn(db *gorm.DB, statement *models.CardStatement) error {
 	var total models.Money
-	if err := database.DB.Model(&models.CardStatementPayment{}).
+	if err := db.Model(&models.CardStatementPayment{}).
 		Select("COALESCE(SUM(amount), 0)").
 		Where("statement_id = ? AND user_id = ?", statement.ID, statement.UserID).
 		Scan(&total).Error; err != nil {
@@ -588,7 +661,7 @@ func refreshStatementPaidAmount(statement *models.CardStatement) error {
 	statement.PaidAmount = total
 	statement.Status = deriveStatementStatus(statement.Status, statement.TotalDue, total)
 
-	if err := database.DB.Model(statement).
+	if err := db.Model(statement).
 		Updates(map[string]any{
 			"paid_amount": statement.PaidAmount,
 			"status":      statement.Status,
@@ -601,9 +674,9 @@ func refreshStatementPaidAmount(statement *models.CardStatement) error {
 	// Removing a payment puts it back, so a deleted payment cannot leave the
 	// limit permanently freed for instalments that are owed again.
 	if statement.Status == statementStatusPaid {
-		return releaseEMIPrincipalForStatement(statement)
+		return releaseEMIPrincipalForStatement(db, statement)
 	}
-	return reblockEMIPrincipalForStatement(statement)
+	return reblockEMIPrincipalForStatement(db, statement)
 }
 
 // respondWithStatement reconciles, loads payments and writes the response.
@@ -622,28 +695,53 @@ func respondWithStatement(c *gin.Context, statement *models.CardStatement, creat
 // buildStatementResponse reconciles and loads payments. On failure it has
 // already written the error and returns false.
 func buildStatementResponse(c *gin.Context, statement *models.CardStatement) (cardStatementResponse, bool) {
-	reconciliation, err := reconcileStatement(statement)
+	var files []string
+	response, err := buildStatementResponseOn(database.DB, statement, &files)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_reconcile_statement"})
+		respondStatementResponseError(c, err)
 		return cardStatementResponse{}, false
+	}
+	deleteLocalUploadFiles(files)
+	return response, true
+}
+
+type statementResponseError struct {
+	code string
+	err  error
+}
+
+func (e statementResponseError) Error() string { return e.code }
+func (e statementResponseError) Unwrap() error { return e.err }
+
+func respondStatementResponseError(c *gin.Context, err error) bool {
+	var responseErr statementResponseError
+	if !errors.As(err, &responseErr) {
+		return false
+	}
+	fail(c, http.StatusInternalServerError, gin.H{"error": responseErr.code}, responseErr.code, responseErr.err)
+	return true
+}
+
+func buildStatementResponseOn(db *gorm.DB, statement *models.CardStatement, files *[]string) (cardStatementResponse, error) {
+	reconciliation, err := reconcileStatementOn(db, statement, files)
+	if err != nil {
+		return cardStatementResponse{}, statementResponseError{"failed_reconcile_statement", err}
 	}
 
 	var payments []models.CardStatementPayment
-	if err := database.DB.
+	if err := db.
 		Where("statement_id = ? AND user_id = ?", statement.ID, statement.UserID).
 		Order("paid_on DESC, id DESC").
 		Find(&payments).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_payments"})
-		return cardStatementResponse{}, false
+		return cardStatementResponse{}, statementResponseError{"failed_load_payments", err}
 	}
 	if payments == nil {
 		payments = []models.CardStatementPayment{}
 	}
 
-	imported, err := countStatementImports(statement.UserID, statement.ID)
+	imported, err := countStatementImports(db, statement.UserID, statement.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_statement"})
-		return cardStatementResponse{}, false
+		return cardStatementResponse{}, statementResponseError{"failed_load_statement", err}
 	}
 
 	today := truncateDate(time.Now()).Format(apiDateLayout)
@@ -655,7 +753,7 @@ func buildStatementResponse(c *gin.Context, statement *models.CardStatement) (ca
 		DaysToDue:      daysBetween(today, statement.DueDate),
 		Reconciliation: reconciliation,
 		Payments:       payments,
-	}, true
+	}, nil
 }
 
 // effectiveDueDay falls back to the statement day when the card has no due

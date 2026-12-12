@@ -48,15 +48,23 @@ func (s *Server) setAccountBalance(c *gin.Context) {
 		return
 	}
 
+	if account.LinkedAccountID != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"error":  "invalid_balance",
+			"fields": gin.H{"current_balance": linkedBalanceFieldMessage},
+		})
+		return
+	}
+
 	opening, err := openingForCurrentBalance(userID, account.ID, *input.CurrentBalance)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"}, "failed_load_account_activity", err)
 		return
 	}
 	if err := database.DB.Model(&account).Updates(map[string]any{
 		"balance": opening, "balance_tracked": true,
 	}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_save_balance"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_save_balance"}, "failed_save_balance", err)
 		return
 	}
 	account.Balance = opening
@@ -68,11 +76,19 @@ func (s *Server) setAccountBalance(c *gin.Context) {
 	monthStart, monthEnd := monthToDateWindow(now)
 	totals, err := loadAccountLedgerTotals(userID, monthStart, monthEnd)
 	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"}, "failed_load_account_activity", err)
+		return
+	}
+	// The answer has to match what the accounts list will say next, linked
+	// debit card and UPI spends included.
+	var ways []models.Account
+	if err := database.DB.Where("user_id = ? AND linked_account_id = ?", userID, account.ID).Find(&ways).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_load_account_activity"})
 		return
 	}
 	c.JSON(http.StatusOK, accountWithSummary{
 		Account: account,
-		Summary: summariseAccount(account, totals[account.ID], cardStatementContext{}, truncateDate(now).Format(apiDateLayout)),
+		Summary: summariseAccount(account, totals[account.ID], linkedWaysFor(account.ID, ways, totals),
+			cardStatementContext{}, truncateDate(now).Format(apiDateLayout)),
 	})
 }

@@ -53,7 +53,8 @@ func AuthMiddlewareWithConfig(cfg *config.Config) gin.HandlerFunc {
 			Where("token_hash = ? AND revoked_at IS NULL AND expires_at > ?", hashSessionToken(token), time.Now().UTC()).
 			Limit(1).
 			Find(&session).Error; err != nil {
-			c.AbortWithStatusJSON(500, gin.H{"error": "auth_session_lookup_failed"})
+			c.Abort()
+			fail(c, http.StatusInternalServerError, gin.H{"error": "auth_session_lookup_failed"}, "auth_session_lookup_failed", err)
 			return
 		}
 		if session.ID == 0 {

@@ -1,6 +1,7 @@
 package monitoring
 
 import (
+	"log/slog"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -77,6 +78,24 @@ func Flush(timeout time.Duration) bool {
 	return sentry.Flush(timeout)
 }
 
+func captureFailure(operation, kind string, fields []slog.Attr) {
+	event := sentry.NewEvent()
+	event.Level = sentry.LevelError
+	event.Exception = []sentry.Exception{{
+		Type:       "FinnriFailure",
+		Value:      operation + " (" + kind + ")",
+		Stacktrace: sentry.NewStacktrace(),
+	}}
+	event.Fingerprint = []string{operation, kind}
+	for _, field := range fields {
+		event.Extra[field.Key] = field.Value.Any()
+		if field.Key == "route" || field.Key == "source" {
+			event.Fingerprint = append(event.Fingerprint, field.Value.String())
+		}
+	}
+	sentry.CaptureEvent(event)
+}
+
 func sanitizeEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 	if event.Request != nil {
 		// Request metadata is useful; a personal-finance payload, query filter,
@@ -85,6 +104,8 @@ func sanitizeEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 		event.Request.Data = ""
 		event.Request.QueryString = ""
 		event.Request.Cookies = ""
+		event.Request.Headers = nil
+		event.Request.Env = nil
 	}
 	event.Extra = redactMap(event.Extra)
 	for name, context := range event.Contexts {

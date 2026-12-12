@@ -172,7 +172,7 @@ func (s *Server) listAdminUsers(c *gin.Context) {
 	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_count_users"})
+		fail(c, 500, gin.H{"error": "failed_count_users"}, "failed_count_users", err)
 		return
 	}
 	order := "created_at DESC"
@@ -186,7 +186,7 @@ func (s *Server) listAdminUsers(c *gin.Context) {
 	}
 	var users []models.User
 	if err := query.Order(order).Limit(pageSize).Offset((page - 1) * pageSize).Find(&users).Error; err != nil {
-		c.JSON(500, gin.H{"error": "failed_list_users"})
+		fail(c, 500, gin.H{"error": "failed_list_users"}, "failed_list_users", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"users": adminUserSummaries(users), "page": page, "page_size": pageSize, "total": total})
@@ -412,7 +412,7 @@ func (s *Server) getAdminUserCredits(c *gin.Context) {
 	_ = database.DB.Where("user_id = ?", id).Order("created_at DESC").Limit(200).Find(&ledger).Error
 	summary, err := buildCreditSummary(billing.SubjectForUser(id), true)
 	if err != nil {
-		c.JSON(500, gin.H{"error": "failed_load_credits"})
+		fail(c, 500, gin.H{"error": "failed_load_credits"}, "failed_load_credits", err)
 		return
 	}
 	c.JSON(200, gin.H{"summary": summary, "grants": grants, "ledger": ledger})
@@ -500,7 +500,7 @@ func (s *Server) createUserCreditAdjustment(c *gin.Context) {
 func (s *Server) listAdminIdentities(c *gin.Context) {
 	var rows []models.AdminUser
 	if database.DB.Preload("User").Order("created_at ASC").Find(&rows).Error != nil {
-		c.JSON(500, gin.H{"error": "failed_list_admin_users"})
+		fail(c, 500, gin.H{"error": "failed_list_admin_users"}, "failed_list_admin_users", nil)
 		return
 	}
 	c.JSON(200, gin.H{"admin_users": rows})
@@ -581,7 +581,7 @@ func (s *Server) updateAdminIdentity(c *gin.Context) {
 			if err := database.DB.Model(&models.AdminUser{}).
 				Where("role = ? AND disabled_at IS NULL AND id <> ?", models.AdminRoleOwner, id).
 				Count(&remaining).Error; err != nil {
-				c.JSON(500, gin.H{"error": "failed_count_owners"})
+				fail(c, 500, gin.H{"error": "failed_count_owners"}, "failed_count_owners", err)
 				return
 			}
 			if remaining == 0 {

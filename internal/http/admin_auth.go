@@ -76,7 +76,7 @@ func (s *Server) adminLogin(c *gin.Context) {
 	}
 	now := time.Now().UTC()
 	if err := clearExpiredLoginLock(&user, now); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_login_lock"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_login_lock"}, "failed_update_login_lock", err)
 		return
 	}
 	if user.LoginLockedUntil != nil && user.LoginLockedUntil.After(now) {
@@ -86,7 +86,7 @@ func (s *Server) adminLogin(c *gin.Context) {
 	if bcrypt.CompareHashAndPassword([]byte(user.PinHash), []byte(input.PIN)) != nil {
 		remaining, lockedUntil, err := recordFailedLoginAttempt(&user, now)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_login_attempts"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_login_attempts"}, "failed_update_login_attempts", err)
 			return
 		}
 		if lockedUntil != nil {
@@ -103,12 +103,12 @@ func (s *Server) adminLogin(c *gin.Context) {
 		return
 	}
 	if err := resetLoginLock(&user); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_update_login_lock"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_login_lock"}, "failed_update_login_lock", err)
 		return
 	}
 	token, expiresAt, err := issueAdminSession(user.ID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_create_session"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_session"}, "failed_create_session", err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"token": token, "expires_at": expiresAt, "user": safeAdminIdentity(user), "role": admin.Role})
@@ -125,7 +125,7 @@ func (s *Server) adminLogout(c *gin.Context) {
 		Where("token_hash = ? AND revoked_at IS NULL", hashSessionToken(token)).
 		Update("revoked_at", now)
 	if result.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed_revoke_session"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_revoke_session"}, "failed_revoke_session", nil)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"logged_out": true})

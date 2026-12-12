@@ -137,7 +137,7 @@ func (s *Server) handleParseReceipt(c *gin.Context) {
 	if model == "" {
 		model = s.cfg.OpenAILlmModel
 	}
-	fail := func(status int, code string, body gin.H) {
+	finishFailure := func(status int, code string, body gin.H, cause error) {
 		_, _ = creditService.FinalizeUsage(usageEvent.ID, billing.ProviderUsage{
 			Status:           billing.UsageStatusFailedAfterProvider,
 			ErrorCode:        code,
@@ -151,12 +151,16 @@ func (s *Server) handleParseReceipt(c *gin.Context) {
 		})
 		body["error"] = code
 		body["credits_charged"] = 0
+		if status >= http.StatusInternalServerError {
+			fail(c, status, body, code, cause)
+			return
+		}
 		c.JSON(status, body)
 	}
 
 	draft, summary, signals, err := decodeReceiptDraft(parsed)
 	if err != nil {
-		fail(http.StatusInternalServerError, "invalid_parse_response", gin.H{})
+		finishFailure(http.StatusInternalServerError, "invalid_parse_response", gin.H{}, err)
 		return
 	}
 	normalizeParsedDraft(draft, summary)
@@ -165,21 +169,21 @@ func (s *Server) handleParseReceipt(c *gin.Context) {
 	if amount, ok := draft["amount"].(float64); !ok || amount <= 0 {
 		// A receipt with no readable total is not a draft worth reviewing; the
 		// user would be re-typing the one number the photo was meant to give.
-		fail(http.StatusUnprocessableEntity, "receipt_unreadable", gin.H{
+		finishFailure(http.StatusUnprocessableEntity, "receipt_unreadable", gin.H{
 			"message":    "Finnri could not read a total on that receipt.",
 			"transcript": summary,
-		})
+		}, nil)
 		return
 	}
 
 	encoded, err := json.Marshal(draft)
 	if err != nil {
-		fail(http.StatusInternalServerError, "serialization_failed", gin.H{})
+		finishFailure(http.StatusInternalServerError, "serialization_failed", gin.H{}, err)
 		return
 	}
 	result, err := s.validator.Validate(gojsonschema.NewBytesLoader(encoded))
 	if err != nil {
-		fail(http.StatusInternalServerError, "validation_failed", gin.H{})
+		finishFailure(http.StatusInternalServerError, "validation_failed", gin.H{}, err)
 		return
 	}
 	if !result.Valid() {
@@ -190,7 +194,7 @@ func (s *Server) handleParseReceipt(c *gin.Context) {
 				details = append(details, problem.String())
 			}
 			log.Printf("receipt parse schema_invalid: %v", details)
-			fail(http.StatusUnprocessableEntity, "schema_invalid", gin.H{"transcript": summary})
+			finishFailure(http.StatusUnprocessableEntity, "schema_invalid", gin.H{"transcript": summary}, nil)
 			return
 		}
 		log.Printf("receipt parse schema_invalid recovered by dropping %v", dropped)
@@ -199,7 +203,7 @@ func (s *Server) handleParseReceipt(c *gin.Context) {
 
 	credits, err := s.finalizeParseSuccess(creditService, usageEvent.ID, subject, action.Code, 0, len(encoded), 0, usage)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"})
+		fail(c, http.StatusInternalServerError, gin.H{"error": "credit_finalization_failed"}, "credit_finalization_failed", err)
 		return
 	}
 	for key, value := range credits {

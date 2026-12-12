@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -20,18 +21,37 @@ import (
 // to be added to uploadReferenceOwners, or its files can be adopted by another
 // user and removed while it still shows them.
 
+type uploadReference struct {
+	UserID uint
+	Scope  string
+}
+
 // uploadReferenceOwners returns the owner of every record that names this file.
-// Each query narrows in SQL and then compares exactly in Go.
 func uploadReferenceOwners(name string) ([]uint, error) {
-	pattern := "%" + name + "%"
+	references, err := uploadReferences(name)
+	if err != nil {
+		return nil, err
+	}
 	var owners []uint
+	for _, reference := range references {
+		owners = append(owners, reference.UserID)
+	}
+	return owners, nil
+}
+
+// uploadReferences returns every record that names this file: entries first,
+// then split bills, group photos and feedback. Each query narrows in SQL, on a
+// trigram index in Postgres, and then compares exactly in Go.
+func uploadReferences(name string) ([]uploadReference, error) {
+	pattern := "%" + name + "%"
+	var references []uploadReference
 	for _, source := range []struct {
-		model  any
-		column string
+		model         any
+		column, scope string
 	}{
-		{&models.Entry{}, "attachment"},
-		{&models.SplitBill{}, "attachment"},
-		{&models.SplitGroup{}, "photo_url"},
+		{&models.Entry{}, "attachment", uploadScopeEntry},
+		{&models.SplitBill{}, "attachment", uploadScopeSplitBill},
+		{&models.SplitGroup{}, "photo_url", uploadScopeGroupPhoto},
 	} {
 		var rows []struct {
 			UserID uint
@@ -45,7 +65,7 @@ func uploadReferenceOwners(name string) ([]uint, error) {
 		}
 		for _, row := range rows {
 			if namesUpload(row.Value, name) {
-				owners = append(owners, row.UserID)
+				references = append(references, uploadReference{row.UserID, source.scope})
 			}
 		}
 	}
@@ -58,10 +78,10 @@ func uploadReferenceOwners(name string) ([]uint, error) {
 	}
 	for _, report := range reports {
 		if slices.ContainsFunc(report.Attachments, func(value string) bool { return namesUpload(value, name) }) {
-			owners = append(owners, report.UserID)
+			references = append(references, uploadReference{report.UserID, uploadScopeFeedback})
 		}
 	}
-	return owners, nil
+	return references, nil
 }
 
 func namesUpload(value, name string) bool {
@@ -73,15 +93,26 @@ func namesUpload(value, name string) bool {
 //
 // Seeing a file's name is not owning it: a group member sees the name of a
 // shared receipt, and naming it on a record of their own would keep their access
-// after they left. So a file is theirs to use when a record of theirs already
-// names it, or when no record does, which is what a fresh upload looks like.
-// Values that are not files on this server grant nothing and pass through.
+// after they left. So a file is theirs to use when they uploaded it or a record
+// of theirs already names it. When no record names it, only its uploader may
+// take it; one whose uploader is unknown is open for ownerlessUploadWindow.
+// Values that are not files on this server grant nothing and pass through; a
+// value that points below uploads/ at anything but uploads/<name> is refused.
 func userMayAttach(userID uint, value string) (bool, error) {
 	path, ok := localUploadPathFromAttachment(value)
 	if !ok {
 		return true, nil
 	}
 	base := filepath.Base(path)
+	// Only where the server puts files: uploads/<name>, nothing deeper. A deeper
+	// path with a real file's name at the end named that file to every lookup
+	// here, which go by the last part, while the delete went by the whole path:
+	// it found no file, called that removed and dropped the file's record, so
+	// the file stopped counting against its uploader. It also keeps a record
+	// from naming anything in uploads/.trash.
+	if path != filepath.Join(uploadDir, base) {
+		return false, nil
+	}
 	name, ok := safeUploadName(strings.ToLower(base))
 	if !ok {
 		return true, nil
@@ -92,11 +123,26 @@ func userMayAttach(userID uint, value string) (bool, error) {
 	if base != name || !strings.Contains(value, name) {
 		return false, nil
 	}
+	upload, recorded, err := findUpload(name)
+	if err != nil {
+		return false, err
+	}
+	if recorded && upload.UserID != nil && *upload.UserID == userID {
+		return true, nil
+	}
 	owners, err := uploadReferenceOwners(name)
 	if err != nil {
 		return false, err
 	}
-	return len(owners) == 0 || slices.Contains(owners, userID), nil
+	if len(owners) > 0 {
+		return slices.Contains(owners, userID), nil
+	}
+	// No record at all: the backfill has not reached this file, or there is no
+	// such file.
+	if !recorded {
+		return true, nil
+	}
+	return upload.UserID == nil && time.Since(upload.CreatedAt) < ownerlessUploadWindow, nil
 }
 
 // ensureAttachable writes the error response and returns false when any of the
@@ -106,7 +152,7 @@ func ensureAttachable(c *gin.Context, userID uint, errorCode, field string, valu
 		allowed, err := userMayAttach(userID, value)
 		if err != nil {
 			log.Printf("failed_attachment_lookup err=%v", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "attachment_lookup_failed"})
+			fail(c, http.StatusInternalServerError, gin.H{"error": "attachment_lookup_failed"}, "attachment_lookup_failed", err)
 			return false
 		}
 		if !allowed {
@@ -114,7 +160,15 @@ func ensureAttachable(c *gin.Context, userID uint, errorCode, field string, valu
 			return false
 		}
 	}
+	markUploadUsed(uploadScopeByError[errorCode], values...)
 	return true
+}
+
+var uploadScopeByError = map[string]string{
+	"invalid_entry":       uploadScopeEntry,
+	"invalid_split_bill":  uploadScopeSplitBill,
+	"invalid_split_group": uploadScopeGroupPhoto,
+	"invalid_feedback":    uploadScopeFeedback,
 }
 
 // optionalValue lets a field the request omitted pass the check.
