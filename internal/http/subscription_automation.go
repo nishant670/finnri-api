@@ -70,7 +70,7 @@ func syncPaidSubscriptionCreditTranches(now time.Time) (int, error) {
 func syncAllSubscriptionAutomation(now time.Time) (int, error) {
 	var userIDs []uint
 	if err := database.DB.Model(&models.Subscription{}).
-		Where("status = ? AND autopay = ? AND next_due_date <= ?", subscriptionStatusActive, true, truncateDate(now).Format("2006-01-02")).
+		Where("status = ? AND autopay = ? AND next_due_date <= ?", subscriptionStatusActive, true, indiaToday(now)).
 		Distinct("user_id").Pluck("user_id", &userIDs).Error; err != nil {
 		return 0, err
 	}
@@ -88,7 +88,7 @@ func syncAllSubscriptionAutomation(now time.Time) (int, error) {
 func syncSubscriptionAutomation(userID uint, today time.Time) ([]models.SubscriptionOccurrence, error) {
 	var subscriptions []models.Subscription
 	if err := database.DB.Preload("Account").
-		Where("user_id = ? AND status = ? AND autopay = ? AND next_due_date <= ?", userID, subscriptionStatusActive, true, truncateDate(today).Format("2006-01-02")).
+		Where("user_id = ? AND status = ? AND autopay = ? AND next_due_date <= ?", userID, subscriptionStatusActive, true, indiaToday(today)).
 		Order("next_due_date asc").Find(&subscriptions).Error; err != nil {
 		return nil, err
 	}
@@ -98,7 +98,7 @@ func syncSubscriptionAutomation(userID uint, today time.Time) ([]models.Subscrip
 		subscription := &subscriptions[index]
 		for attempts := 0; attempts < 366; attempts++ {
 			dueDate, err := parseAPIDate(subscription.NextDueDate)
-			if err != nil || dueDate.After(truncateDate(today)) {
+			if err != nil || dueDate.After(indiaDay(today)) {
 				break
 			}
 			occurrence, didCreate, err := createSubscriptionOccurrence(subscription, dueDate)

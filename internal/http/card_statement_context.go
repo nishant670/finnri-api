@@ -168,5 +168,5 @@ func summariseCurrentStatement(statement models.CardStatement, today string) cur
 // todayString is the date the summary is computed against, factored out so
 // tests can be explicit about what day it is.
 func todayString() string {
-	return truncateDate(time.Now()).Format(apiDateLayout)
+	return indiaToday(time.Now())
 }

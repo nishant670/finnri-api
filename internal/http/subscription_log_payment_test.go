@@ -21,7 +21,8 @@ func TestCreatingRecurringCanLogThePaymentAlreadyMade(t *testing.T) {
 	router := smokeRouter(t)
 	user, token := createPaidBillingTestUserSession(t)
 
-	today := time.Now().UTC()
+	// The server's "today" is India's (API-12), not the UTC clock's.
+	today := indiaDay(time.Now())
 	todayISO := today.Format("2006-01-02")
 	nextMonth := today.AddDate(0, 1, 0).Format("2006-01-02")
 	ppf := func(nextDue, logOn string) map[string]any {
@@ -105,7 +106,7 @@ func TestAutopaySkipsAPaymentAlreadyLogged(t *testing.T) {
 	if err := database.DB.Create(&account).Error; err != nil {
 		t.Fatal(err)
 	}
-	todayISO := time.Now().UTC().Format("2006-01-02")
+	todayISO := indiaToday(time.Now())
 	created := performJSONRequest[subscriptionResponse](t, router, http.MethodPost,
 		"/v1/subscriptions", token, map[string]any{
 			"name":             "Nifty 50 SIP",

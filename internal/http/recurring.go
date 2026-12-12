@@ -249,7 +249,7 @@ func paymentsSince(subscription models.Subscription, today time.Time) int {
 	if err != nil {
 		return 0
 	}
-	until := truncateDate(today)
+	until := indiaDay(today)
 	if last, err := parseAPIDate(subscription.LastChargedDate); err == nil {
 		until = last
 	}

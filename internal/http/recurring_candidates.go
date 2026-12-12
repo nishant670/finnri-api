@@ -297,9 +297,9 @@ func createSubscriptionFromCandidate(
 func nextDueDateFromCandidate(candidate DashboardRecurringCandidate, interval string, now time.Time) string {
 	next, err := parseAPIDate(candidate.NextExpectedDate)
 	if err != nil {
-		next = addSubscriptionInterval(truncateDate(now), interval)
+		next = addSubscriptionInterval(indiaDay(now), interval)
 	}
-	today := truncateDate(now)
+	today := indiaDay(now)
 	for next.Before(today) {
 		next = addSubscriptionInterval(next, interval)
 	}
