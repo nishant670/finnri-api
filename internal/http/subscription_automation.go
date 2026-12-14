@@ -69,6 +69,10 @@ func syncPaidSubscriptionCreditTranches(now time.Time) (int, error) {
 	return created, nil
 }
 
+// syncAllSubscriptionAutomation runs autopay for everyone with a payment due.
+// A failure for one person is kept for the caller to report and the rest still
+// run: the same item can fail every minute, and stopping there would hold up
+// everyone after it for as long as it does. The error is the first one.
 func syncAllSubscriptionAutomation(now time.Time) (int, error) {
 	var userIDs []uint
 	if err := database.DB.Model(&models.Subscription{}).
@@ -77,16 +81,20 @@ func syncAllSubscriptionAutomation(now time.Time) (int, error) {
 		return 0, err
 	}
 	total := 0
+	var failed error
 	for _, userID := range userIDs {
 		created, err := syncSubscriptionAutomation(userID, now)
-		if err != nil {
-			return total, err
-		}
 		total += len(created)
+		if err != nil && failed == nil {
+			failed = err
+		}
 	}
-	return total, nil
+	return total, failed
 }
 
+// syncSubscriptionAutomation makes one person's due payments. An item that
+// fails is logged and left where it was for the next run, and their other items
+// still go through; the error is the first one.
 func syncSubscriptionAutomation(userID uint, today time.Time) ([]models.SubscriptionOccurrence, error) {
 	// Only which schedules look due. Everything a payment is made from is read
 	// again, under a lock, when it is made.
@@ -98,13 +106,18 @@ func syncSubscriptionAutomation(userID uint, today time.Time) ([]models.Subscrip
 	}
 
 	created := []models.SubscriptionOccurrence{}
+	var failed error
 	for _, subscriptionID := range due {
 		// Each missed period is its own transaction, so a failure part-way
 		// through a catch-up keeps the payments already made.
 		for attempts := 0; attempts < 366; attempts++ {
 			payment, err := advanceAutopay(userID, subscriptionID, today)
 			if err != nil {
-				return created, err
+				log.Printf("[WARN] autopay failed user=%d subscription=%d: %s", userID, subscriptionID, monitoring.ErrorKind(err))
+				if failed == nil {
+					failed = err
+				}
+				break // later periods of this item wait for this one
 			}
 			if payment.created {
 				created = append(created, payment.occurrence)
@@ -119,7 +132,7 @@ func syncSubscriptionAutomation(userID uint, today time.Time) ([]models.Subscrip
 			}
 		}
 	}
-	return created, nil
+	return created, failed
 }
 
 // autopayPayment is what one step of a schedule did, once it is committed.

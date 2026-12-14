@@ -337,3 +337,40 @@ func TestAutopayPushFollowsTheCommit(t *testing.T) {
 		t.Fatal("no push reached Expo")
 	}
 }
+
+// One item that fails on every run must not hold up the rest: neither the
+// person's other payments nor anyone whose turn comes after theirs.
+func TestAutopayOneFailingItemDoesNotBlockTheRest(t *testing.T) {
+	first := useAutopayDatabase(t)
+	second, _ := createBillingTestUserSession(t)
+	broken := autopayLoan(t, first.ID, 12, 4)
+	sameUser := autopayLoan(t, first.ID, 12, 4)
+	nextUser := autopayLoan(t, second.ID, 12, 4)
+	if err := database.DB.Exec(fmt.Sprintf(`CREATE TRIGGER refuse_schedule BEFORE UPDATE ON subscriptions
+		WHEN OLD.id = %d BEGIN SELECT RAISE(ABORT, 'refused'); END`, broken.ID)).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		total, err := syncAllSubscriptionAutomation(mustDate(t, "2026-09-02"))
+		if err == nil {
+			t.Fatal("the failure should still be reported")
+		}
+		t.Logf("added %d: %v", total, err)
+	}
+	for _, loan := range []models.Subscription{broken, sameUser, nextUser} {
+		stored := storedSubscription(t, loan.ID)
+		paid, next := 5, "2026-10-02"
+		if loan.ID == broken.ID {
+			paid, next = 4, "2026-09-02"
+		}
+		if stored.InstalmentsPaid != paid || stored.NextDueDate != next {
+			t.Errorf("loan %d: paid=%d next=%s, want paid=%d next=%s", loan.ID, stored.InstalmentsPaid, stored.NextDueDate, paid, next)
+		}
+	}
+	var entries int64
+	database.DB.Model(&models.Entry{}).Count(&entries)
+	if entries != 2 {
+		t.Errorf("%d entries, want one each for the two that work", entries)
+	}
+}
