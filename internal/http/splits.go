@@ -346,6 +346,9 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	var friend models.SplitFriend
 	var member models.SplitGroupMember
 	var userMember models.SplitGroupUserMember
+	// Whether this accept put them in the group, as opposed to finding them
+	// already there. Only an arrival is news to the owner.
+	joined := false
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		found, err := resolveSplitGroupFriendForUser(tx, owner, group, user)
 		if err != nil {
@@ -398,6 +401,9 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 			if err := tx.Create(&member).Error; err != nil {
 				return err
 			}
+			// Taking somebody off the roster leaves their user membership
+			// active, so the roster row is what says they came back.
+			joined = true
 		}
 		err = tx.Where("group_id = ? AND user_id = ?", group.ID, user.ID).
 			First(&userMember).Error
@@ -414,7 +420,9 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 			if err := tx.Create(&userMember).Error; err != nil {
 				return err
 			}
+			joined = true
 		} else if userMember.Status != "active" || userMember.Role != "member" {
+			joined = joined || userMember.Status != "active"
 			userMember.Status = "active"
 			userMember.Role = "member"
 			if err := tx.Save(&userMember).Error; err != nil {
@@ -448,13 +456,17 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	// account, the request to accept it can reach them.
 	linkEMIPayersForJoinedMember(database.DB, group.ID, friend.ID, time.Now())
 
-	_ = createNotification(
-		owner.ID,
-		"split.group_invite.accepted",
-		fmt.Sprintf("%s joined %s", displayNameForUser(user), group.Name),
-		fmt.Sprintf("%s accepted your Finnri split group invite.", displayNameForUser(user)),
-		fmt.Sprintf("/split/groups/%d", group.ID),
-	)
+	// An invite link stays live, so somebody already in the group can accept it
+	// again. The owner has been told about them once.
+	if joined {
+		_ = createNotification(
+			owner.ID,
+			"split.group_invite.accepted",
+			fmt.Sprintf("%s joined %s", displayNameForUser(user), group.Name),
+			fmt.Sprintf("%s accepted your Finnri split group invite.", displayNameForUser(user)),
+			fmt.Sprintf("/split/groups/%d", group.ID),
+		)
+	}
 
 	_ = database.DB.Preload("Members.Friend").First(&group, group.ID).Error
 	applySplitGroupViewerPermissions(&group, userID)
