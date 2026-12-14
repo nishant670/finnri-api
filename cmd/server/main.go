@@ -73,6 +73,14 @@ func main() {
 	}
 	select {
 	case <-jobsDone:
+		// Requests and jobs both start pushes, so this comes after both. With
+		// no grace left, something may still be starting them: just leave.
+		if ctx.Err() != nil {
+			break
+		}
+		if err := httpserver.WaitForPushes(ctx); err != nil {
+			log.Printf("pushes did not finish within %s", shutdownGrace)
+		}
 	case <-ctx.Done():
 		log.Printf("background jobs did not finish within %s", shutdownGrace)
 	}

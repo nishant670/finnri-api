@@ -37,7 +37,7 @@ func createNotification(userID uint, notificationType, title, body, actionURL st
 		return err
 	}
 	if !notificationStaysInApp(notification.Type) {
-		go sendUserPush(database.DB, userID, notification.Title, notification.Body, map[string]any{
+		startUserPush(database.DB, userID, notification.Title, notification.Body, map[string]any{
 			"action_url": notification.ActionURL,
 			"type":       notification.Type,
 		})

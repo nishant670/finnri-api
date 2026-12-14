@@ -492,6 +492,6 @@ func sendFirstWeekStep(user models.User, now time.Time, location *time.Location)
 	if err != nil || kind == firstWeekKindSkipped {
 		return false, err
 	}
-	go sendUserPush(database.DB, user.ID, title, body, map[string]any{"action_url": action, "type": notificationType})
+	startUserPush(database.DB, user.ID, title, body, map[string]any{"action_url": action, "type": notificationType})
 	return true, nil
 }

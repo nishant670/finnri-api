@@ -2,6 +2,7 @@ package http
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -86,51 +88,33 @@ func syncAllSubscriptionAutomation(now time.Time) (int, error) {
 }
 
 func syncSubscriptionAutomation(userID uint, today time.Time) ([]models.SubscriptionOccurrence, error) {
-	var subscriptions []models.Subscription
-	if err := database.DB.Preload("Account").
+	// Only which schedules look due. Everything a payment is made from is read
+	// again, under a lock, when it is made.
+	var due []uint
+	if err := database.DB.Model(&models.Subscription{}).
 		Where("user_id = ? AND status = ? AND autopay = ? AND next_due_date <= ?", userID, subscriptionStatusActive, true, indiaToday(today)).
-		Order("next_due_date asc").Find(&subscriptions).Error; err != nil {
+		Order("next_due_date asc").Pluck("id", &due).Error; err != nil {
 		return nil, err
 	}
 
 	created := []models.SubscriptionOccurrence{}
-	for index := range subscriptions {
-		subscription := &subscriptions[index]
+	for _, subscriptionID := range due {
+		// Each missed period is its own transaction, so a failure part-way
+		// through a catch-up keeps the payments already made.
 		for attempts := 0; attempts < 366; attempts++ {
-			dueDate, err := parseAPIDate(subscription.NextDueDate)
-			if err != nil || dueDate.After(indiaDay(today)) {
-				break
-			}
-			occurrence, didCreate, err := createSubscriptionOccurrence(subscription, dueDate)
+			payment, err := advanceAutopay(userID, subscriptionID, today)
 			if err != nil {
 				return created, err
 			}
-			if didCreate {
-				created = append(created, occurrence)
-				go sendOccurrencePush(occurrence)
+			if payment.created {
+				created = append(created, payment.occurrence)
+				_ = maybeCreateBudgetAlertsForEntry(payment.occurrence.Entry)
+				startOccurrencePush(payment.occurrence)
 			}
-			subscription.LastChargedDate = dueDate.Format("2006-01-02")
-			subscription.NextDueDate = addSubscriptionInterval(dueDate, subscription.BillingInterval).Format("2006-01-02")
-			updates := map[string]any{
-				"last_charged_date": subscription.LastChargedDate,
-				"next_due_date":     subscription.NextDueDate,
+			if payment.finished {
+				notifyRecurringCompleted(payment.subscription)
 			}
-			finished := false
-			if didCreate && subscription.TotalInstalments > 0 {
-				subscription.InstalmentsPaid++
-				updates["instalments_paid"] = subscription.InstalmentsPaid
-				// The last instalment closes the schedule so nothing is
-				// generated past the end of the loan.
-				if subscription.InstalmentsPaid >= subscription.TotalInstalments {
-					updates["status"] = subscriptionStatusCancelled
-					finished = true
-				}
-			}
-			if err := database.DB.Model(&models.Subscription{}).Where("id = ?", subscription.ID).Updates(updates).Error; err != nil {
-				return created, err
-			}
-			if finished {
-				notifyRecurringCompleted(*subscription)
+			if !payment.advanced {
 				break
 			}
 		}
@@ -138,57 +122,142 @@ func syncSubscriptionAutomation(userID uint, today time.Time) ([]models.Subscrip
 	return created, nil
 }
 
-func createSubscriptionOccurrence(subscription *models.Subscription, dueDate time.Time) (models.SubscriptionOccurrence, bool, error) {
+// autopayPayment is what one step of a schedule did, once it is committed.
+type autopayPayment struct {
+	subscription models.Subscription
+	occurrence   models.SubscriptionOccurrence
+	created      bool // an entry was written
+	finished     bool // the schedule has just closed: nothing is left to pay
+	advanced     bool // the due date moved, so the next one may be due too
+}
+
+// advanceAutopay makes the one payment that is due and moves the schedule past
+// it, in a single transaction: the entry, its occurrence and notification, the
+// next due date and the instalment count are all there, or none of them are
+// (API-6). They used to be two steps, and a stop in between left an EMI in the
+// ledger that the loan never counted, so it ran one EMI too long.
+//
+// The row is locked and read again first. The minute job and the app's own
+// sync can run at once, and a person can cancel or edit the item in between,
+// so a copy read earlier says nothing about what is due now.
+//
+// Pushes and alerts are the caller's, after this has committed.
+func advanceAutopay(userID, subscriptionID uint, today time.Time) (autopayPayment, error) {
+	var payment autopayPayment
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		subscription, err := lockSubscription(tx, userID, subscriptionID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil // deleted meanwhile
+		}
+		if err != nil {
+			return err
+		}
+		if subscription.Status != subscriptionStatusActive || !subscription.AutoPay {
+			return nil
+		}
+		dueDate, err := parseAPIDate(subscription.NextDueDate)
+		if err != nil || dueDate.After(indiaDay(today)) {
+			return nil
+		}
+
+		updates := map[string]any{}
+		if subscription.TotalInstalments > 0 && subscription.InstalmentsPaid >= subscription.TotalInstalments {
+			// Saved as active with every instalment paid. One more would take
+			// the count past the total, which the database refuses, so it
+			// would fail on every run. There is nothing left to pay: close it.
+			payment.finished = true
+		} else {
+			occurrence, didCreate, err := createSubscriptionOccurrence(tx, &subscription, dueDate)
+			if err != nil {
+				return err
+			}
+			payment.occurrence, payment.created, payment.advanced = occurrence, didCreate, true
+			subscription.LastChargedDate = dueDate.Format("2006-01-02")
+			subscription.NextDueDate = addSubscriptionInterval(dueDate, subscription.BillingInterval).Format("2006-01-02")
+			updates["last_charged_date"] = subscription.LastChargedDate
+			updates["next_due_date"] = subscription.NextDueDate
+			// A date that already had its payment was counted when that payment
+			// was made (the person moved the due date back over it).
+			if didCreate && subscription.TotalInstalments > 0 {
+				subscription.InstalmentsPaid++
+				updates["instalments_paid"] = subscription.InstalmentsPaid
+				payment.finished = subscription.InstalmentsPaid >= subscription.TotalInstalments
+			}
+		}
+		// The last instalment closes the schedule so nothing is generated past
+		// the end of the loan.
+		if payment.finished {
+			subscription.Status = subscriptionStatusCancelled
+			updates["status"] = subscriptionStatusCancelled
+			payment.advanced = false
+		}
+		payment.subscription = subscription
+		return tx.Model(&models.Subscription{}).Where("id = ?", subscription.ID).Updates(updates).Error
+	})
+	if err != nil {
+		return autopayPayment{}, err
+	}
+	return payment, nil
+}
+
+// lockSubscription reads one of the user's recurring items and holds its row
+// until tx ends. Whatever reads a schedule and then writes it back goes
+// through here, so autopay, marking paid and editing take turns.
+func lockSubscription(tx *gorm.DB, userID, id uint) (models.Subscription, error) {
+	var subscription models.Subscription
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Account").
+		Where("id = ? AND user_id = ?", id, userID).First(&subscription).Error
+	return subscription, err
+}
+
+// createSubscriptionOccurrence writes the entry for one due date, with its
+// occurrence and notification, unless that date already has one. It is part of
+// the caller's transaction, which also moves the schedule.
+func createSubscriptionOccurrence(tx *gorm.DB, subscription *models.Subscription, dueDate time.Time) (models.SubscriptionOccurrence, bool, error) {
 	var occurrence models.SubscriptionOccurrence
 	due := dueDate.Format("2006-01-02")
-	didCreate := false
-	err := database.DB.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Preload("Entry").Preload("Subscription").
-			Where("user_id = ? AND subscription_id = ? AND due_date = ?", subscription.UserID, subscription.ID, due).
-			First(&occurrence).Error; err == nil {
-			return nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-
-		entry := newSubscriptionEntry(*subscription, due)
-		if err := tx.Create(&entry).Error; err != nil {
-			return err
-		}
-
-		occurrence = models.SubscriptionOccurrence{
-			UserID: subscription.UserID, SubscriptionID: subscription.ID,
-			EntryID: entry.ID, DueDate: due, Status: subscriptionOccurrencePending,
-		}
-		if err := tx.Create(&occurrence).Error; err != nil {
-			return err
-		}
-		notification := models.Notification{
-			UserID: subscription.UserID, Type: subscriptionAutopayNotificationType,
-			Title:     recurringAutopayTitle(subscription.Kind),
-			Body:      recurringAutopayBody(*subscription),
-			ActionURL: fmt.Sprintf("/subscription-occurrences/%d", occurrence.ID),
-			// The charge and its day, so a stack of autopays can list each one
-			// with its figure instead of re-reading the sentence (P48).
-			Amount:  moneyPointer(subscription.Amount),
-			DueDate: datePointer(due),
-		}
-		if err := tx.Create(&notification).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&occurrence).Update("notification_id", notification.ID).Error; err != nil {
-			return err
-		}
-		occurrence.NotificationID = &notification.ID
-		occurrence.Entry = entry
-		occurrence.Subscription = *subscription
-		didCreate = true
-		return nil
-	})
-	if err == nil && didCreate {
-		_ = maybeCreateBudgetAlertsForEntry(occurrence.Entry)
+	err := tx.Preload("Entry").Preload("Subscription").
+		Where("user_id = ? AND subscription_id = ? AND due_date = ?", subscription.UserID, subscription.ID, due).
+		First(&occurrence).Error
+	if err == nil {
+		return occurrence, false, nil
 	}
-	return occurrence, didCreate, err
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return occurrence, false, err
+	}
+
+	entry := newSubscriptionEntry(*subscription, due)
+	if err := tx.Create(&entry).Error; err != nil {
+		return occurrence, false, err
+	}
+
+	occurrence = models.SubscriptionOccurrence{
+		UserID: subscription.UserID, SubscriptionID: subscription.ID,
+		EntryID: entry.ID, DueDate: due, Status: subscriptionOccurrencePending,
+	}
+	if err := tx.Create(&occurrence).Error; err != nil {
+		return occurrence, false, err
+	}
+	notification := models.Notification{
+		UserID: subscription.UserID, Type: subscriptionAutopayNotificationType,
+		Title:     recurringAutopayTitle(subscription.Kind),
+		Body:      recurringAutopayBody(*subscription),
+		ActionURL: fmt.Sprintf("/subscription-occurrences/%d", occurrence.ID),
+		// The charge and its day, so a stack of autopays can list each one
+		// with its figure instead of re-reading the sentence (P48).
+		Amount:  moneyPointer(subscription.Amount),
+		DueDate: datePointer(due),
+	}
+	if err := tx.Create(&notification).Error; err != nil {
+		return occurrence, false, err
+	}
+	if err := tx.Model(&occurrence).Update("notification_id", notification.ID).Error; err != nil {
+		return occurrence, false, err
+	}
+	occurrence.NotificationID = &notification.ID
+	occurrence.Entry = entry
+	occurrence.Subscription = *subscription
+	return occurrence, true, nil
 }
 
 // newSubscriptionEntry is the transaction one payment of a recurring item
@@ -468,12 +537,12 @@ func recurringAutopayBody(subscription models.Subscription) string {
 	return fmt.Sprintf("Added %s for %s from %s. Confirm it or open it to make changes.", subscription.Name, rupeesForCopy(subscription.Amount), occurrenceAccountLabel(subscription))
 }
 
-func sendOccurrencePush(occurrence models.SubscriptionOccurrence) {
+func startOccurrencePush(occurrence models.SubscriptionOccurrence) {
 	title := "Autopay transaction added"
 	if strings.EqualFold(occurrence.Entry.Type, "income") {
 		title = "Income added"
 	}
-	sendUserPush(database.DB, occurrence.UserID, title, fmt.Sprintf("%s was added for %s. Confirm or review it in Finnri.", occurrence.Entry.Title, rupeesForCopy(occurrence.Entry.Amount)), map[string]any{
+	startUserPush(database.DB, occurrence.UserID, title, fmt.Sprintf("%s was added for %s. Confirm or review it in Finnri.", occurrence.Entry.Title, rupeesForCopy(occurrence.Entry.Amount)), map[string]any{
 		"action_url": fmt.Sprintf("/subscription-occurrences/%d", occurrence.ID), "type": subscriptionAutopayNotificationType, "occurrence_id": occurrence.ID, "entry_id": occurrence.EntryID,
 	})
 }
@@ -506,10 +575,17 @@ type expoPushTickets struct {
 //
 // data should carry "type": it picks the Android category here, and the app
 // uses it to choose the screen a tap opens.
+//
+// It blocks until Expo answers, so callers use startUserPush. The whole send,
+// reading the phones included, has pushSendLimit.
 func sendUserPush(db *gorm.DB, userID uint, title, body string, data map[string]any) {
 	if db == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), pushSendLimit)
+	defer cancel()
+	unbounded := db
+	db = db.WithContext(ctx)
 	var devices []models.PushDevice
 	if err := db.Where("user_id = ? AND active = ?", userID, true).Find(&devices).Error; err != nil {
 		log.Printf("[WARN] push skipped user=%d: loading devices failed: %v", userID, err)
@@ -529,7 +605,7 @@ func sendUserPush(db *gorm.DB, userID uint, title, body string, data map[string]
 		})
 	}
 	payload, _ := json.Marshal(messages)
-	req, err := http.NewRequest(http.MethodPost, expoPushURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, expoPushURL, bytes.NewReader(payload))
 	if err != nil {
 		return
 	}
@@ -564,5 +640,6 @@ func sendUserPush(db *gorm.DB, userID uint, title, body string, data map[string]
 			userID, device.ID, device.Platform, ticket.Details.Error, ticket.Message)
 		deactivateGonePushDevice(db, device, ticket.Details.Error)
 	}
-	schedulePushReceiptCheck(db, userID, pending)
+	// Not db: the check runs long after ctx has ended.
+	schedulePushReceiptCheck(unbounded, userID, pending)
 }

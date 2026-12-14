@@ -192,15 +192,34 @@ func (s *Server) updateSubscription(c *gin.Context) {
 		}
 	}
 
-	input.apply(&subscription)
-	if !input.GoalID.Set && subscription.GoalID != nil && subscription.Kind != recurringKindInvestment {
-		// No longer an investment: it stops counting towards the goal.
-		subscription.GoalID = nil
+	applyInput := func(subscription *models.Subscription) {
+		input.apply(subscription)
+		if !input.GoalID.Set && subscription.GoalID != nil && subscription.Kind != recurringKindInvestment {
+			// No longer an investment: it stops counting towards the goal.
+			subscription.GoalID = nil
+		}
 	}
+	applyInput(&subscription)
 	if respondSubscriptionGoalProblem(c, userID, subscription) {
 		return
 	}
-	if err := database.DB.Save(&subscription).Error; err != nil {
+	// The whole row is saved, so it is read again under a lock first: what the
+	// input leaves out (the instalments paid, say) must not go back to what it
+	// was before an autopay run that overlapped this edit.
+	err = database.DB.Transaction(func(tx *gorm.DB) error {
+		current, err := lockSubscription(tx, userID, subscription.ID)
+		if err != nil {
+			return err
+		}
+		applyInput(&current)
+		subscription = current
+		return tx.Omit("Account").Save(&subscription).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "subscription not found"})
+		return
+	}
+	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_subscription"}, "failed_update_subscription", err)
 		return
 	}
@@ -286,43 +305,61 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "subscription not found"})
 		return
 	}
-	nextDue, err := advanceSubscriptionDueDate(subscription.NextDueDate, subscription.BillingInterval, paidDate)
-	if err != nil {
+	// The payment being marked, as of this request.
+	requestedDue := subscription.NextDueDate
+	if _, err := parseAPIDate(requestedDue); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"next_due_date": "must use YYYY-MM-DD"}})
 		return
 	}
-	// The due date this payment settles, before the schedule moves past it.
-	settledDue := subscription.NextDueDate
-	if parsed, err := parseAPIDate(settledDue); err == nil {
-		settledDue = parsed.Format("2006-01-02")
-	}
-
-	subscription.LastChargedDate = paidDate.Format("2006-01-02")
-	subscription.NextDueDate = nextDue
-	subscription.Status = subscriptionStatusActive
-	// A loan paid by hand counts its EMI exactly as autopay does; without this
-	// a loan not on autopay sat at "0 of 36 paid" however often it was paid.
 	finished := false
-	if subscription.TotalInstalments > 0 {
-		subscription.InstalmentsPaid++
-		if subscription.InstalmentsPaid >= subscription.TotalInstalments {
-			subscription.InstalmentsPaid = subscription.TotalInstalments
-			subscription.Status = subscriptionStatusCancelled
-			finished = true
-		}
-	}
+	alreadyMoved := false
 	// Marking it paid used to move the date on and nothing else, so the
 	// payment never reached the transactions. Asked to, it is written there
 	// too — from the account the user names for this payment, else the item's
 	// own — and filed against the due date it settled, so autopay cannot add
 	// that date again.
-	// An investment paid without writing a transaction is still money put in.
-	if !input.LogTransaction && subscription.Kind == recurringKindInvestment {
-		subscription.UnloggedPaid += subscription.Amount
-		subscription.UnloggedPayments++
-	}
 	var loggedEntry *models.Entry
-	if err := database.DB.Transaction(func(tx *gorm.DB) error {
+	err = database.DB.Transaction(func(tx *gorm.DB) error {
+		// Read again under a lock: the whole row is saved below.
+		current, err := lockSubscription(tx, userID, subscription.ID)
+		if err != nil {
+			return err
+		}
+		subscription = current
+		if subscription.NextDueDate != requestedDue {
+			// Autopay, or the same tap sent twice, settled it since the read
+			// above. Going on would mark the next payment paid instead.
+			alreadyMoved = true
+			return nil
+		}
+		nextDue, err := advanceSubscriptionDueDate(subscription.NextDueDate, subscription.BillingInterval, paidDate)
+		if err != nil {
+			return err
+		}
+		// The due date this payment settles, before the schedule moves past it.
+		settledDue := subscription.NextDueDate
+		if parsed, err := parseAPIDate(settledDue); err == nil {
+			settledDue = parsed.Format("2006-01-02")
+		}
+
+		subscription.LastChargedDate = paidDate.Format("2006-01-02")
+		subscription.NextDueDate = nextDue
+		subscription.Status = subscriptionStatusActive
+		// A loan paid by hand counts its EMI exactly as autopay does; without this
+		// a loan not on autopay sat at "0 of 36 paid" however often it was paid.
+		if subscription.TotalInstalments > 0 {
+			subscription.InstalmentsPaid++
+			if subscription.InstalmentsPaid >= subscription.TotalInstalments {
+				subscription.InstalmentsPaid = subscription.TotalInstalments
+				subscription.Status = subscriptionStatusCancelled
+				finished = true
+			}
+		}
+		// An investment paid without writing a transaction is still money put in.
+		if !input.LogTransaction && subscription.Kind == recurringKindInvestment {
+			subscription.UnloggedPaid += subscription.Amount
+			subscription.UnloggedPayments++
+		}
 		if input.LogTransaction {
 			payer := subscription
 			if input.AccountID != nil {
@@ -339,8 +376,17 @@ func (s *Server) markSubscriptionPaid(c *gin.Context) {
 			loggedEntry = entry
 		}
 		return tx.Omit("Account").Save(&subscription).Error
-	}); err != nil {
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "subscription not found"})
+		return
+	}
+	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_mark_subscription_paid"}, "failed_mark_subscription_paid", err)
+		return
+	}
+	if alreadyMoved {
+		c.JSON(http.StatusOK, buildSubscriptionResponse(subscription, paidDate))
 		return
 	}
 	if loggedEntry != nil {
@@ -469,7 +515,7 @@ func createSubscriptionReminderIfNeeded(db *gorm.DB, subscription models.Subscri
 	})
 	if err == nil && created {
 		title, body := subscriptionReminderCopy(subscription, dueDate, kind)
-		go sendUserPush(database.DB, subscription.UserID, title, body, map[string]any{"action_url": fmt.Sprintf("/recurring/%d", subscription.ID), "type": "subscription." + kind, "subscription_id": subscription.ID})
+		startUserPush(database.DB, subscription.UserID, title, body, map[string]any{"action_url": fmt.Sprintf("/recurring/%d", subscription.ID), "type": "subscription." + kind, "subscription_id": subscription.ID})
 	}
 	return created, err
 }

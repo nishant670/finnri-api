@@ -2,17 +2,53 @@ package http
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"finnri/internal/models"
 
 	"gorm.io/gorm"
 )
+
+// pushSendLimit bounds one send from start to finish. The HTTP client has its
+// own 10 seconds; this also covers reading and updating the user's phones, and
+// keeps a send inside the server's shutdown grace. A variable so tests need
+// not wait for it.
+var pushSendLimit = 15 * time.Second
+
+// pushSends counts the sends under way, for WaitForPushes.
+var pushSends sync.WaitGroup
+
+// startUserPush sends a push in the background. Call it after the change it
+// announces has committed. A panic in it is reported and goes no further: in a
+// bare goroutine it would take the whole server down.
+func startUserPush(db *gorm.DB, userID uint, title, body string, data map[string]any) {
+	pushSends.Go(func() {
+		runJob("push_send", func() { sendUserPush(db, userID, title, body, data) })
+	})
+}
+
+// WaitForPushes lets sends already under way finish, until ctx ends. Call it
+// once nothing can start another: requests finished, jobs stopped.
+func WaitForPushes(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		pushSends.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // Android notification categories. Each is one row in the phone's settings, so
 // someone tired of budget alerts can turn those off and keep their settlement
@@ -84,7 +120,7 @@ func schedulePushReceiptCheck(db *gorm.DB, userID uint, pending map[string]model
 		return
 	}
 	time.AfterFunc(expoPushReceiptDelay, func() {
-		checkPushReceipts(db, userID, pending)
+		runJob("push_receipts", func() { checkPushReceipts(db, userID, pending) })
 	})
 }
 
@@ -95,8 +131,11 @@ func checkPushReceipts(db *gorm.DB, userID uint, pending map[string]models.PushD
 	for id := range pending {
 		ids = append(ids, id)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), pushSendLimit)
+	defer cancel()
+	db = db.WithContext(ctx)
 	payload, _ := json.Marshal(map[string]any{"ids": ids})
-	req, err := http.NewRequest(http.MethodPost, expoPushReceiptsURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, expoPushReceiptsURL, bytes.NewReader(payload))
 	if err != nil {
 		return
 	}

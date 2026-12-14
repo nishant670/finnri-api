@@ -399,7 +399,7 @@ func emiNotificationTitle(title string) string {
 }
 
 func pushEMINotification(notification models.Notification) {
-	go sendUserPush(database.DB, notification.UserID, notification.Title, notification.Body, map[string]any{
+	startUserPush(database.DB, notification.UserID, notification.Title, notification.Body, map[string]any{
 		"action_url": notification.ActionURL,
 		"type":       notification.Type,
 	})
