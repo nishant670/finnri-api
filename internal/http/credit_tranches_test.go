@@ -8,6 +8,7 @@ import (
 	"finnri/internal/billing"
 	"finnri/internal/database"
 	"finnri/internal/models"
+	"finnri/internal/monitoring"
 )
 
 // One paid plan whose credits cannot be granted must not hold up the credits
@@ -61,6 +62,9 @@ func TestOnePlanThatCannotBeGrantedDoesNotBlockTheRest(t *testing.T) {
 		created, err := syncPaidSubscriptionCreditTranches(now)
 		if err == nil {
 			t.Fatal("the failure should still be reported")
+		}
+		if kind := monitoring.ErrorKind(err); kind == "*errors.joinError" {
+			t.Errorf("monitoring would see %q, not what failed", kind)
 		}
 		if created != want {
 			t.Errorf("run %d granted %d, want %d", run, created, want)
