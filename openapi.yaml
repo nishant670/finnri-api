@@ -7308,6 +7308,19 @@ components:
           minItems: 1
           items:
             type: integer
+        removed_friend_ids:
+          type: array
+          items:
+            type: integer
+          description: >-
+            Update only. The members the owner took off on this save: those on
+            the roster when the editor opened that are unticked now. When
+            present, only these leave the group (and lose their own access);
+            anybody else already on the roster stays, even if friend_ids omits
+            them, because they may have joined by invite link after the client
+            loaded the group. A friend in both lists stays. Send [] when nobody
+            is removed. When absent (app builds up to 1.8), the roster is
+            rewritten from friend_ids and nobody's access is ended.
     PendingSplitGroupInvite:
       type: object
       required: [id, token, group_id, group_name, owner_name, created_at]

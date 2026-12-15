@@ -202,10 +202,10 @@ func TestGuestNameDoesNotOpenAnotherPersonsHistory(t *testing.T) {
 
 func TestRemovingAMemberEndsTheirAccess(t *testing.T) {
 	remove := map[string]func(scene guestJoinScene, friendID uint){
-		"taken off the group": func(scene guestJoinScene, _ uint) {
+		"taken off the group": func(scene guestJoinScene, friendID uint) {
 			performJSONRequest[models.SplitGroup](
 				scene.t, scene.router, http.MethodPut, fmt.Sprintf("/v1/split/groups/%d", scene.group.ID), scene.ownerToken,
-				map[string]any{"name": "Goa trip", "kind": "trip", "friend_ids": []uint{}}, http.StatusOK,
+				map[string]any{"name": "Goa trip", "kind": "trip", "friend_ids": []uint{}, "removed_friend_ids": []uint{friendID}}, http.StatusOK,
 			)
 		},
 		"friend archived": func(scene guestJoinScene, friendID uint) {
@@ -240,10 +240,13 @@ func TestRemovingADuplicateRowKeepsTheMember(t *testing.T) {
 	if err := database.DB.Model(&models.SplitFriend{}).Where("id = ?", twin.ID).Update("linked_user_id", user.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	for _, ids := range [][]uint{{joined.Friend.ID, twin.ID}, {joined.Friend.ID}} {
+	for _, save := range []struct{ ids, removed []uint }{
+		{ids: []uint{joined.Friend.ID, twin.ID}, removed: []uint{}},
+		{ids: []uint{joined.Friend.ID}, removed: []uint{twin.ID}},
+	} {
 		performJSONRequest[models.SplitGroup](
 			t, scene.router, http.MethodPut, fmt.Sprintf("/v1/split/groups/%d", scene.group.ID), scene.ownerToken,
-			map[string]any{"name": "Goa trip", "kind": "trip", "friend_ids": ids}, http.StatusOK,
+			map[string]any{"name": "Goa trip", "kind": "trip", "friend_ids": save.ids, "removed_friend_ids": save.removed}, http.StatusOK,
 		)
 	}
 	if scene.groupFor(token) == nil {
