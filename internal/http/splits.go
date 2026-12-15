@@ -64,6 +64,18 @@ type splitGroupInput struct {
 	// explicit "remove it".
 	PhotoURL  *string `json:"photo_url"`
 	FriendIDs []uint  `json:"friend_ids"`
+	// RemovedFriendIDs is who the owner took off the group on this save: the
+	// members on screen when the editor opened that are unticked now. Only
+	// updates read it.
+	//
+	// friend_ids is built from whatever roster the client had loaded, so
+	// somebody who joined by invite link after that is missing from it. When
+	// this field is present only the friends named here leave; anyone else
+	// already on the roster stays. Builds up to 1.8 (18–20) never send it, and
+	// for them the roster is rewritten from friend_ids as before, but nobody's
+	// own access is ended — a stale list cannot tell "removed" from "joined
+	// since". Nil when absent; an empty list means "nobody removed".
+	RemovedFriendIDs *[]uint `json:"removed_friend_ids"`
 }
 
 type splitGroupDefaultSplitInput struct {
@@ -359,6 +371,11 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	var member models.SplitGroupMember
 	var userMember models.SplitGroupUserMember
 	joinName := displayNameForUser(user)
+	// Whether the name they join under is only what they type here. A guest's
+	// always is, and so is that of a signed-in account still on a generated
+	// `User_xxxxxxxx` (Google with no name on the token, an early email or
+	// phone sign-up). Read before the typed name replaces the generated one.
+	nameIsTyped := user.IsGuest || isGeneratedUsername(user.Username)
 	named := false
 	// Whether this accept put them in the group, as opposed to finding them
 	// already there. Only an arrival is news to the owner.
@@ -375,7 +392,7 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 			}
 			named = true
 		}
-		found, err := resolveSplitGroupFriendForUser(tx, owner, group, user, joinName)
+		found, err := resolveSplitGroupFriendForUser(tx, owner, group, user, joinName, nameIsTyped)
 		if err != nil {
 			return err
 		}
@@ -533,6 +550,7 @@ func resolveSplitGroupFriendForUser(
 	group models.SplitGroup,
 	user models.User,
 	name string,
+	nameIsTyped bool,
 ) (*models.SplitFriend, error) {
 	ownerFriends := func() *gorm.DB {
 		return tx.Where("user_id = ? AND archived = ?", owner.ID, false)
@@ -604,10 +622,11 @@ func resolveSplitGroupFriendForUser(
 		return nil, err
 	}
 	for index := range sameName {
-		// A guest's name is only what they typed, with no account behind it.
-		// It may claim the row the owner made for this group, but not one that
-		// also carries money from outside it.
-		if user.IsGuest {
+		// A typed name — a guest's, or a signed-in account still on a
+		// generated one — has nothing behind it but the typing. It may claim
+		// the row the owner made for this group, but not one that also carries
+		// money from outside it, such as private one-to-one bills.
+		if nameIsTyped {
 			outside, err := splitFriendHasHistoryOutsideGroup(tx, sameName[index].ID, group.ID)
 			if err != nil {
 				return nil, err
@@ -679,6 +698,81 @@ func replaceGeneratedFriendNames(tx *gorm.DB, user models.User) error {
 		}
 	}
 	return nil
+}
+
+// applySplitGroupRosterRemovals is the roster change a client that names its
+// removals asks for: the friends in removed that are on the roster leave, and
+// the friends in listed that are not yet on it arrive. Everybody else already
+// on the roster stays — including somebody who joined after the client loaded
+// the group and so is in neither list. A friend in both lists stays.
+//
+// The people behind the rows that left lose their own access to the group, so
+// the ids of those users come back for the EMI clean-up after the commit.
+func applySplitGroupRosterRemovals(
+	tx *gorm.DB,
+	userID, groupID uint,
+	existing map[uint]bool,
+	listed, removed []uint,
+) (added []uint, removedUserIDs []uint, err error) {
+	keep := map[uint]bool{}
+	for _, friendID := range listed {
+		keep[friendID] = true
+	}
+	leaving := make([]uint, 0, len(removed))
+	seen := map[uint]bool{}
+	for _, friendID := range removed {
+		if !existing[friendID] || keep[friendID] || seen[friendID] {
+			continue
+		}
+		seen[friendID] = true
+		leaving = append(leaving, friendID)
+	}
+	if len(leaving) > 0 {
+		if err := tx.Where("user_id = ? AND group_id = ? AND friend_id IN ?", userID, groupID, leaving).
+			Delete(&models.SplitGroupMember{}).Error; err != nil {
+			return nil, nil, err
+		}
+	}
+	// Rows already on the roster are skipped, so this is only the arrivals.
+	if added, err = createSplitGroupMembers(tx, userID, groupID, listed); err != nil {
+		return nil, nil, err
+	}
+	if removedUserIDs, err = endRemovedSplitGroupAccess(tx, groupID, leaving); err != nil {
+		return nil, nil, err
+	}
+	return added, removedUserIDs, nil
+}
+
+// rewriteSplitGroupRoster is the roster change for builds 18–20, which send
+// only the full list: the roster becomes exactly listed, and the arrivals come
+// back.
+//
+// It deliberately ends nobody's access. The list was read from whatever the
+// client had loaded, so a member missing from it may have been unticked or may
+// simply have joined by invite link since; ending access for the second takes
+// somebody out of a group they were just let into. Their own membership stays
+// active, as it did before removals ended access, and accepting the invite
+// again puts their roster row back.
+func rewriteSplitGroupRoster(
+	tx *gorm.DB,
+	userID, groupID uint,
+	existing map[uint]bool,
+	listed []uint,
+) ([]uint, error) {
+	if err := tx.Where("user_id = ? AND group_id = ?", userID, groupID).Delete(&models.SplitGroupMember{}).Error; err != nil {
+		return nil, err
+	}
+	created, err := createSplitGroupMembers(tx, userID, groupID, listed)
+	if err != nil {
+		return nil, err
+	}
+	var added []uint
+	for _, friendID := range created {
+		if !existing[friendID] {
+			added = append(added, friendID)
+		}
+	}
+	return added, nil
 }
 
 // endRemovedSplitGroupAccess closes the group to the people behind friend rows
@@ -1371,31 +1465,18 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 			Pluck("friend_id", &existingFriendIDs).Error; err != nil {
 			return err
 		}
-		// The roster is rewritten wholesale, so "who is new" has to be read
-		// before the old rows go, not after.
 		existing := map[uint]bool{}
 		for _, friendID := range existingFriendIDs {
 			existing[friendID] = true
 		}
-		if err := tx.Where("user_id = ? AND group_id = ?", userID, group.ID).Delete(&models.SplitGroupMember{}).Error; err != nil {
-			return err
+		var err error
+		if input.RemovedFriendIDs != nil {
+			addedFriendIDs, removedUserIDs, err = applySplitGroupRosterRemovals(
+				tx, userID, group.ID, existing, input.FriendIDs, *input.RemovedFriendIDs)
+		} else {
+			addedFriendIDs, err = rewriteSplitGroupRoster(tx, userID, group.ID, existing, input.FriendIDs)
 		}
-		added, err := createSplitGroupMembers(tx, userID, group.ID, input.FriendIDs)
 		if err != nil {
-			return err
-		}
-		addedFriendIDs = nil
-		for _, friendID := range added {
-			if !existing[friendID] {
-				addedFriendIDs = append(addedFriendIDs, friendID)
-			}
-			delete(existing, friendID)
-		}
-		removed := make([]uint, 0, len(existing))
-		for friendID := range existing {
-			removed = append(removed, friendID)
-		}
-		if removedUserIDs, err = endRemovedSplitGroupAccess(tx, group.ID, removed); err != nil {
 			return err
 		}
 		if err := syncSplitGroupMemberLinks(tx, group.ID); err != nil {
