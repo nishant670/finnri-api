@@ -49,6 +49,9 @@ func startSubscriptionAutomation(jobs *backgroundJobs) {
 	})
 }
 
+// syncPaidSubscriptionCreditTranches grants every paid plan the monthly credits
+// it is due. One plan that cannot be granted is logged and must not hold up the
+// rest; it is tried again on the next run. The error is the first one.
 func syncPaidSubscriptionCreditTranches(now time.Time) (int, error) {
 	var subscriptions []models.UserSubscription
 	if err := database.DB.Preload("Plan").
@@ -59,14 +62,21 @@ func syncPaidSubscriptionCreditTranches(now time.Time) (int, error) {
 
 	service := billing.NewCreditService(database.DB)
 	created := 0
+	var failed error
 	for _, subscription := range subscriptions {
 		count, err := service.SyncSubscriptionTranches(subscription, now)
+		created += count // the months granted before a failure stay granted
 		if err != nil {
-			return created, err
+			log.Printf("[WARN] plan credits failed user=%d user_subscription=%d: %s",
+				subscription.UserID, subscription.ID, monitoring.ErrorKind(err))
+			// The first, as autopay does: a joined error would reach monitoring
+			// as *errors.joinError instead of what went wrong.
+			if failed == nil {
+				failed = err
+			}
 		}
-		created += count
 	}
-	return created, nil
+	return created, failed
 }
 
 // syncAllSubscriptionAutomation runs autopay for everyone with a payment due.
