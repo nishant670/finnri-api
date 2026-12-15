@@ -2641,6 +2641,21 @@ paths:
                 $ref: "#/components/schemas/Subscription"
         "404":
           description: Subscription not found
+        "409":
+          description: >-
+            The item moved on after the form was read (expected_next_due_date or
+            expected_status no longer match). Nothing was saved; `subscription`
+            is the item as it now stands.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    enum: [subscription_changed]
+                  subscription:
+                    $ref: "#/components/schemas/Subscription"
         "422":
           description: Invalid subscription fields or account ownership
     delete:
@@ -7015,6 +7030,17 @@ components:
           type: integer
           minimum: 0
           description: Payments already taken, including the entry logged at set-up.
+        expected_next_due_date:
+          type: string
+          format: date
+          description: >-
+            Update only. The next_due_date the form was opened with. When it no
+            longer matches (autopay or Mark paid moved the item meanwhile) the
+            update is refused with 409 and nothing is saved. Omit to skip the check.
+        expected_status:
+          type: string
+          enum: [active, paused, cancelled]
+          description: Update only. The status the form was opened with; checked like expected_next_due_date.
         kind:
           type: string
           enum: [subscription, loan, investment, bill, income]

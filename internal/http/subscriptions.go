@@ -199,19 +199,27 @@ func (s *Server) updateSubscription(c *gin.Context) {
 			subscription.GoalID = nil
 		}
 	}
-	applyInput(&subscription)
-	if respondSubscriptionGoalProblem(c, userID, subscription) {
-		return
-	}
 	// The whole row is saved, so it is read again under a lock first: what the
 	// input leaves out (the instalments paid, say) must not go back to what it
-	// was before an autopay run that overlapped this edit.
+	// was before an autopay run that overlapped this edit. The goal check reads
+	// that locked copy too, since the kind or link the input leaves out may
+	// have changed since the first read.
+	var stale bool
+	goalProblem := ""
 	err = database.DB.Transaction(func(tx *gorm.DB) error {
 		current, err := lockSubscription(tx, userID, subscription.ID)
 		if err != nil {
 			return err
 		}
+		if input.staleAgainst(current) {
+			// Autopay or Mark paid moved it after the form was opened.
+			stale, subscription = true, current
+			return nil
+		}
 		applyInput(&current)
+		if goalProblem, err = subscriptionGoalProblem(tx, userID, current); err != nil || goalProblem != "" {
+			return err
+		}
 		subscription = current
 		return tx.Omit("Account").Save(&subscription).Error
 	})
@@ -221,6 +229,18 @@ func (s *Server) updateSubscription(c *gin.Context) {
 	}
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_subscription"}, "failed_update_subscription", err)
+		return
+	}
+	if goalProblem != "" {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"goal_id": goalProblem}})
+		return
+	}
+	if stale {
+		// Nothing saved. The item as it now stands, so the app can show it.
+		c.JSON(http.StatusConflict, gin.H{
+			"error":        "subscription_changed",
+			"subscription": buildSubscriptionResponse(subscription, time.Now()),
+		})
 		return
 	}
 	_ = database.DB.Preload("Account").First(&subscription, subscription.ID).Error
@@ -659,26 +679,28 @@ func truncateDate(value time.Time) time.Time {
 }
 
 // respondSubscriptionGoalProblem answers 422 when a recurring item links to a
-// goal it cannot: only an investment counts towards a goal, and only the
-// user's own goal.
+// goal it cannot; see subscriptionGoalProblem.
 func respondSubscriptionGoalProblem(c *gin.Context, userID uint, subscription models.Subscription) bool {
-	if subscription.GoalID == nil {
-		return false
-	}
-	message := ""
-	if subscription.Kind != recurringKindInvestment {
-		message = "can be set only on an investment"
-	} else {
-		problem, err := goalOwnershipProblem(userID, *subscription.GoalID)
-		if err != nil {
-			fail(c, http.StatusInternalServerError, gin.H{"error": "goal_lookup_failed"}, "goal_lookup_failed", err)
-			return true
-		}
-		message = problem
+	message, err := subscriptionGoalProblem(database.DB, userID, subscription)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "goal_lookup_failed"}, "goal_lookup_failed", err)
+		return true
 	}
 	if message == "" {
 		return false
 	}
 	c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_subscription", "fields": gin.H{"goal_id": message}})
 	return true
+}
+
+// subscriptionGoalProblem is the field error for goal_id, or "": only an
+// investment counts towards a goal, and only the user's own goal.
+func subscriptionGoalProblem(db *gorm.DB, userID uint, subscription models.Subscription) (string, error) {
+	if subscription.GoalID == nil {
+		return "", nil
+	}
+	if subscription.Kind != recurringKindInvestment {
+		return "can be set only on an investment", nil
+	}
+	return goalOwnershipProblem(db, userID, *subscription.GoalID)
 }
