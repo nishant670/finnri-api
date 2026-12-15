@@ -187,6 +187,11 @@ func (input subscriptionInput) validate() map[string]string {
 	if normalizeSubscriptionStatus(input.Status) == "" {
 		fields["status"] = "must be active, paused, or cancelled"
 	}
+	if input.ExpectedNextDueDate != nil {
+		if _, err := parseStrictAPIDate(*input.ExpectedNextDueDate); err != nil {
+			fields["expected_next_due_date"] = "must use YYYY-MM-DD"
+		}
+	}
 	if input.ExpectedStatus != nil && normalizeSubscriptionStatus(*input.ExpectedStatus) == "" {
 		fields["expected_status"] = "must be active, paused, or cancelled"
 	}

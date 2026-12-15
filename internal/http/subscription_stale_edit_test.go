@@ -148,12 +148,12 @@ func TestEditFromAnOlderAppIsNotChecked(t *testing.T) {
 	}
 }
 
-func TestEditRefusesAnUnknownExpectedStatus(t *testing.T) {
+func TestEditRefusesMalformedExpectedValues(t *testing.T) {
 	f := newStaleEditFixture(t)
 	loan := autopayLoan(t, f.user.ID, 3, 1)
 	got := performJSONRequest[map[string]any](t, f.router, http.MethodPut, fmt.Sprintf("/v1/subscriptions/%d", loan.ID), f.token,
-		f.loanForm("2026-09-02", "active", 1, map[string]any{"expected_status": "closed"}), http.StatusUnprocessableEntity)
-	if fields, _ := got["fields"].(map[string]any); fields["expected_status"] == nil {
+		f.loanForm("2026-09-02", "active", 1, map[string]any{"expected_status": "closed", "expected_next_due_date": ""}), http.StatusUnprocessableEntity)
+	if fields, _ := got["fields"].(map[string]any); fields["expected_status"] == nil || fields["expected_next_due_date"] == nil {
 		t.Fatalf("fields %v", got["fields"])
 	}
 }

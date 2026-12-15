@@ -254,3 +254,23 @@ func TestPostgresStaleEditRacingAutopayNeverAddsAnEMI(t *testing.T) {
 		t.Errorf("%d 'paid off' notifications over 10 loans, want 10", done)
 	}
 }
+
+// The column is a real date on Postgres and comes back as a timestamp; the
+// check must compare calendar days, or every up-to-date edit would be refused.
+func TestPostgresUpToDateEditWithExpectedValuesSaves(t *testing.T) {
+	usePostgresEntryKeyDB(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+	account := models.Account{UserID: user.ID, Type: "bank", Name: "Savings account", Color: "#123456"}
+	if err := database.DB.Create(&account).Error; err != nil {
+		t.Fatal(err)
+	}
+	loan := autopayLoan(t, user.ID, 3, 1)
+	body := fmt.Sprintf(`{"name":"Scooter loan","amount":1938,"billing_interval":"monthly","kind":"loan","account_id":%d,
+		"next_due_date":"2026-09-10","status":"paused","autopay":true,"payment_mode":"Bank Account",
+		"expected_next_due_date":"2026-09-02","expected_status":"active"}`, account.ID)
+	if code := performRawRequest(t, router, http.MethodPut, fmt.Sprintf("/v1/subscriptions/%d", loan.ID), token, strings.NewReader(body)).Code; code != http.StatusOK {
+		t.Fatalf("edit answered %d, want 200", code)
+	}
+	expectSchedule(t, loan.ID, 1, "2026-09-10", "paused")
+}
