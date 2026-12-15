@@ -41,6 +41,29 @@ paths:
       responses:
         "200": {description: Minimal public invite details}
         "404": {description: Invite is invalid, expired, or no longer active}
+  /v1/split/invites/{token}/accept:
+    post:
+      summary: Join the split group an invite is for
+      description: >-
+        Outside the split entitlement: being invited never needs a plan. Joining again is
+        harmless. display_name is how a guest introduces themselves; it is used only while
+        the caller's username is still a generated one (Guest_59d8f84f, User_59d8f84f), and
+        gets a counter when the group already has somebody of that name.
+      parameters:
+        - {in: path, name: token, required: true, schema: {type: string}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: {type: string, description: Cut at 60 characters}
+      responses:
+        "200": {description: The group, the owner's friend row for the caller and the membership; user too when display_name named the caller}
+        "404": {description: Invite is invalid or no longer active}
+        "410": {description: Invite has expired}
+        "422": {description: The caller owns this group}
   /v1/split/share/{token}:
     get:
       summary: A friend's private link to what they owe (B5), read without authentication

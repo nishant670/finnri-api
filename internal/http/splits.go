@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -259,6 +260,9 @@ type splitGroupInviteAcceptResponse struct {
 	Group  models.SplitGroup       `json:"group"`
 	Friend models.SplitFriend      `json:"friend"`
 	Member models.SplitGroupMember `json:"member"`
+	// User is the caller, sent only when joining gave them their name, so the
+	// client can stop showing the generated one.
+	User *models.User `json:"user,omitempty"`
 }
 
 func (s *Server) createSplitFriend(c *gin.Context) {
@@ -328,6 +332,14 @@ func (s *Server) previewSplitGroupInvite(c *gin.Context) {
 
 func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
+	// The body is optional: clients that predate the name send none.
+	var input struct {
+		DisplayName string `json:"display_name"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil && !errors.Is(err, io.EOF) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+		return
+	}
 	_, group, owner, ok := loadActiveSplitGroupInvite(c)
 	if !ok {
 		return
@@ -346,8 +358,21 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	var friend models.SplitFriend
 	var member models.SplitGroupMember
 	var userMember models.SplitGroupUserMember
+	joinName := displayNameForUser(user)
+	named := false
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
-		found, err := resolveSplitGroupFriendForUser(tx, owner, group, user)
+		// A guest is `Guest_59d8f84f` until they say who they are, and three of
+		// those in one group cannot be told apart. Only a generated name is
+		// replaced; one somebody chose is theirs.
+		if typed := normalizeGoogleDisplayName(input.DisplayName); typed != "" && !isGeneratedUsername(typed) && isGeneratedUsername(user.Username) {
+			joinName = typed
+			user.Username = availableUsername(tx, typed)
+			if err := tx.Model(&user).Update("username", user.Username).Error; err != nil {
+				return err
+			}
+			named = true
+		}
+		found, err := resolveSplitGroupFriendForUser(tx, owner, group, user, joinName)
 		if err != nil {
 			return err
 		}
@@ -355,9 +380,13 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 			friend = *found
 		}
 		if found == nil {
+			joinName, err = distinctSplitGroupMemberName(tx, owner, group.ID, joinName)
+			if err != nil {
+				return err
+			}
 			friend = models.SplitFriend{
 				UserID:       owner.ID,
-				Name:         displayNameForUser(user),
+				Name:         joinName,
 				Email:        stringFromPointer(user.Email),
 				Phone:        stringFromPointer(user.Phone),
 				LinkedUserID: &user.ID,
@@ -371,6 +400,14 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 			// certain which account stands behind it.
 			friend.LinkedUserID = &user.ID
 			if err := tx.Save(&friend).Error; err != nil {
+				return err
+			}
+		}
+		if named {
+			if err := replaceGeneratedFriendNames(tx, user); err != nil {
+				return err
+			}
+			if err := tx.First(&friend, friend.ID).Error; err != nil {
 				return err
 			}
 		}
@@ -451,19 +488,24 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	_ = createNotification(
 		owner.ID,
 		"split.group_invite.accepted",
-		fmt.Sprintf("%s joined %s", displayNameForUser(user), group.Name),
-		fmt.Sprintf("%s accepted your Finnri split group invite.", displayNameForUser(user)),
+		fmt.Sprintf("%s joined %s", joinName, group.Name),
+		fmt.Sprintf("%s accepted your Finnri split group invite.", joinName),
 		fmt.Sprintf("/split/groups/%d", group.ID),
 	)
 
 	_ = database.DB.Preload("Members.Friend").First(&group, group.ID).Error
 	applySplitGroupViewerPermissions(&group, userID)
 	_ = decorateSplitGroupForViewer(database.DB, &group, userID)
-	c.JSON(http.StatusOK, splitGroupInviteAcceptResponse{
+	response := splitGroupInviteAcceptResponse{
 		Group:  group,
 		Friend: friend,
 		Member: member,
-	})
+	}
+	if named {
+		user.HasPin = user.PinHash != ""
+		response.User = &user
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // resolveSplitGroupFriendForUser decides which of the owner's friend rows the
@@ -478,6 +520,7 @@ func resolveSplitGroupFriendForUser(
 	owner models.User,
 	group models.SplitGroup,
 	user models.User,
+	name string,
 ) (*models.SplitFriend, error) {
 	ownerFriends := func() *gorm.DB {
 		return tx.Where("user_id = ? AND archived = ?", owner.ID, false)
@@ -533,20 +576,125 @@ func resolveSplitGroupFriendForUser(
 
 	// 4. Last resort: the name, and only among this group's own members, where
 	//    a same-name collision with some unrelated friend cannot happen.
-	var byName models.SplitFriend
+	//
+	//    Only a row nobody stands behind yet. One already linked belongs to a
+	//    different account, and a second person of the same name joining used to
+	//    take it over, history and all.
+	var sameName []models.SplitFriend
 	err = ownerFriends().
-		Where("name = ?", displayNameForUser(user)).
+		Where("LOWER(TRIM(name)) = ? AND linked_user_id IS NULL", strings.ToLower(strings.TrimSpace(name))).
 		Where("id IN (?)", tx.Model(&models.SplitGroupMember{}).
 			Select("friend_id").
 			Where("group_id = ?", group.ID)).
-		First(&byName).Error
-	if err == nil {
-		return &byName, nil
-	}
-	if err != gorm.ErrRecordNotFound {
+		Order("id asc").
+		Find(&sameName).Error
+	if err != nil {
 		return nil, err
 	}
+	for index := range sameName {
+		// A guest's name is only what they typed, with no account behind it.
+		// It may claim the row the owner made for this group, but not one that
+		// also carries money from outside it.
+		if user.IsGuest {
+			outside, err := splitFriendHasHistoryOutsideGroup(tx, sameName[index].ID, group.ID)
+			if err != nil {
+				return nil, err
+			}
+			if outside {
+				continue
+			}
+		}
+		return &sameName[index], nil
+	}
 	return nil, nil
+}
+
+func splitFriendHasHistoryOutsideGroup(tx *gorm.DB, friendID, groupID uint) (bool, error) {
+	var count int64
+	if err := tx.Model(&models.SplitParticipant{}).
+		Joins("JOIN split_bills ON split_bills.id = split_participants.bill_id").
+		Where("split_participants.friend_id = ?", friendID).
+		Where("split_bills.group_id IS NULL OR split_bills.group_id <> ?", groupID).
+		Count(&count).Error; err != nil || count > 0 {
+		return count > 0, err
+	}
+	err := tx.Model(&models.SplitSettlement{}).
+		Where("friend_id = ?", friendID).
+		Where("group_id IS NULL OR group_id <> ?", groupID).
+		Count(&count).Error
+	return count > 0, err
+}
+
+// distinctSplitGroupMemberName is the name a newcomer is listed under: the one
+// they go by, or with a counter when the group already has somebody called that.
+func distinctSplitGroupMemberName(tx *gorm.DB, owner models.User, groupID uint, name string) (string, error) {
+	var names []string
+	if err := tx.Model(&models.SplitFriend{}).
+		Where("id IN (?)", tx.Model(&models.SplitGroupMember{}).Select("friend_id").
+			Where("group_id = ? AND user_id = ?", groupID, owner.ID)).
+		Pluck("name", &names).Error; err != nil {
+		return "", err
+	}
+	taken := map[string]bool{strings.ToLower(displayNameForUser(owner)): true}
+	for _, existing := range names {
+		taken[strings.ToLower(strings.TrimSpace(existing))] = true
+	}
+	candidate := name
+	for counter := 2; taken[strings.ToLower(candidate)]; counter++ {
+		candidate = fmt.Sprintf("%s %d", name, counter)
+	}
+	return candidate, nil
+}
+
+// replaceGeneratedFriendNames puts a person's real name on every friend row
+// that stands for them and still says `Guest_59d8f84f`. A name the row's owner
+// typed is never touched.
+func replaceGeneratedFriendNames(tx *gorm.DB, user models.User) error {
+	name := displayNameForUser(user)
+	if isGeneratedUsername(name) {
+		return nil
+	}
+	var rows []models.SplitFriend
+	if err := tx.Where("linked_user_id = ?", user.ID).Find(&rows).Error; err != nil {
+		return err
+	}
+	for index := range rows {
+		if !isGeneratedUsername(rows[index].Name) {
+			continue
+		}
+		if err := tx.Model(&rows[index]).Update("name", name).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// endRemovedSplitGroupAccess closes the group to the people behind friend rows
+// the owner has just taken off it, and returns their user ids. Taking somebody
+// off the roster used to leave their own membership active, so they went on
+// reading the group, and adding to it, after being removed.
+func endRemovedSplitGroupAccess(tx *gorm.DB, groupID uint, friendIDs []uint) ([]uint, error) {
+	if len(friendIDs) == 0 {
+		return nil, nil
+	}
+	// Somebody the owner listed twice is still here while one row remains.
+	stillListed := tx.Model(&models.SplitFriend{}).Select("linked_user_id").
+		Where("linked_user_id IS NOT NULL AND id IN (?)",
+			tx.Model(&models.SplitGroupMember{}).Select("friend_id").Where("group_id = ?", groupID))
+	var userIDs []uint
+	if err := tx.Model(&models.SplitFriend{}).
+		Where("id IN ? AND linked_user_id IS NOT NULL", friendIDs).
+		Where("linked_user_id NOT IN (?)", stillListed).
+		Pluck("linked_user_id", &userIDs).Error; err != nil || len(userIDs) == 0 {
+		return nil, err
+	}
+	if err := tx.Model(&models.SplitGroupUserMember{}).
+		Where("group_id = ? AND user_id IN ? AND status = ?", groupID, userIDs, "active").
+		Update("status", "removed").Error; err != nil {
+		return nil, err
+	}
+	return userIDs, tx.Where("group_id = ? AND user_id IN ?", groupID, userIDs).
+		Delete(&models.SplitGroupMemberLink{}).Error
 }
 
 func loadActiveSplitGroupInvite(c *gin.Context) (models.SplitGroupInvite, models.SplitGroup, models.User, bool) {
@@ -986,6 +1134,9 @@ func (s *Server) archiveSplitFriend(c *gin.Context) {
 		// Off the roster means off every member's list of people they can
 		// name. The rows their links pointed at stay, carrying the history.
 		for _, groupID := range groupIDs {
+			if _, err := endRemovedSplitGroupAccess(tx, groupID, []uint{id}); err != nil {
+				return err
+			}
 			if err := syncSplitGroupMemberLinks(tx, groupID); err != nil {
 				return err
 			}
@@ -1180,6 +1331,7 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 
 	var group models.SplitGroup
 	var addedFriendIDs []uint
+	var removedUserIDs []uint
 	var previousPhoto string
 	if err := database.DB.Transaction(func(tx *gorm.DB) error {
 		if err := ownedSplitGroups(tx, userID).Where("id = ?", id).First(&group).Error; err != nil {
@@ -1225,6 +1377,14 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 			if !existing[friendID] {
 				addedFriendIDs = append(addedFriendIDs, friendID)
 			}
+			delete(existing, friendID)
+		}
+		removed := make([]uint, 0, len(existing))
+		for friendID := range existing {
+			removed = append(removed, friendID)
+		}
+		if removedUserIDs, err = endRemovedSplitGroupAccess(tx, group.ID, removed); err != nil {
+			return err
 		}
 		if err := syncSplitGroupMemberLinks(tx, group.ID); err != nil {
 			return err
@@ -1242,6 +1402,9 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 		}
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_update_split_group"}, "failed_update_split_group", err)
 		return
+	}
+	for _, removedUserID := range removedUserIDs {
+		stopEMIPayerForLeavingMember(database.DB, group.ID, removedUserID)
 	}
 	deleteDroppedFiles([]string{previousPhoto}, group.PhotoURL)
 	// A new or lowered limit can already be passed.
