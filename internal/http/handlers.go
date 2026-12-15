@@ -243,8 +243,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 	authorized := r.Group("/v1")
 	authorized.Use(AuthMiddlewareWithConfig(cfg), authenticatedBodyLimit(), userRateLimit(cfg.UserRateLimitRPS, cfg.UserRateLimitBurst, "user"))
 	{
-		authorized.POST("/parse", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), s.handleParse)
-		authorized.POST("/parse/receipt", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), s.handleParseReceipt)
+		authorized.POST("/parse", aiReadUploadLimits(cfg, parseReadBudget(cfg)), rateLimit(cfg, "ai"), s.handleParse)
+		authorized.POST("/parse/receipt", aiReadUploadLimits(cfg, aiReadBudget(cfg.ReqTimeoutSec)), rateLimit(cfg, "ai"), s.handleParseReceipt)
 		authorized.POST("/entries", s.saveEntry)
 		authorized.GET("/entries", s.listEntries)
 		authorized.GET("/entries/export", s.exportEntriesCSV)
@@ -327,8 +327,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.GET("/accounts/:id/categories", s.listAccountCategories)
 		authorized.GET("/accounts/:id/statements", s.listCardStatements)
 		authorized.POST("/accounts/:id/statements", s.saveCardStatement)
-		authorized.POST("/accounts/:id/statements/read", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), s.readCardStatement)
-		authorized.POST("/accounts/:id/statements/alert", jsonRequestLimits(cfg), rateLimit(cfg, "ai"), s.importCardStatementAlert)
+		authorized.POST("/accounts/:id/statements/read", aiReadUploadLimits(cfg, aiReadBudget(cfg.ReqTimeoutSec)), rateLimit(cfg, "ai"), s.readCardStatement)
+		authorized.POST("/accounts/:id/statements/alert", aiReadJSONLimits(cfg, aiReadBudget(cfg.ReqTimeoutSec)), rateLimit(cfg, "ai"), s.importCardStatementAlert)
 		authorized.GET("/statements/upcoming", s.listUpcomingStatements)
 		authorized.GET("/statements/:id", s.getCardStatement)
 		authorized.PATCH("/statements/:id", jsonRequestLimits(cfg), s.updateCardStatement)
@@ -338,8 +338,8 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.POST("/statements/:id/diff", s.diffCardStatement)
 		authorized.POST("/statements/:id/import", s.importCardStatementLines)
 		// The same paid PDF read as statements/read, so the same AI limit.
-		authorized.POST("/statements/:id/upload", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), s.uploadCardStatementPDF)
-		authorized.POST("/statements/:id/screenshots", uploadRequestLimits(cfg), rateLimit(cfg, "ai"), s.uploadCardStatementScreenshots)
+		authorized.POST("/statements/:id/upload", aiReadUploadLimits(cfg, aiReadBudget(cfg.ReqTimeoutSec)), rateLimit(cfg, "ai"), s.uploadCardStatementPDF)
+		authorized.POST("/statements/:id/screenshots", aiReadUploadLimits(cfg, aiReadBudget(cfg.ReqTimeoutSec)), rateLimit(cfg, "ai"), s.uploadCardStatementScreenshots)
 
 		// Card EMI plans
 		authorized.GET("/accounts/:id/emi-plans", s.listCardEMIPlans)
@@ -629,7 +629,9 @@ func (s *Server) handleParse(c *gin.Context) {
 	// Old apps never send it and get exactly the single draft they always did.
 	multi := c.PostForm("multi") == "1"
 	if multi && s.cfg.ReqTimeoutSecBatch > s.cfg.ReqTimeoutSec {
-		// Ten drafts take the model longer to write than one (P103).
+		// Ten drafts take the model longer to write than one (P103). The
+		// route's ceiling (parseReadBudget) leaves room for this; a child
+		// context cannot outlive its parent (API-8).
 		var cancelBatch context.CancelFunc
 		ctx, cancelBatch = context.WithTimeout(c.Request.Context(), timepkg.Duration(s.cfg.ReqTimeoutSecBatch)*timepkg.Second)
 		defer cancelBatch()
