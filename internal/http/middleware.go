@@ -338,6 +338,14 @@ func rateLimitAt(rps float64, burst int, scope string) gin.HandlerFunc {
 }
 
 func requestLimits(maxBytes int64, timeoutSec int) gin.HandlerFunc {
+	return requestLimitsFor(maxBytes, time.Duration(timeoutSec)*time.Second)
+}
+
+// requestLimitsFor caps the body at maxBytes and the whole request at timeout
+// (none when timeout <= 0). The deadline is the parent of every context the
+// handler derives, so a handler can narrow it but never extend it: a route
+// that needs longer must get it here, where the route is registered.
+func requestLimitsFor(maxBytes int64, timeout time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if maxBytes > 0 && c.Request.ContentLength > maxBytes {
 			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request_body_too_large"})
@@ -347,8 +355,8 @@ func requestLimits(maxBytes int64, timeoutSec int) gin.HandlerFunc {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
 		}
 
-		if timeoutSec > 0 {
-			ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(timeoutSec)*time.Second)
+		if timeout > 0 {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 			defer cancel()
 			c.Request = c.Request.WithContext(ctx)
 		}
@@ -363,6 +371,47 @@ func jsonRequestLimits(cfg *config.Config) gin.HandlerFunc {
 
 func uploadRequestLimits(cfg *config.Config) gin.HandlerFunc {
 	return requestLimits(cfg.MaxUploadMB*1024*1024, cfg.ReqTimeoutSec)
+}
+
+// aiReadInputAllowance is what an AI read route allows on top of the read
+// itself: receiving the upload, reserving credits, and writing the answer. The
+// app waits the same (finnri-app lib/api-retry.ts): 45 s for a 30 s read and
+// 90 s for a 75 s multi-row read, so the server's read deadline, not this
+// ceiling, is what ends a slow read, and it ends before the app gives up.
+const aiReadInputAllowance = 15 * time.Second
+
+// aiReadBudget is a read's own deadline in seconds as the handlers apply it:
+// REQUEST_TIMEOUT_SECONDS, or 30 when that is unset.
+func aiReadBudget(seconds int) time.Duration {
+	if seconds <= 0 {
+		seconds = 30
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// parseReadBudget is the longest read POST /v1/parse may run: a multi=1 read
+// gets REQUEST_TIMEOUT_SECONDS_BATCH. handleParse narrows single reads back to
+// REQUEST_TIMEOUT_SECONDS itself; the form field that says which one it is
+// cannot be read before the handler parses the body.
+func parseReadBudget(cfg *config.Config) time.Duration {
+	budget := aiReadBudget(cfg.ReqTimeoutSec)
+	if batch := time.Duration(cfg.ReqTimeoutSecBatch) * time.Second; batch > budget {
+		budget = batch
+	}
+	return budget
+}
+
+// aiReadUploadLimits is uploadRequestLimits for a route that runs a paid AI
+// read with the given budget. Before API-8 these routes took the plain 30 s
+// ceiling, which started with the request: it cut every multi=1 read at 30 s,
+// and an upload's own time came out of the read's 30 s.
+func aiReadUploadLimits(cfg *config.Config, budget time.Duration) gin.HandlerFunc {
+	return requestLimitsFor(cfg.MaxUploadMB*1024*1024, budget+aiReadInputAllowance)
+}
+
+// aiReadJSONLimits is jsonRequestLimits for a JSON route that runs an AI read.
+func aiReadJSONLimits(cfg *config.Config, budget time.Duration) gin.HandlerFunc {
+	return requestLimitsFor(cfg.MaxJSONKB*1024, budget+aiReadInputAllowance)
 }
 
 func requestBodyTooLarge(err error) bool {
