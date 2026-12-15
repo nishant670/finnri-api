@@ -226,7 +226,7 @@ func createBudgetAlertIfNeeded(db *gorm.DB, budget models.Budget, periodStart, k
 		return nil
 	})
 	if err == nil && created != nil {
-		go sendUserPush(database.DB, budget.UserID, created.Title, created.Body, map[string]any{
+		startUserPush(database.DB, budget.UserID, created.Title, created.Body, map[string]any{
 			"action_url": created.ActionURL, "type": created.Type,
 		})
 	}

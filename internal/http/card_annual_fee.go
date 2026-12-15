@@ -190,7 +190,7 @@ func createAnnualFeeReminderIfNeeded(card models.Account, status annualFeeStatus
 		return false, err
 	}
 	if created {
-		go sendUserPush(database.DB, card.UserID, title, body, map[string]any{
+		startUserPush(database.DB, card.UserID, title, body, map[string]any{
 			"action_url": actionURL, "type": annualFeeReminderType, "account_id": card.ID,
 		})
 	}

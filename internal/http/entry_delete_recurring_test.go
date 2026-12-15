@@ -10,6 +10,8 @@ import (
 
 	"finnri/internal/database"
 	"finnri/internal/models"
+
+	"gorm.io/gorm"
 )
 
 // The report: swiping a recurring payment (Zee Entertainment, logged from its
@@ -76,7 +78,12 @@ func TestDeletingARecurringPaymentEntry(t *testing.T) {
 			t.Fatal(err)
 		}
 		due, _ := parseAPIDate(schedule.NextDueDate)
-		occurrence, didCreate, err := createSubscriptionOccurrence(&schedule, due)
+		var occurrence models.SubscriptionOccurrence
+		var didCreate bool
+		err := database.DB.Transaction(func(tx *gorm.DB) (err error) {
+			occurrence, didCreate, err = createSubscriptionOccurrence(tx, &schedule, due)
+			return err
+		})
 		if err != nil || !didCreate || occurrence.NotificationID == nil {
 			t.Fatalf("expected autopay to add the payment and notify: %v %#v", err, occurrence)
 		}
