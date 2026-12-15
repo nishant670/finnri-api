@@ -400,6 +400,81 @@ func TestSplitGroupInviteCanBeViewedAndAccepted(t *testing.T) {
 	}
 }
 
+// An invite link stays live after it is used, so it gets opened and accepted
+// again. The owner hears about an arrival, not about every tap on the link.
+func TestAcceptingAnInviteNotifiesTheOwnerOnlyOnArrival(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	useSmokeDatabase(t)
+
+	router := smokeRouter(t)
+	owner, ownerToken := createPaidBillingTestUserSession(t)
+	_, memberToken := createPaidBillingTestUserSession(t)
+
+	group := performJSONRequest[models.SplitGroup](
+		t, router, http.MethodPost, "/v1/split/groups", ownerToken,
+		map[string]any{"name": "Goa", "friend_ids": []uint{}}, http.StatusCreated,
+	)
+	invite := performJSONRequest[splitGroupInviteResponse](
+		t, router, http.MethodPost, fmt.Sprintf("/v1/split/groups/%d/invite-link", group.ID), ownerToken,
+		nil, http.StatusOK,
+	)
+	accept := func() splitGroupInviteAcceptResponse {
+		t.Helper()
+		return performJSONRequest[splitGroupInviteAcceptResponse](
+			t, router, http.MethodPost, fmt.Sprintf("/v1/split/invites/%s/accept", invite.Token), memberToken,
+			nil, http.StatusOK,
+		)
+	}
+	expectNotifications := func(step string, want int64) {
+		t.Helper()
+		var got int64
+		if err := database.DB.Model(&models.Notification{}).
+			Where("user_id = ? AND type = ?", owner.ID, "split.group_invite.accepted").
+			Count(&got).Error; err != nil {
+			t.Fatalf("%s: count notifications: %v", step, err)
+		}
+		if got != want {
+			t.Fatalf("%s: owner has %d joined notifications, want %d", step, got, want)
+		}
+	}
+
+	first := accept()
+	expectNotifications("first join", 1)
+
+	again := accept()
+	expectNotifications("accepting again", 1)
+	if again.Group.ID != first.Group.ID || again.Friend.ID != first.Friend.ID || again.Member.ID != first.Member.ID {
+		t.Fatalf("a second accept should answer as the first did, first=%#v again=%#v", first, again)
+	}
+
+	performJSONRequest[map[string]string](
+		t, router, http.MethodPost, fmt.Sprintf("/v1/split/groups/%d/leave", group.ID), memberToken,
+		nil, http.StatusOK,
+	)
+	accept()
+	expectNotifications("rejoining after leaving", 2)
+
+	// Taken off the roster by the owner: their user membership stays active,
+	// and accepting is still what puts them back in.
+	performJSONRequest[models.SplitGroup](
+		t, router, http.MethodPut, fmt.Sprintf("/v1/split/groups/%d", group.ID), ownerToken,
+		map[string]any{"name": "Goa", "friend_ids": []uint{}}, http.StatusOK,
+	)
+	for _, seen := range performJSONRequest[[]models.SplitGroup](
+		t, router, http.MethodGet, "/v1/split/groups", memberToken, nil, http.StatusOK,
+	) {
+		for _, person := range seen.ViewerMembers {
+			if seen.ID == group.ID && person.IsViewer {
+				t.Fatalf("somebody off the roster should not find themselves on it: %#v", seen.ViewerMembers)
+			}
+		}
+	}
+	accept()
+	expectNotifications("rejoining after being removed", 3)
+	accept()
+	expectNotifications("accepting again after rejoining", 3)
+}
+
 func TestSplitBillInputRejectsInvalidShares(t *testing.T) {
 	amount, _ := models.ParseMoney("100.00")
 	share, _ := models.ParseMoney("70.00")

@@ -207,6 +207,9 @@ func reconcileSplitIdentities(db *gorm.DB, userID uint) error {
 	if err := db.First(&user, userID).Error; err != nil {
 		return err
 	}
+	if err := replaceGeneratedFriendNames(db, user); err != nil {
+		return err
+	}
 
 	groupIDs, err := activeSharedSplitGroupIDs(db, userID)
 	if err != nil || len(groupIDs) == 0 {
