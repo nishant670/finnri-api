@@ -661,12 +661,12 @@ func entryGoalProblem(userID, goalID uint, entryType, purposeType, tag string) (
 	if !entryFitsGoal(entryType, purposeType, tag) {
 		return entryGoalMessage, nil
 	}
-	return goalOwnershipProblem(userID, goalID)
+	return goalOwnershipProblem(database.DB, userID, goalID)
 }
 
-func goalOwnershipProblem(userID, goalID uint) (string, error) {
+func goalOwnershipProblem(db *gorm.DB, userID, goalID uint) (string, error) {
 	var count int64
-	if err := database.DB.Model(&models.Goal{}).
+	if err := db.Model(&models.Goal{}).
 		Where("id = ? AND user_id = ?", goalID, userID).
 		Count(&count).Error; err != nil {
 		return "", err

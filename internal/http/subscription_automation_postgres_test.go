@@ -160,3 +160,117 @@ func TestPostgresAutopayFailedCommitSendsNoPush(t *testing.T) {
 	expectSchedule(t, loan.ID, 2, "2026-10-02", "active", "2026-09-02")
 	awaitPush(t, received)
 }
+
+// A form opened before autopay closed the loan is saved while that payment
+// is in progress. The edit waits for the lock, then sees the loan has moved
+// on and saves nothing (409), so the loan is not reopened for one more EMI.
+func TestPostgresStaleEditWaitsThenRefusesWhenAutopayClosedTheLoan(t *testing.T) {
+	usePostgresEntryKeyDB(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+	account := models.Account{UserID: user.ID, Type: "bank", Name: "Savings account", Color: "#123456"}
+	if err := database.DB.Create(&account).Error; err != nil {
+		t.Fatal(err)
+	}
+	loan := autopayLoan(t, user.ID, 3, 2)
+	autopay := database.DB.Begin()
+	defer autopay.Rollback()
+	if _, err := lockSubscription(autopay, user.ID, loan.ID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		body := fmt.Sprintf(`{"name":"Scooter loan","amount":1938,"billing_interval":"monthly","kind":"loan","account_id":%d,
+			"next_due_date":"2026-09-02","status":"active","autopay":true,"payment_mode":"Bank Account",
+			"total_instalments":3,"instalments_paid":2,
+			"expected_next_due_date":"2026-09-02","expected_status":"active"}`, account.ID)
+		done <- performRawRequest(t, router, http.MethodPut, fmt.Sprintf("/v1/subscriptions/%d", loan.ID), token, strings.NewReader(body)).Code
+	}()
+	select {
+	case code := <-done:
+		t.Fatalf("the edit did not wait: %d", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := autopay.Model(&models.Subscription{}).Where("id = ?", loan.ID).
+		Updates(map[string]any{"instalments_paid": 3, "next_due_date": "2026-10-02", "status": "cancelled"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := autopay.Commit().Error; err != nil {
+		t.Fatal(err)
+	}
+	if code := <-done; code != http.StatusConflict {
+		t.Fatalf("edit answered %d, want 409", code)
+	}
+	expectSchedule(t, loan.ID, 3, "2026-10-02", "cancelled")
+	if name := storedSubscription(t, loan.ID).Name; name != "Bike loan" {
+		t.Fatalf("nothing should be saved, name is %q", name)
+	}
+}
+
+// Real autopay runs and stale saves at once, over and over. Whichever wins
+// the lock, the loan ends paid off once: three EMIs, one entry for the last
+// one, one "paid off".
+func TestPostgresStaleEditRacingAutopayNeverAddsAnEMI(t *testing.T) {
+	usePostgresEntryKeyDB(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+	account := models.Account{UserID: user.ID, Type: "bank", Name: "Savings account", Color: "#123456"}
+	if err := database.DB.Create(&account).Error; err != nil {
+		t.Fatal(err)
+	}
+	for round := range 10 {
+		loan := autopayLoan(t, user.ID, 3, 2)
+		body := fmt.Sprintf(`{"name":"Bike loan","amount":1938,"billing_interval":"monthly","kind":"loan","account_id":%d,
+			"next_due_date":"2026-09-02","status":"active","autopay":true,"payment_mode":"Bank Account",
+			"total_instalments":3,"instalments_paid":2,
+			"expected_next_due_date":"2026-09-02","expected_status":"active"}`, account.ID)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			if _, err := syncSubscriptionAutomation(user.ID, mustDate(t, "2026-09-05")); err != nil {
+				t.Errorf("round %d: %v", round, err)
+			}
+		})
+		wg.Go(func() {
+			code := performRawRequest(t, router, http.MethodPut, fmt.Sprintf("/v1/subscriptions/%d", loan.ID), token, strings.NewReader(body)).Code
+			if code != http.StatusOK && code != http.StatusConflict {
+				t.Errorf("round %d: edit answered %d", round, code)
+			}
+		})
+		wg.Wait()
+		// A later run must find nothing left to pay.
+		if _, err := syncSubscriptionAutomation(user.ID, mustDate(t, "2026-10-05")); err != nil {
+			t.Fatal(err)
+		}
+		stored := storedSubscription(t, loan.ID)
+		var payments int64
+		database.DB.Model(&models.SubscriptionOccurrence{}).Where("subscription_id = ?", loan.ID).Count(&payments)
+		if payments != 1 || stored.InstalmentsPaid != 3 || stored.Status != "cancelled" {
+			t.Errorf("round %d: %d payments, paid=%d status=%s; want 1, 3, cancelled", round, payments, stored.InstalmentsPaid, stored.Status)
+		}
+	}
+	var done int64
+	database.DB.Model(&models.Notification{}).Where("user_id = ? AND type = ?", user.ID, recurringCompletedType).Count(&done)
+	if done != 10 {
+		t.Errorf("%d 'paid off' notifications over 10 loans, want 10", done)
+	}
+}
+
+// The column is a real date on Postgres and comes back as a timestamp; the
+// check must compare calendar days, or every up-to-date edit would be refused.
+func TestPostgresUpToDateEditWithExpectedValuesSaves(t *testing.T) {
+	usePostgresEntryKeyDB(t)
+	router := smokeRouter(t)
+	user, token := createBillingTestUserSession(t)
+	account := models.Account{UserID: user.ID, Type: "bank", Name: "Savings account", Color: "#123456"}
+	if err := database.DB.Create(&account).Error; err != nil {
+		t.Fatal(err)
+	}
+	loan := autopayLoan(t, user.ID, 3, 1)
+	body := fmt.Sprintf(`{"name":"Scooter loan","amount":1938,"billing_interval":"monthly","kind":"loan","account_id":%d,
+		"next_due_date":"2026-09-10","status":"paused","autopay":true,"payment_mode":"Bank Account",
+		"expected_next_due_date":"2026-09-02","expected_status":"active"}`, account.ID)
+	if code := performRawRequest(t, router, http.MethodPut, fmt.Sprintf("/v1/subscriptions/%d", loan.ID), token, strings.NewReader(body)).Code; code != http.StatusOK {
+		t.Fatalf("edit answered %d, want 200", code)
+	}
+	expectSchedule(t, loan.ID, 1, "2026-09-10", "paused")
+}

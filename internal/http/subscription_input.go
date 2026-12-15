@@ -101,6 +101,25 @@ type subscriptionInput struct {
 	// Loans (audit N1): what the lender shows as left, and when. Null clears.
 	OutstandingAmount optionalJSON[models.Money] `json:"outstanding_amount"`
 	OutstandingOn     *string                    `json:"outstanding_on"`
+
+	// Update only: the schedule as the form read it. Sent, the save is
+	// refused with 409 when autopay or Mark paid has moved the item since —
+	// a stale form would otherwise put back the old due date and status,
+	// reopening a closed loan for one more EMI. Left out (older apps), no
+	// check is made.
+	ExpectedNextDueDate *string `json:"expected_next_due_date"`
+	ExpectedStatus      *string `json:"expected_status"`
+}
+
+// staleAgainst reports whether the item has moved on since the form read it.
+func (input subscriptionInput) staleAgainst(current models.Subscription) bool {
+	if input.ExpectedNextDueDate != nil && strings.TrimSpace(*input.ExpectedNextDueDate) != current.NextDueDate {
+		return true
+	}
+	if input.ExpectedStatus != nil && normalizeSubscriptionStatus(*input.ExpectedStatus) != current.Status {
+		return true
+	}
+	return false
 }
 
 // optionalJSON tells a field left out (Set false) from one sent as null
@@ -167,6 +186,14 @@ func (input subscriptionInput) validate() map[string]string {
 	}
 	if normalizeSubscriptionStatus(input.Status) == "" {
 		fields["status"] = "must be active, paused, or cancelled"
+	}
+	if input.ExpectedNextDueDate != nil {
+		if _, err := parseStrictAPIDate(*input.ExpectedNextDueDate); err != nil {
+			fields["expected_next_due_date"] = "must use YYYY-MM-DD"
+		}
+	}
+	if input.ExpectedStatus != nil && normalizeSubscriptionStatus(*input.ExpectedStatus) == "" {
+		fields["expected_status"] = "must be active, paused, or cancelled"
 	}
 	if input.ReminderDays != nil && (*input.ReminderDays < 0 || *input.ReminderDays > maxSubscriptionReminderDays) {
 		fields["reminder_days"] = "must be between 0 and 30"
