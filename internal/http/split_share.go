@@ -378,7 +378,7 @@ func (s *Server) getSplitSharePage(c *gin.Context) {
 	}
 	response := splitSharePageResponse{
 		State:      splitShareStateOpen,
-		OwnerName:  firstName(owner.Username),
+		OwnerName:  firstName(owner.ShownName()),
 		FriendName: firstName(view.friend.Name),
 		Amount:     view.owed,
 		Currency:   "INR",

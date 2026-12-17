@@ -386,8 +386,14 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		// replaced; one somebody chose is theirs.
 		if typed := normalizeGoogleDisplayName(input.DisplayName); typed != "" && !isGeneratedUsername(typed) && isGeneratedUsername(user.Username) {
 			joinName = typed
+			// Usernames are unique across Finnri, so the stored key may need a
+			// counter (`Rahul 7`). That counter is ours: the name they typed is
+			// kept beside it and is the only one anybody is shown (BUG-2).
 			user.Username = availableUsername(tx, typed)
-			if err := tx.Model(&user).Update("username", user.Username).Error; err != nil {
+			user.DisplayName = typed
+			if err := tx.Model(&user).Updates(map[string]any{
+				"username": user.Username, "display_name": user.DisplayName,
+			}).Error; err != nil {
 				return err
 			}
 			named = true
@@ -4960,8 +4966,8 @@ func splitInviteDeepLink(token string) string {
 }
 
 func displayNameForUser(user models.User) string {
-	if strings.TrimSpace(user.Username) != "" {
-		return strings.TrimSpace(user.Username)
+	if name := user.ShownName(); name != "" {
+		return name
 	}
 	if user.Email != nil && strings.TrimSpace(*user.Email) != "" {
 		return strings.TrimSpace(*user.Email)

@@ -2211,17 +2211,25 @@ func (s *Server) updateProfile(c *gin.Context) {
 		return
 	}
 
-	// 1. Check Username Uniqueness
-	var existingUser models.User
-	if err := database.DB.Where("username = ? AND id != ?", payload.Username, userID).First(&existingUser).Error; err == nil {
-		c.JSON(409, gin.H{"error": "Username is already taken"})
-		return
-	}
-
 	var user models.User
 	if err := database.DB.First(&user, userID).Error; err != nil {
 		c.JSON(404, gin.H{"error": "User not found"})
 		return
+	}
+
+	// The app and the web send back the name they were shown. For somebody
+	// whose unique username carries a counter (`Rahul 7`, shown as "Rahul"),
+	// that is their typed name, which another account may hold: it is not a
+	// rename, so it is neither checked nor stored (BUG-2).
+	keepName := user.DisplayName != "" && payload.Username == user.DisplayName
+
+	// 1. Check Username Uniqueness
+	if !keepName {
+		var existingUser models.User
+		if err := database.DB.Where("username = ? AND id != ?", payload.Username, userID).First(&existingUser).Error; err == nil {
+			c.JSON(409, gin.H{"error": "Username is already taken"})
+			return
+		}
 	}
 
 	emailChanged := payload.Email != "" && (user.Email == nil || *user.Email != payload.Email)
@@ -2259,7 +2267,11 @@ func (s *Server) updateProfile(c *gin.Context) {
 		// If explicit clear is needed, logic might differ. Assuming update sends current value if unchanged.
 	}
 
-	user.Username = payload.Username
+	if !keepName {
+		// A name they chose here is the username itself.
+		user.Username = payload.Username
+		user.DisplayName = ""
+	}
 
 	if err := database.DB.Save(&user).Error; err != nil {
 		fail(c, 500, gin.H{"error": "Failed to update profile."}, "Failed to update profile.", err)

@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/json"
 	"finnri/internal/identity"
 	"strings"
 	"time"
@@ -30,7 +31,14 @@ type User struct {
 	BiometricsEnabled bool   `gorm:"default:false" json:"biometrics_enabled"` // User preference
 	IsGuest           bool   `gorm:"default:false" json:"is_guest"`
 	Username          string `gorm:"uniqueIndex" json:"username"` // Unique username
-	ProfileImage      string `json:"profile_image"`
+	// DisplayName is the name exactly as the person typed it when Username had
+	// to differ to stay unique: a guest who joins a split group as "Rahul"
+	// when other accounts already hold "Rahul" … "Rahul 6" is stored as
+	// `Rahul 7` with DisplayName "Rahul" (BUG-2). Empty when Username is the
+	// name itself. Clients never see it as its own field: MarshalJSON puts it
+	// in `username`, and ShownName is what the API's own copy uses.
+	DisplayName  string `gorm:"type:varchar(64);not null;default:''" json:"-"`
+	ProfileImage string `json:"profile_image"`
 	// UPIID is where friends pay this person back (B5): a share link's
 	// "Pay by UPI" button carries it. Optional; empty when not set.
 	UPIID string `gorm:"column:upi_id;type:varchar(64);not null;default:''" json:"upi_id"`
@@ -81,3 +89,25 @@ const (
 
 // UserTestReasons is the allowed list; schema.go builds its CHECK from it.
 var UserTestReasons = []string{UserTestReasonTestLab, UserTestReasonInternal, UserTestReasonManual}
+
+// ShownName is the name to show for this account: the one typed, when the
+// unique Username had to carry a counter, or else the Username itself.
+func (u User) ShownName() string {
+	if name := strings.TrimSpace(u.DisplayName); name != "" {
+		return name
+	}
+	return strings.TrimSpace(u.Username)
+}
+
+// MarshalJSON sends ShownName as `username`, so every client (the app, the
+// web dashboard, builds already in people's hands) shows the typed name with
+// no change of its own. The unique key never leaves the server, except where
+// the admin console reads Username directly.
+func (u User) MarshalJSON() ([]byte, error) {
+	type plain User
+	out := plain(u)
+	if shown := u.ShownName(); shown != "" {
+		out.Username = shown
+	}
+	return json.Marshal(out)
+}

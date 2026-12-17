@@ -1,0 +1,15 @@
+-- The name a person typed, kept beside their unique username (BUG-2).
+--
+-- A guest who joins a split group under a typed name gets that name as their
+-- username, but usernames are unique across Finnri, so a common name was
+-- stored as `Rahul 7` and shown that way everywhere. The typed name now goes
+-- in display_name and is what the API shows; username stays the unique key.
+-- Empty means the username is the name.
+--
+-- Numbered 0102: 0101 is the settlement deleted_at migration, the highest on
+-- testing/receipts-and-statements when this was written.
+--
+-- No backfill: nothing proves a trailing number on an existing username was
+-- added by the server rather than typed. internal/database/schema.go runs the
+-- same statement on boot. No CHECK constraint.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name VARCHAR(64) NOT NULL DEFAULT '';
