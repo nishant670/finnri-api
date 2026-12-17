@@ -320,7 +320,7 @@ func TestPostgresParallelReadsStopAtTheDailyLimit(t *testing.T) {
 		}},
 		{"guest", GuestDailyLimit, func(round int) CreditSubject {
 			deviceID := fmt.Sprintf("daily-guest-%d", round)
-			if _, _, err := service.EnsureGuestTrialGrant(deviceID, "127.0.0.1"); err != nil {
+			if _, _, err := service.EnsureGuestTrialGrant(deviceID, fmt.Sprintf("10.0.%d.1", round)); err != nil {
 				t.Fatal(err)
 			}
 			return SubjectForGuestDeviceID(deviceID)
@@ -565,4 +565,32 @@ func first(values []string) string {
 		return ""
 	}
 	return "(first: " + values[0] + ")"
+}
+
+// SECA-2: installs arriving together from one network can't all take the
+// last places under the cap.
+func TestPostgresGuestTrialCapHoldsUnderContention(t *testing.T) {
+	withGuestTrialCap(t, 5)
+	db := setupPostgresCreditDB(t)
+	service := NewCreditService(db)
+
+	calls := make([]func() error, 20)
+	for i := range calls {
+		calls[i] = func() error {
+			_, _, err := service.EnsureGuestTrialGrant(fmt.Sprintf("rush-%d", i), "203.0.113.50")
+			return err
+		}
+	}
+	for i, err := range together(calls...) {
+		if err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	var trials int64
+	if err := db.Model(&models.CreditGrant{}).Where("source = ? AND guest_device_id_hash <> ''", GrantSourceFreeTrial).Count(&trials).Error; err != nil {
+		t.Fatal(err)
+	}
+	if trials != 5 {
+		t.Fatalf("guest trials = %d, want exactly 5", trials)
+	}
 }

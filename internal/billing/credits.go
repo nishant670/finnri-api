@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -516,12 +519,84 @@ func (s *CreditService) ensureLoggedInFreeTrialGrantTx(tx *gorm.DB, userID uint)
 	return grant, true, nil
 }
 
+// GuestTrialsPerNetworkPerDay caps how many new guest installs on one network
+// get the guest trial in a rolling day (SECA-2). The trial is per device id,
+// and a device id is whatever the app sends, so without a cap anyone could
+// mint new ids and collect 300 credits for each. A guest over the cap is
+// still let in, with no trial: every free feature works, AI reads point them
+// at signing in (which has its own trial, tied to a Google account), and the
+// trial is granted on a later visit once their network is under the cap
+// again. Zero turns the cap off. GUEST_TRIALS_PER_NETWORK_PER_DAY (0-1000)
+// overrides the default of 5 at start-up.
+var GuestTrialsPerNetworkPerDay = guestTrialsPerNetworkPerDayFromEnv()
+
+func guestTrialsPerNetworkPerDayFromEnv() int {
+	const fallback = 5
+	raw := strings.TrimSpace(os.Getenv("GUEST_TRIALS_PER_NETWORK_PER_DAY"))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 || value > 1000 {
+		log.Printf("GUEST_TRIALS_PER_NETWORK_PER_DAY=%q is not a number from 0 to 1000; using %d", raw, fallback)
+		return fallback
+	}
+	return value
+}
+
+const guestTrialNetworkWindow = 24 * time.Hour
+
+// GuestNetworkKey is the network a request came from, for counting guest
+// trials: an IPv4 address as it is, an IPv6 address cut to its /64, the block
+// a single home or phone is handed (one device can walk a whole /64).
+func GuestNetworkKey(ip string) string {
+	ip = strings.TrimSpace(ip)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return ip
+	}
+	return prefix.String()
+}
+
+// guestTrialNetworkFull says whether the network has had its share of guest
+// trials in the last day. On Postgres it holds a lock on the network until
+// the transaction ends, so two installs arriving together can't both take
+// the last place.
+func guestTrialNetworkFull(tx *gorm.DB, networkHash string, guestKeyID uint, now time.Time) (bool, error) {
+	if GuestTrialsPerNetworkPerDay <= 0 || networkHash == "" {
+		return false, nil
+	}
+	if tx.Dialector.Name() == "postgres" {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?, hashtext(?))", creditLockNamespace, "guest_network:"+networkHash).Error; err != nil {
+			return false, err
+		}
+	}
+	var granted int64
+	if err := tx.Model(&models.CreditGrant{}).
+		Joins("JOIN guest_usage_keys ON guest_usage_keys.trial_grant_id = credit_grants.id").
+		Where("guest_usage_keys.ip_hash = ? AND guest_usage_keys.id <> ?", networkHash, guestKeyID).
+		Where("credit_grants.source = ? AND credit_grants.valid_from >= ?", GrantSourceFreeTrial, now.Add(-guestTrialNetworkWindow)).
+		Count(&granted).Error; err != nil {
+		return false, err
+	}
+	return granted >= int64(GuestTrialsPerNetworkPerDay), nil
+}
+
 func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.CreditGrant, bool, error) {
 	deviceHash := HashUsageKey(deviceID)
 	if deviceHash == "" {
 		return models.CreditGrant{}, false, nil
 	}
-	ipHash := HashUsageKey(ip)
+	// The network, not the exact address: see GuestNetworkKey.
+	ipHash := HashUsageKey(GuestNetworkKey(ip))
 
 	var grant models.CreditGrant
 	created := false
@@ -560,6 +635,15 @@ func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.Credi
 			return nil
 		} else if err != gorm.ErrRecordNotFound {
 			return err
+		}
+
+		full, err := guestTrialNetworkFull(tx, ipHash, guestKey.ID, now)
+		if err != nil {
+			return err
+		}
+		if full {
+			grant = models.CreditGrant{}
+			return nil
 		}
 
 		expiresAt := now.Add(TrialDuration)
