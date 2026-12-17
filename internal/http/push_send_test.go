@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 
 	"finnri/internal/database"
 	"finnri/internal/models"
+
+	"gorm.io/gorm"
 )
 
 func TestSendUserPushSwitchesOffTokensExpoNoLongerKnows(t *testing.T) {
@@ -233,5 +236,81 @@ func TestPushReceiptsSwitchOffOnlyGonePhones(t *testing.T) {
 	database.DB.First(&badKey, badKey.ID)
 	if !ok.Active || gone.Active || !badKey.Active {
 		t.Fatalf("only the gone phone should be switched off: ok=%v gone=%v badKey=%v", ok.Active, gone.Active, badKey.Active)
+	}
+}
+
+// API-6: a bare goroutine that panics takes the whole server with it. Without
+// the recovery this test does not fail, it ends the test run.
+func TestAPushThatPanicsIsContained(t *testing.T) {
+	useSmokeDatabase(t)
+	user, _ := createBillingTestUserSession(t)
+	if err := database.DB.Callback().Query().Before("gorm:query").Register("test:panic", func(db *gorm.DB) {
+		if db.Statement.Table == "push_devices" {
+			panic("unexpected value")
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	startUserPush(database.DB, user.ID, "title", "body", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := WaitForPushes(ctx); err != nil {
+		t.Fatalf("a panicked push should count as finished: %v", err)
+	}
+}
+
+func TestShutdownWaitsForAPushUnderWay(t *testing.T) {
+	useSmokeDatabase(t)
+	user, _ := createBillingTestUserSession(t)
+	registerTestPushDevice(t, user.ID)
+	arrived, release := make(chan struct{}), make(chan struct{})
+	expo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(arrived)
+		<-release
+		_, _ = w.Write([]byte(`{"data":[{"status":"error","details":{"error":"DeviceNotRegistered"}}]}`))
+	}))
+	defer expo.Close()
+	previous := expoPushURL
+	expoPushURL = expo.URL
+	defer func() { expoPushURL = previous }()
+
+	startUserPush(database.DB, user.ID, "title", "body", nil)
+	<-arrived
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := WaitForPushes(short); err == nil {
+		t.Fatal("reported finished with a push still going")
+	}
+	close(release)
+	long, cancelLong := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelLong()
+	if err := WaitForPushes(long); err != nil {
+		t.Fatal(err)
+	}
+	var device models.PushDevice
+	if err := database.DB.Where("user_id = ?", user.ID).First(&device).Error; err != nil {
+		t.Fatal(err)
+	}
+	if device.Active {
+		t.Fatal("returned before Expo's answer was handled")
+	}
+}
+
+func TestAPushStopsAtItsTimeLimit(t *testing.T) {
+	useSmokeDatabase(t)
+	user, _ := createBillingTestUserSession(t)
+	registerTestPushDevice(t, user.ID)
+	release := make(chan struct{})
+	expo := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer expo.Close()
+	defer close(release)
+	previousURL, previousLimit := expoPushURL, pushSendLimit
+	expoPushURL, pushSendLimit = expo.URL, 100*time.Millisecond
+	defer func() { expoPushURL, pushSendLimit = previousURL, previousLimit }()
+
+	started := time.Now()
+	sendUserPush(database.DB, user.ID, "title", "body", nil)
+	if took := time.Since(started); took > 2*time.Second {
+		t.Fatalf("took %s", took)
 	}
 }

@@ -273,7 +273,11 @@ func googleUsername(tx *gorm.DB, identity googleIdentity) string {
 	if base == "" {
 		return "User_" + generateUUID()[:8]
 	}
+	return availableUsername(tx, base)
+}
 
+// availableUsername is base, or base with a counter when somebody has it.
+func availableUsername(tx *gorm.DB, base string) string {
 	candidate := base
 	for attempt := 2; attempt <= 20; attempt++ {
 		if !usernameTaken(tx, candidate) {
@@ -307,8 +311,10 @@ func usernameTaken(tx *gorm.DB, username string) bool {
 // the column and every label in the app can hold.
 func normalizeGoogleDisplayName(value string) string {
 	collapsed := strings.Join(strings.Fields(value), " ")
-	if len(collapsed) > 60 {
-		collapsed = strings.TrimSpace(collapsed[:60])
+	// Counted in characters, not bytes: cutting a Hindi name at byte 60 can land
+	// inside a letter, and Postgres refuses the broken text that leaves.
+	if runes := []rune(collapsed); len(runes) > 60 {
+		collapsed = strings.TrimSpace(string(runes[:60]))
 	}
 	return collapsed
 }

@@ -41,6 +41,29 @@ paths:
       responses:
         "200": {description: Minimal public invite details}
         "404": {description: Invite is invalid, expired, or no longer active}
+  /v1/split/invites/{token}/accept:
+    post:
+      summary: Join the split group an invite is for
+      description: >-
+        Outside the split entitlement: being invited never needs a plan. Joining again is
+        harmless. display_name is how a guest introduces themselves; it is used only while
+        the caller's username is still a generated one (Guest_59d8f84f, User_59d8f84f), and
+        gets a counter when the group already has somebody of that name.
+      parameters:
+        - {in: path, name: token, required: true, schema: {type: string}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: {type: string, description: Cut at 60 characters}
+      responses:
+        "200": {description: The group, the owner's friend row for the caller and the membership; user too when display_name named the caller}
+        "404": {description: Invite is invalid or no longer active}
+        "410": {description: Invite has expired}
+        "422": {description: The caller owns this group}
   /v1/split/share/{token}:
     get:
       summary: A friend's private link to what they owe (B5), read without authentication
@@ -2641,6 +2664,21 @@ paths:
                 $ref: "#/components/schemas/Subscription"
         "404":
           description: Subscription not found
+        "409":
+          description: >-
+            The item moved on after the form was read (expected_next_due_date or
+            expected_status no longer match). Nothing was saved; `subscription`
+            is the item as it now stands.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    enum: [subscription_changed]
+                  subscription:
+                    $ref: "#/components/schemas/Subscription"
         "422":
           description: Invalid subscription fields or account ownership
     delete:
@@ -7015,6 +7053,17 @@ components:
           type: integer
           minimum: 0
           description: Payments already taken, including the entry logged at set-up.
+        expected_next_due_date:
+          type: string
+          format: date
+          description: >-
+            Update only. The next_due_date the form was opened with. When it no
+            longer matches (autopay or Mark paid moved the item meanwhile) the
+            update is refused with 409 and nothing is saved. Omit to skip the check.
+        expected_status:
+          type: string
+          enum: [active, paused, cancelled]
+          description: Update only. The status the form was opened with; checked like expected_next_due_date.
         kind:
           type: string
           enum: [subscription, loan, investment, bill, income]
@@ -7259,6 +7308,19 @@ components:
           minItems: 1
           items:
             type: integer
+        removed_friend_ids:
+          type: array
+          items:
+            type: integer
+          description: >-
+            Update only. The members the owner took off on this save: those on
+            the roster when the editor opened that are unticked now. When
+            present, only these leave the group (and lose their own access);
+            anybody else already on the roster stays, even if friend_ids omits
+            them, because they may have joined by invite link after the client
+            loaded the group. A friend in both lists stays. Send [] when nobody
+            is removed. When absent (app builds up to 1.8), the roster is
+            rewritten from friend_ids and nobody's access is ended.
     PendingSplitGroupInvite:
       type: object
       required: [id, token, group_id, group_name, owner_name, created_at]

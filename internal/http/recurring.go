@@ -249,7 +249,7 @@ func paymentsSince(subscription models.Subscription, today time.Time) int {
 	if err != nil {
 		return 0
 	}
-	until := truncateDate(today)
+	until := indiaDay(today)
 	if last, err := parseAPIDate(subscription.LastChargedDate); err == nil {
 		until = last
 	}
@@ -456,7 +456,7 @@ func notifyRecurringCompleted(subscription models.Subscription) {
 	if err := database.DB.Create(&notification).Error; err != nil {
 		return
 	}
-	go sendUserPush(database.DB, subscription.UserID, title, body, map[string]any{
+	startUserPush(database.DB, subscription.UserID, title, body, map[string]any{
 		"action_url": actionURL, "type": recurringCompletedType, "subscription_id": subscription.ID,
 	})
 }

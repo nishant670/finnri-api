@@ -107,7 +107,6 @@ var undocumentedV1Routes = map[string]bool{
 	"POST /v1/split/groups/:id/invite-link":          true,
 	"POST /v1/split/groups/:id/invites":              true,
 	"POST /v1/split/groups/:id/leave":                true,
-	"POST /v1/split/invites/:token/accept":           true,
 
 	// Subscriptions and autopay occurrences.
 	"GET /v1/subscription-occurrences":              true,

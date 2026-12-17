@@ -324,6 +324,7 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	authorized.POST("/entry-keys/:key/cancel", server.cancelEntryKey)
 	authorized.PUT("/entries/:id", server.updateEntry)
 	authorized.DELETE("/entries/:id", server.deleteEntry)
+	authorized.PUT("/user", server.updateProfile)
 	authorized.GET("/notifications", server.listNotifications)
 	authorized.GET("/notifications/unread-count", server.getUnreadNotificationCount)
 	authorized.GET("/dashboard", server.getDashboard)

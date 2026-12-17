@@ -31,6 +31,11 @@ Two rules hold everything here together:
 type accountSummary struct {
 	// Month-to-date: the 1st through today, matching the dashboard's default
 	// range, so the two screens cannot disagree about the same account.
+	//
+	// The spent figures leave out money set aside for a savings goal, as Home
+	// and Insights do (see savingsEntryCondition): putting ₹3,429 away is not
+	// spending it. The balance figures below still count it, because the money
+	// did leave the account.
 	SpentThisMonth    float64 `json:"spent_this_month"`
 	ReceivedThisMonth float64 `json:"received_this_month"`
 	EntriesThisMonth  int     `json:"entries_this_month"`
@@ -90,6 +95,9 @@ type linkedWaysSummary struct {
 	EntriesThisMonth  int     `json:"entries_this_month"`
 	LifetimeSpent     float64 `json:"lifetime_spent"`
 	LifetimeReceived  float64 `json:"lifetime_received"`
+	// What the linked ways set aside for savings goals, ever. Not in
+	// LifetimeSpent above, but still out of the bank account's balance.
+	LifetimeSetAside float64 `json:"-"`
 	// Transfers into the linked ways less transfers out of them, from before
 	// they were linked (a linked account cannot be a transfer end).
 	TransferNet float64 `json:"-"`
@@ -108,10 +116,11 @@ func linkedWaysFor(accountID uint, accounts []models.Account, totals map[uint]ac
 		}
 		way := totals[candidate.ID]
 		linked.Accounts++
-		linked.SpentThisMonth += way.SpentThisMonth
+		linked.SpentThisMonth += way.SpentThisMonth - way.SetAsideThisMonth
 		linked.ReceivedThisMonth += way.ReceivedThisMonth
 		linked.EntriesThisMonth += way.EntriesThisMonth
-		linked.LifetimeSpent += way.LifetimeSpent
+		linked.LifetimeSpent += way.LifetimeSpent - way.LifetimeSetAside
+		linked.LifetimeSetAside += way.LifetimeSetAside
 		linked.LifetimeReceived += way.LifetimeReceived
 		linked.TransferNet += way.TransferIn - way.TransferOut
 	}
@@ -127,13 +136,23 @@ type accountWithSummary struct {
 }
 
 // accountLedgerTotals is one account's raw aggregates, straight from SQL.
+//
+// SpentThisMonth and LifetimeSpent are every expense, set-asides included:
+// they are money out, which is what balances and a card's outstanding need.
+// summariseAccount takes the set-asides back out of the figures it reports
+// as spent.
 type accountLedgerTotals struct {
-	AccountID              uint
-	SpentThisMonth         float64
-	ReceivedThisMonth      float64
-	EntriesThisMonth       int
-	LifetimeSpent          float64
-	LifetimeReceived       float64
+	AccountID         uint
+	SpentThisMonth    float64
+	ReceivedThisMonth float64
+	EntriesThisMonth  int
+	LifetimeSpent     float64
+	LifetimeReceived  float64
+	// Expenses set aside for a savings goal, already inside the two spent
+	// totals above. A take-out (income) is not netted off here: it stays in
+	// received, like any money coming back into the account.
+	SetAsideThisMonth      float64
+	LifetimeSetAside       float64
 	CardSpentSinceReset    float64
 	CardReceivedSinceReset float64
 	EntriesTotal           int
@@ -144,6 +163,10 @@ type accountLedgerTotals struct {
 	TransferIn  float64 `gorm:"-"`
 	TransferOut float64 `gorm:"-"`
 }
+
+// savingsEntriesCondition is savingsEntryCondition for queries that qualify
+// the table: a set-aside or a take-out.
+const savingsEntriesCondition = "COALESCE(entries.purpose_type, '') = '" + savingsPurposeType + "'"
 
 // monthToDateWindow is the range the accounts screen reports on: the 1st of the
 // current month through today. It deliberately matches parseDashboardRange's
@@ -176,9 +199,12 @@ func loadAccountLedgerTotals(userID uint, monthStart, monthEnd string) (map[uint
 			COALESCE(SUM(CASE WHEN entries.date >= ? AND entries.date <= ? THEN 1 ELSE 0 END), 0) AS entries_this_month,
 			COALESCE(SUM(CASE WHEN LOWER(entries.type) = 'expense' THEN entries.amount ELSE 0 END), 0) AS lifetime_spent,
 			COALESCE(SUM(CASE WHEN LOWER(entries.type) <> 'expense' THEN entries.amount ELSE 0 END), 0) AS lifetime_received,
+			COALESCE(SUM(CASE WHEN LOWER(entries.type) = 'expense' AND `+savingsEntriesCondition+` AND entries.date >= ? AND entries.date <= ? THEN entries.amount ELSE 0 END), 0) AS set_aside_this_month,
+			COALESCE(SUM(CASE WHEN LOWER(entries.type) = 'expense' AND `+savingsEntriesCondition+` THEN entries.amount ELSE 0 END), 0) AS lifetime_set_aside,
 			COALESCE(SUM(CASE WHEN LOWER(entries.type) = 'expense' AND (ledger_account.card_ledger_reset_entry_id IS NULL OR entries.id > ledger_account.card_ledger_reset_entry_id) THEN entries.amount ELSE 0 END), 0) AS card_spent_since_reset,
 			COALESCE(SUM(CASE WHEN LOWER(entries.type) <> 'expense' AND (ledger_account.card_ledger_reset_entry_id IS NULL OR entries.id > ledger_account.card_ledger_reset_entry_id) THEN entries.amount ELSE 0 END), 0) AS card_received_since_reset,
 			COUNT(*) AS entries_total, `+lastActivityExpression+` AS last_activity_date`,
+			monthStart, monthEnd,
 			monthStart, monthEnd,
 			monthStart, monthEnd,
 			monthStart, monthEnd).
@@ -210,11 +236,14 @@ func loadAccountLedgerTotals(userID uint, monthStart, monthEnd string) (map[uint
 // render without doing arithmetic of its own. linked is what the account's
 // linked ways to pay moved, or nil when it has none.
 func summariseAccount(account models.Account, totals accountLedgerTotals, linked *linkedWaysSummary, statement cardStatementContext, today string) accountSummary {
+	// Spent means spent: a set-aside is money put away, not money gone, so
+	// it leaves these two figures and nothing else. Outstanding and the
+	// running balance below are worked out from totals, set-asides included.
 	summary := accountSummary{
-		SpentThisMonth:    totals.SpentThisMonth,
+		SpentThisMonth:    totals.SpentThisMonth - totals.SetAsideThisMonth,
 		ReceivedThisMonth: totals.ReceivedThisMonth,
 		EntriesThisMonth:  totals.EntriesThisMonth,
-		LifetimeSpent:     totals.LifetimeSpent,
+		LifetimeSpent:     totals.LifetimeSpent - totals.LifetimeSetAside,
 		LifetimeReceived:  totals.LifetimeReceived,
 		EntriesTotal:      totals.EntriesTotal,
 		LastActivityDate:  totals.LastActivityDate,
@@ -291,7 +320,7 @@ func summariseAccount(account models.Account, totals accountLedgerTotals, linked
 		// spent or received figures above.
 		running := opening + totals.LifetimeReceived - totals.LifetimeSpent + totals.TransferIn - totals.TransferOut
 		if linked != nil {
-			running += linked.LifetimeReceived - linked.LifetimeSpent + linked.TransferNet
+			running += linked.LifetimeReceived - linked.LifetimeSpent - linked.LifetimeSetAside + linked.TransferNet
 		}
 		summary.RunningBalance = &running
 	}

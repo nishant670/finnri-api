@@ -66,7 +66,7 @@ func (s *Server) importCardStatementAlert(c *gin.Context) {
 	}
 	receivedAt := input.ReceivedAt
 	if receivedAt == "" {
-		receivedAt = truncateDate(time.Now()).Format(apiDateLayout)
+		receivedAt = indiaToday(time.Now())
 	} else if _, err := parseStrictAPIDate(receivedAt); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_statement_alert", "fields": gin.H{"received_at": "must be a YYYY-MM-DD date"}})
 		return

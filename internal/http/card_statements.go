@@ -90,7 +90,7 @@ func (s *Server) listCardStatements(c *gin.Context) {
 		return
 	}
 
-	today := truncateDate(time.Now()).Format(apiDateLayout)
+	today := indiaToday(time.Now())
 	responses := make([]cardStatementResponse, 0, len(statements))
 	for index := range statements {
 		// The history list does not reconcile every row: it is a read of many
@@ -493,7 +493,7 @@ func lockCardPaymentStatement(tx *gorm.DB, statementID, userID uint, statement *
 func createCardStatementPayment(tx *gorm.DB, statement *models.CardStatement, input cardStatementPaymentInput) (models.CardStatementPayment, error) {
 	paidOn := input.PaidOn
 	if paidOn == "" {
-		paidOn = truncateDate(time.Now()).Format(apiDateLayout)
+		paidOn = indiaToday(time.Now())
 	}
 	if input.FromAccountID != nil && *input.FromAccountID == statement.AccountID {
 		return models.CardStatementPayment{}, errPaymentSourceSameCard
@@ -626,7 +626,7 @@ func (s *Server) listUpcomingStatements(c *gin.Context) {
 		return
 	}
 
-	today := truncateDate(time.Now()).Format(apiDateLayout)
+	today := indiaToday(time.Now())
 	responses := make([]cardStatementResponse, 0, len(statements))
 	for index := range statements {
 		responses = append(responses, cardStatementResponse{
@@ -744,7 +744,7 @@ func buildStatementResponseOn(db *gorm.DB, statement *models.CardStatement, file
 		return cardStatementResponse{}, statementResponseError{"failed_load_statement", err}
 	}
 
-	today := truncateDate(time.Now()).Format(apiDateLayout)
+	today := indiaToday(time.Now())
 	return cardStatementResponse{
 		ImportedCount:  imported,
 		CardStatement:  *statement,
