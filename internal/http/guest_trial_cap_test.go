@@ -170,10 +170,16 @@ func TestDeletingAGuestDoesNotFreeItsTrialPlace(t *testing.T) {
 			t.Fatalf("delete guest %d: %v", i, err)
 		}
 	}
-	var keys int64
-	database.DB.Model(&models.GuestUsageKey{}).Where("trial_granted_at IS NOT NULL").Count(&keys)
-	if keys != 5 {
-		t.Fatalf("usage keys kept after delete = %d, want 5", keys)
+	var keys []models.GuestUsageKey
+	database.DB.Where("trial_granted_at IS NOT NULL").Find(&keys)
+	if len(keys) != 5 {
+		t.Fatalf("usage keys kept after delete = %d, want 5", len(keys))
+	}
+	for _, key := range keys {
+		// Inside the day's window the network is still needed for the cap.
+		if key.IPHash == "" || key.TrialGrantID != nil {
+			t.Fatalf("kept key: %+v", key)
+		}
 	}
 	fresh := guestSignIn(t, router, "after-the-deletes-device", "", "")
 	if got := guestCredits(t, router, fresh, "", ""); got != 0 {
@@ -183,5 +189,27 @@ func TestDeletingAGuestDoesNotFreeItsTrialPlace(t *testing.T) {
 	again := guestSignIn(t, router, "deleted-guest-device-0", "", "")
 	if got := guestCredits(t, router, again, "", ""); got != 0 {
 		t.Fatalf("a deleted guest's device signing up again got %d credits, want 0", got)
+	}
+}
+
+// A capped guest who deletes their account had no trial and holds no place:
+// nothing of theirs is kept.
+func TestDeletingACappedGuestKeepsNothing(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	for i := range 6 {
+		guestSignIn(t, router, fmt.Sprintf("crowded-network-device-%d", i), "", "")
+	}
+	var user models.User
+	if err := database.DB.Where("device_id = ?", "crowded-network-device-5").First(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deleteUserData(database.DB, user); err != nil {
+		t.Fatal(err)
+	}
+	var left int64
+	database.DB.Model(&models.GuestUsageKey{}).Where("guest_device_id_hash = ?", billing.HashUsageKey("crowded-network-device-5")).Count(&left)
+	if left != 0 {
+		t.Fatalf("a capped guest's usage key was kept after delete")
 	}
 }

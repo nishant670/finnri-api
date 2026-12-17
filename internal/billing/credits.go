@@ -1115,7 +1115,23 @@ func (s *CreditService) PurgeAnonymousGuestUsage(retention time.Duration) (Anony
 	if retention <= 0 {
 		return AnonymousGuestRetentionResult{}, fmt.Errorf("retention must be positive")
 	}
+	if _, err := ForgetGuestTrialNetworks(s.db, s.now()); err != nil {
+		return AnonymousGuestRetentionResult{}, err
+	}
 	return s.PurgeAnonymousGuestUsageBefore(s.now().Add(-retention))
+}
+
+// ForgetGuestTrialNetworks blanks the network hashes of usage keys whose
+// trial is older than the cap's window. The cap only counts the last day, and
+// a granted key's network never changes again, so they serve nothing after
+// it. An IPv4 address hashed without a salt is easy to reverse, so they
+// aren't kept longer than they are needed, for anyone, including a guest
+// who deleted their account. The trial itself (trial_granted_at) stays.
+func ForgetGuestTrialNetworks(db *gorm.DB, now time.Time) (int64, error) {
+	result := db.Model(&models.GuestUsageKey{}).
+		Where("trial_granted_at < ? AND (ip_hash <> '' OR block_hash <> '')", now.Add(-guestTrialNetworkWindow)).
+		Updates(map[string]any{"ip_hash": "", "block_hash": ""})
+	return result.RowsAffected, result.Error
 }
 
 func (s *CreditService) PurgeAnonymousGuestUsageBefore(cutoff time.Time) (AnonymousGuestRetentionResult, error) {

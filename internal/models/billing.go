@@ -187,12 +187,13 @@ type GuestUsageKey struct {
 	LastSeenAt        time.Time `gorm:"index;not null" json:"last_seen_at"`
 	// BlockHash is the hash of the wider block IPHash sits in (an IPv6 /48;
 	// an IPv4 address is its own block), for the guest trial's second cap.
-	BlockHash    string `gorm:"type:char(64);not null;default:'';index" json:"-"`
+	BlockHash    string `gorm:"type:varchar(64);not null;default:'';index" json:"-"`
 	TrialGrantID *uint  `gorm:"index" json:"trial_grant_id,omitempty"`
 	// TrialGrantedAt is when this device got its guest trial. It stays when
 	// the grant goes (used up and purged, moved to an account, or the guest
-	// account deleted), so a device gets one trial and a network's daily
-	// share can't be freed by deleting (SECA-2).
+	// account deleted), so a device gets one trial while its key is kept (the
+	// retention job drops a key 90 days after its last guest sign-in) and a
+	// network's daily share can't be freed by deleting (SECA-2).
 	TrialGrantedAt *time.Time   `gorm:"index" json:"-"`
 	TrialGrant     *CreditGrant `json:"-" gorm:"foreignKey:TrialGrantID"`
 	AbuseScore     int          `gorm:"not null;default:0" json:"abuse_score"`

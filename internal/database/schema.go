@@ -1266,11 +1266,13 @@ func coreSchemaStatements() []string {
 		`ALTER TABLE guest_usage_keys
 			ADD CONSTRAINT guest_usage_keys_seen_order_check CHECK (last_seen_at >= first_seen_at)`,
 		// The guest trial cap (migration 0103): a device's trial outlives its
-		// grant, and the network's wider block is kept for a second cap.
+		// grant, and the network's wider block is kept for a second cap. Every
+		// key from before 0103 had a trial (there was no cap); an empty
+		// block_hash marks those, and the backfill touches nothing after.
 		`ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS trial_granted_at TIMESTAMPTZ`,
-		`ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS block_hash CHAR(64) NOT NULL DEFAULT ''`,
+		`ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS block_hash VARCHAR(64) NOT NULL DEFAULT ''`,
 		`UPDATE guest_usage_keys SET trial_granted_at = first_seen_at
-			WHERE trial_granted_at IS NULL AND trial_grant_id IS NOT NULL`,
+			WHERE trial_granted_at IS NULL AND block_hash = ''`,
 		`CREATE INDEX IF NOT EXISTS idx_guest_usage_keys_ip_trial
 			ON guest_usage_keys (ip_hash, trial_granted_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_guest_usage_keys_block_trial

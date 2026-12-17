@@ -2365,15 +2365,28 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			guestDeviceHash = billing.HashUsageKey(*user.DeviceID)
 		}
 		// The guest's usage key stays, unlinked from the grant about to be
-		// deleted: it holds only a device hash, network hashes and when the
-		// trial was given, and it is how a device gets one guest trial and a
-		// network its daily share (SECA-2). Deleting it would let a guest
-		// delete and start again for a fresh trial. The anonymous-guest
-		// retention job removes it after 90 days without a visit.
+		// deleted: a device hash and when its trial was given, which is how a
+		// device gets one guest trial and a network its daily share (SECA-2).
+		// Deleting it would let a guest delete and start again for a fresh
+		// trial. Its network hashes go now unless the trial is inside the
+		// cap's one-day window, and then within a day
+		// (billing.ForgetGuestTrialNetworks). The anonymous-guest retention
+		// job removes the key 90 days after its last guest sign-in.
 		if guestDeviceHash != "" {
 			if err := tx.Model(&models.GuestUsageKey{}).Where("guest_device_id_hash = ?", guestDeviceHash).
 				Updates(map[string]any{"trial_grant_id": nil, "abuse_score": 0}).Error; err != nil {
 				return fmt.Errorf("unlink guest usage key: %w", err)
+			}
+			if _, err := billing.ForgetGuestTrialNetworks(
+				tx.Where("guest_device_id_hash = ?", guestDeviceHash), time.Now().UTC(),
+			); err != nil {
+				return fmt.Errorf("forget guest usage key networks: %w", err)
+			}
+			// A key that never had a trial (its network was full) holds no
+			// place and no trial, so nothing is kept.
+			if err := tx.Where("guest_device_id_hash = ? AND trial_granted_at IS NULL", guestDeviceHash).
+				Delete(&models.GuestUsageKey{}).Error; err != nil {
+				return fmt.Errorf("delete guest usage key: %w", err)
 			}
 		}
 

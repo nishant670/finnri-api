@@ -594,3 +594,60 @@ func TestPostgresGuestTrialCapHoldsUnderContention(t *testing.T) {
 		t.Fatalf("guest trials = %d, want exactly 5", trials)
 	}
 }
+
+// Review 3 of #184: every key from before the cap had a trial, including keys
+// whose grant is gone (purged after expiry, or moved to an account since
+// deleted). The boot-time backfill marks them, so the status retry can't give
+// those devices a second trial; a capped key written after it is left alone.
+func TestPostgresGuestTrialBackfillMarksEveryKeyFromBefore(t *testing.T) {
+	withGuestTrialCap(t, 1)
+	db := setupPostgresCreditDB(t)
+	service := NewCreditService(db)
+	now := time.Now().UTC()
+
+	// A key from before 0103: no block hash, no grant left.
+	legacy := models.GuestUsageKey{
+		GuestDeviceIDHash: HashUsageKey("legacy-device"), IPHash: HashUsageKey("203.0.113.120"),
+		FirstSeenAt: now.Add(-200 * 24 * time.Hour), LastSeenAt: now.Add(-time.Hour),
+	}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE guest_usage_keys SET trial_granted_at = NULL, block_hash = '' WHERE id = ?", legacy.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A guest capped after the deploy.
+	if _, created, err := service.EnsureGuestTrialGrant("first-on-net", "203.0.113.121"); err != nil || !created {
+		t.Fatal("first trial", err)
+	}
+	if _, created, _ := service.EnsureGuestTrialGrant("capped-on-net", "203.0.113.121"); created {
+		t.Fatal("capped guest got a trial")
+	}
+
+	// The next deploy runs the schema again.
+	previous := database.DB
+	database.DB = db
+	err := database.Migrate()
+	database.DB = previous
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got models.GuestUsageKey
+	if err := db.First(&got, legacy.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.TrialGrantedAt == nil {
+		t.Fatal("the legacy key was not marked as having had its trial")
+	}
+	if created, err := service.RetryGuestTrialGrant(legacy.GuestDeviceIDHash, "198.51.100.120"); err != nil || created {
+		t.Fatalf("a legacy device got a second trial: created=%v err=%v", created, err)
+	}
+	var capped models.GuestUsageKey
+	if err := db.Where("guest_device_id_hash = ?", HashUsageKey("capped-on-net")).First(&capped).Error; err != nil {
+		t.Fatal(err)
+	}
+	if capped.TrialGrantedAt != nil {
+		t.Fatal("the backfill marked a capped guest as having had a trial")
+	}
+}

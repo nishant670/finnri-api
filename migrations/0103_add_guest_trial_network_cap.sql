@@ -12,10 +12,16 @@
 --
 -- internal/database/schema.go runs the same statements on boot.
 ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS trial_granted_at TIMESTAMPTZ;
-ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS block_hash CHAR(64) NOT NULL DEFAULT '';
--- Devices that already have a trial keep it counted as theirs.
+ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS block_hash VARCHAR(64) NOT NULL DEFAULT '';
+-- Before this, every device with a usage key was granted a trial (there was
+-- no cap), so every key from before it is marked as having had one: including
+-- keys whose grant is already gone (purged after expiry, or moved to an account
+-- since deleted). Their empty block_hash marks them; every key written after
+-- this gets a block_hash when it has an address, and one without an address is
+-- never capped, so is granted at once. The UPDATE runs on every boot
+-- (schema.go) and from then on touches nothing.
 UPDATE guest_usage_keys SET trial_granted_at = first_seen_at
-	WHERE trial_granted_at IS NULL AND trial_grant_id IS NOT NULL;
+	WHERE trial_granted_at IS NULL AND block_hash = '';
 CREATE INDEX IF NOT EXISTS idx_guest_usage_keys_ip_trial
 	ON guest_usage_keys (ip_hash, trial_granted_at);
 CREATE INDEX IF NOT EXISTS idx_guest_usage_keys_block_trial

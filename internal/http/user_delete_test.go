@@ -207,7 +207,8 @@ func TestDeleteUserDataDeletesBillingAndAIRecords(t *testing.T) {
 	abuseBlock := models.AIAbuseBlock{UserID: &user.ID, Scope: "ai_parse", ReasonCode: "test", Active: true}
 	guestAbuseBlock := models.AIAbuseBlock{GuestDeviceIDHash: guestHash, Scope: "ai_parse", ReasonCode: "test", Active: true}
 	quoteRequest := models.LifetimeQuoteRequest{UserID: user.ID, PaidMonthsCompleted: 3, UsageWindowStart: now.AddDate(0, -3, 0), UsageWindowEnd: now}
-	guestUsageKey := models.GuestUsageKey{GuestDeviceIDHash: guestHash, IPHash: billing.HashUsageKey("127.0.0.1"), FirstSeenAt: now, LastSeenAt: now, TrialGrantID: &guestGrant.ID}
+	trialGrantedAt := now.Add(-48 * time.Hour)
+	guestUsageKey := models.GuestUsageKey{GuestDeviceIDHash: guestHash, IPHash: billing.HashUsageKey("127.0.0.1"), BlockHash: billing.HashUsageKey("127.0.0.1"), FirstSeenAt: trialGrantedAt, LastSeenAt: now, TrialGrantID: &guestGrant.ID, TrialGrantedAt: &trialGrantedAt}
 	if err := database.DB.Create(&limitEvent).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -255,6 +256,10 @@ func TestDeleteUserDataDeletesBillingAndAIRecords(t *testing.T) {
 	}
 	if keptKey.TrialGrantID != nil {
 		t.Fatalf("kept usage key still points at a deleted grant: %d", *keptKey.TrialGrantID)
+	}
+	// Its trial is past the cap's one-day window, so its network goes now.
+	if keptKey.IPHash != "" || keptKey.BlockHash != "" || keptKey.TrialGrantedAt == nil {
+		t.Fatalf("kept usage key = %+v, want the trial time and no network", keptKey)
 	}
 	assertIDCount(t, &models.User{}, user.ID, 0)
 

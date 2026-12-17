@@ -277,3 +277,37 @@ func TestGuestTrialRetryIsThrottled(t *testing.T) {
 		t.Fatalf("retry made a trial for a device with no key: created=%v err=%v", created, err)
 	}
 }
+
+// Review 3 of #184: an IPv4 hash without a salt is easy to reverse, so a
+// network hash is kept only for the cap's one-day window.
+func TestGuestTrialNetworksAreForgottenAfterTheWindow(t *testing.T) {
+	withGuestTrialCap(t, 5)
+	db := setupCreditTestDB(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	service := NewCreditServiceWithClock(db, func() time.Time { return now })
+
+	if _, created, err := service.EnsureGuestTrialGrant("old-trial", "203.0.113.130"); err != nil || !created {
+		t.Fatal(err)
+	}
+	now = now.Add(23 * time.Hour)
+	if _, created, err := service.EnsureGuestTrialGrant("new-trial", "203.0.113.130"); err != nil || !created {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Hour)
+	if _, err := service.PurgeAnonymousGuestUsage(AnonymousGuestRetention); err != nil {
+		t.Fatal(err)
+	}
+	var old, recent models.GuestUsageKey
+	db.Where("guest_device_id_hash = ?", HashUsageKey("old-trial")).First(&old)
+	db.Where("guest_device_id_hash = ?", HashUsageKey("new-trial")).First(&recent)
+	if old.IPHash != "" || old.BlockHash != "" || old.TrialGrantedAt == nil {
+		t.Fatalf("a trial past the window kept its network: %+v", old)
+	}
+	if recent.IPHash == "" || recent.BlockHash == "" {
+		t.Fatalf("a trial inside the window lost its network: %+v", recent)
+	}
+	// The forgotten one still blocks a second trial for its device.
+	if _, created, err := service.EnsureGuestTrialGrant("old-trial", "203.0.113.130"); err != nil || created {
+		t.Fatalf("forgetting the network gave a second trial: created=%v err=%v", created, err)
+	}
+}
