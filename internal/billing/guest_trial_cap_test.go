@@ -2,6 +2,7 @@ package billing
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -121,6 +122,51 @@ func TestGuestTrialCapSkipsAMissingAddress(t *testing.T) {
 	for i := range 3 {
 		if _, created, err := service.EnsureGuestTrialGrant(fmt.Sprintf("no-ip-%d", i), ""); err != nil || !created {
 			t.Fatalf("device %d with no address: created=%v err=%v", i, created, err)
+		}
+	}
+}
+
+// Review of #184: a granted device checking in from a second address used to
+// move its network there, freeing its place on the first. Twenty trials came
+// from one address in a day with the cap at five.
+func TestGuestTrialCapCantBeFreedByCheckingInElsewhere(t *testing.T) {
+	withGuestTrialCap(t, 5)
+	db := setupCreditTestDB(t)
+	service := NewCreditService(db)
+
+	granted := 0
+	for round := range 4 {
+		for i := range 5 {
+			device := fmt.Sprintf("hop-%d-%d", round, i)
+			if _, created, err := service.EnsureGuestTrialGrant(device, "203.0.113.77"); err != nil {
+				t.Fatal(err)
+			} else if created {
+				granted++
+			}
+			// Check in again from somewhere else.
+			if _, _, err := service.EnsureGuestTrialGrant(device, fmt.Sprintf("198.51.100.%d", 10+i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if granted != 5 {
+		t.Fatalf("one address got %d trials in a day, want 5", granted)
+	}
+}
+
+// The env var is read on first use, after main has loaded .env.
+func TestGuestTrialCapReadsTheEnvironmentOnFirstUse(t *testing.T) {
+	previous := GuestTrialsPerNetworkPerDay
+	t.Cleanup(func() {
+		GuestTrialsPerNetworkPerDay = previous
+		guestTrialCapFromEnv = sync.Once{}
+	})
+	for raw, want := range map[string]int{"": 5, "12": 12, "0": 0, "-3": 5, "lots": 5, "1001": 5} {
+		GuestTrialsPerNetworkPerDay = -1
+		guestTrialCapFromEnv = sync.Once{}
+		t.Setenv("GUEST_TRIALS_PER_NETWORK_PER_DAY", raw)
+		if got := guestTrialsPerNetworkPerDay(); got != want {
+			t.Errorf("GUEST_TRIALS_PER_NETWORK_PER_DAY=%q gave %d, want %d", raw, got, want)
 		}
 	}
 }

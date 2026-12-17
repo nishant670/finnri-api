@@ -174,6 +174,24 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"}, "failed_load_credit_summary", err)
 		return
 	}
+	// A guest who arrived while their network had used its day's guest trials
+	// got none (billing.GuestTrialsPerNetworkPerDay). The app reads this
+	// status on every Home visit, so this is where they get it once there is
+	// room, rather than only on a fresh "Continue as guest".
+	if subject.UserID == nil && summary.TrialExpiresAt == nil {
+		_, created, err := billing.NewCreditService(database.DB).
+			EnsureGuestTrialGrantForHash(subject.GuestDeviceIDHash, s.guestTrialClientIP(c))
+		if err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_ensure_guest_credits"}, "failed_ensure_guest_credits", err)
+			return
+		}
+		if created {
+			if summary, err = buildCreditSummary(subject, true); err != nil {
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"}, "failed_load_credit_summary", err)
+				return
+			}
+		}
+	}
 
 	response := billingStatusResponse{
 		SubscriptionStatus: "free",

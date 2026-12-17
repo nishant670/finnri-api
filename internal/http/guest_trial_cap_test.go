@@ -1,10 +1,68 @@
 package http
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
+
+	"finnri/internal/config"
 )
+
+// guestRequest sends a guest call with the proxy's headers when proxyIP is
+// set, the way finnri.app's server-side proxy does.
+func guestRequest(t *testing.T, router *gin.Engine, method, target, token string, body any, secret, proxyIP string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *strings.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader = strings.NewReader(string(raw))
+	} else {
+		reader = strings.NewReader("")
+	}
+	request := httptest.NewRequest(method, target, reader)
+	request.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	if proxyIP != "" {
+		request.Header.Set(headerProxySecret, secret)
+		request.Header.Set(headerProxyClientIP, proxyIP)
+	}
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("%s %s = %d: %s", method, target, response.Code, response.Body.String())
+	}
+	return response
+}
+
+func guestSignIn(t *testing.T, router *gin.Engine, device, secret, proxyIP string) string {
+	t.Helper()
+	var auth AuthResponse
+	response := guestRequest(t, router, http.MethodPost, "/v1/auth/guest", "", map[string]string{"device_id": device}, secret, proxyIP)
+	if err := json.Unmarshal(response.Body.Bytes(), &auth); err != nil {
+		t.Fatal(err)
+	}
+	return auth.Token
+}
+
+func guestCredits(t *testing.T, router *gin.Engine, token, secret, proxyIP string) int {
+	t.Helper()
+	var status billingStatusResponse
+	response := guestRequest(t, router, http.MethodGet, "/v1/billing/status", token, nil, secret, proxyIP)
+	if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	return status.Credits.TotalCreditsRemaining
+}
 
 // SECA-2 through the real routes: past the network's daily share of guest
 // trials a new guest is still let in, with no credits, and the billing status
@@ -13,26 +71,73 @@ func TestGuestPastTheNetworkCapGetsInWithNoTrial(t *testing.T) {
 	useSmokeDatabase(t)
 	router := smokeRouter(t) // GUEST_TRIALS_PER_NETWORK_PER_DAY unset: 5
 
-	credits := func(token string) int {
-		status := performJSONRequest[billingStatusResponse](t, router, http.MethodGet, "/v1/billing/status", token, nil, http.StatusOK)
-		return status.Credits.TotalCreditsRemaining
-	}
 	var tokens []string
 	for i := range 6 {
-		auth := performJSONRequest[AuthResponse](t, router, http.MethodPost, "/v1/auth/guest", "",
-			map[string]string{"device_id": fmt.Sprintf("cap-device-%d", i)}, http.StatusOK)
-		tokens = append(tokens, auth.Token)
+		tokens = append(tokens, guestSignIn(t, router, fmt.Sprintf("cap-device-%d", i), "", ""))
 	}
-	if got := credits(tokens[0]); got != 300 {
+	if got := guestCredits(t, router, tokens[0], "", ""); got != 300 {
 		t.Fatalf("first guest has %d credits, want the 300 trial", got)
 	}
-	if got := credits(tokens[5]); got != 0 {
+	if got := guestCredits(t, router, tokens[5], "", ""); got != 0 {
 		t.Fatalf("sixth guest from one network has %d credits, want 0", got)
 	}
-	// Coming back does not hand out the trial while the network is full.
-	again := performJSONRequest[AuthResponse](t, router, http.MethodPost, "/v1/auth/guest", "",
-		map[string]string{"device_id": "cap-device-5"}, http.StatusOK)
-	if got := credits(again.Token); got != 0 {
+	// Coming back on the same full network does not hand it out.
+	again := guestSignIn(t, router, "cap-device-5", "", "")
+	if got := guestCredits(t, router, again, "", ""); got != 0 {
 		t.Fatalf("sixth guest on its next visit has %d credits, want 0", got)
+	}
+}
+
+const testWebProxySecret = "proxy-secret-for-tests"
+
+func withWebProxySecret(_ *Server, cfg *config.Config) { cfg.WebProxySecret = testWebProxySecret }
+
+// Every web request reaches the API from the web server's address. The proxy
+// says which browser it relays, and that is the network counted, but only
+// with the shared secret.
+func TestGuestTrialCountsTheBrowserBehindTheWebProxy(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t, withWebProxySecret)
+
+	// Six browsers through one proxy: six networks, six trials.
+	for i := range 6 {
+		token := guestSignIn(t, router, fmt.Sprintf("web-browser-device-%d", i), testWebProxySecret, fmt.Sprintf("203.0.113.%d", 20+i))
+		if got := guestCredits(t, router, token, testWebProxySecret, fmt.Sprintf("203.0.113.%d", 20+i)); got != 300 {
+			t.Fatalf("browser %d behind the proxy has %d credits, want 300", i, got)
+		}
+	}
+
+	// Without the secret the header is somebody's claim, and ignored: these
+	// all count as the connection's own address.
+	var last string
+	for i := range 6 {
+		last = guestSignIn(t, router, fmt.Sprintf("forged-browser-device-%d", i), "wrong", fmt.Sprintf("198.51.100.%d", i))
+	}
+	if got := guestCredits(t, router, last, "wrong", "198.51.100.99"); got != 0 {
+		t.Fatalf("sixth guest with a forged client address has %d credits, want 0", got)
+	}
+}
+
+// Review of #184: the promise that a capped guest gets the trial later. The
+// app reads billing status on every Home visit; there it is granted once the
+// guest's network has room.
+func TestCappedGuestGetsTheTrialOnALaterStatusRead(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t, withWebProxySecret)
+
+	for i := range 5 {
+		guestSignIn(t, router, fmt.Sprintf("full-network-device-%d", i), testWebProxySecret, "203.0.113.50")
+	}
+	capped := guestSignIn(t, router, "late-arriving-device", testWebProxySecret, "203.0.113.50")
+	if got := guestCredits(t, router, capped, testWebProxySecret, "203.0.113.50"); got != 0 {
+		t.Fatalf("capped guest has %d credits on the full network, want 0", got)
+	}
+	// Later, from a network with room (home Wi-Fi instead of the office).
+	if got := guestCredits(t, router, capped, testWebProxySecret, "198.51.100.8"); got != 300 {
+		t.Fatalf("capped guest has %d credits once on a network with room, want 300", got)
+	}
+	// And it is granted once.
+	if got := guestCredits(t, router, capped, testWebProxySecret, "192.0.2.200"); got != 300 {
+		t.Fatalf("a second read changed the trial: %d credits", got)
 	}
 }

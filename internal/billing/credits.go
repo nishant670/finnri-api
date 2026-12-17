@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -526,22 +527,34 @@ func (s *CreditService) ensureLoggedInFreeTrialGrantTx(tx *gorm.DB, userID uint)
 // still let in, with no trial: every free feature works, AI reads point them
 // at signing in (which has its own trial, tied to a Google account), and the
 // trial is granted on a later visit once their network is under the cap
-// again. Zero turns the cap off. GUEST_TRIALS_PER_NETWORK_PER_DAY (0-1000)
-// overrides the default of 5 at start-up.
-var GuestTrialsPerNetworkPerDay = guestTrialsPerNetworkPerDayFromEnv()
+// again. Zero turns the cap off.
+//
+// Negative means "not set here": the first use reads
+// GUEST_TRIALS_PER_NETWORK_PER_DAY (0-1000, default 5). That is after main has
+// loaded .env, which a package-level read would run before. Tests set it.
+var GuestTrialsPerNetworkPerDay = -1
 
-func guestTrialsPerNetworkPerDayFromEnv() int {
-	const fallback = 5
-	raw := strings.TrimSpace(os.Getenv("GUEST_TRIALS_PER_NETWORK_PER_DAY"))
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value < 0 || value > 1000 {
-		log.Printf("GUEST_TRIALS_PER_NETWORK_PER_DAY=%q is not a number from 0 to 1000; using %d", raw, fallback)
-		return fallback
-	}
-	return value
+var guestTrialCapFromEnv sync.Once
+
+func guestTrialsPerNetworkPerDay() int {
+	guestTrialCapFromEnv.Do(func() {
+		if GuestTrialsPerNetworkPerDay >= 0 {
+			return
+		}
+		const fallback = 5
+		GuestTrialsPerNetworkPerDay = fallback
+		raw := strings.TrimSpace(os.Getenv("GUEST_TRIALS_PER_NETWORK_PER_DAY"))
+		if raw == "" {
+			return
+		}
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 0 || value > 1000 {
+			log.Printf("GUEST_TRIALS_PER_NETWORK_PER_DAY=%q is not a number from 0 to 1000; using %d", raw, fallback)
+			return
+		}
+		GuestTrialsPerNetworkPerDay = value
+	})
+	return GuestTrialsPerNetworkPerDay
 }
 
 const guestTrialNetworkWindow = 24 * time.Hour
@@ -571,7 +584,8 @@ func GuestNetworkKey(ip string) string {
 // the transaction ends, so two installs arriving together can't both take
 // the last place.
 func guestTrialNetworkFull(tx *gorm.DB, networkHash string, guestKeyID uint, now time.Time) (bool, error) {
-	if GuestTrialsPerNetworkPerDay <= 0 || networkHash == "" {
+	limit := guestTrialsPerNetworkPerDay()
+	if limit <= 0 || networkHash == "" {
 		return false, nil
 	}
 	if tx.Dialector.Name() == "postgres" {
@@ -587,11 +601,16 @@ func guestTrialNetworkFull(tx *gorm.DB, networkHash string, guestKeyID uint, now
 		Count(&granted).Error; err != nil {
 		return false, err
 	}
-	return granted >= int64(GuestTrialsPerNetworkPerDay), nil
+	return granted >= int64(limit), nil
 }
 
 func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.CreditGrant, bool, error) {
-	deviceHash := HashUsageKey(deviceID)
+	return s.EnsureGuestTrialGrantForHash(HashUsageKey(deviceID), ip)
+}
+
+// EnsureGuestTrialGrantForHash is EnsureGuestTrialGrant for a device already
+// hashed, as a guest's credit subject carries it.
+func (s *CreditService) EnsureGuestTrialGrantForHash(deviceHash, ip string) (models.CreditGrant, bool, error) {
 	if deviceHash == "" {
 		return models.CreditGrant{}, false, nil
 	}
@@ -605,8 +624,12 @@ func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.Credi
 		var guestKey models.GuestUsageKey
 		if err := tx.Where("guest_device_id_hash = ?", deviceHash).First(&guestKey).Error; err == nil {
 			updates := map[string]any{"last_seen_at": now}
-			if ipHash != "" {
+			// Once a trial is granted, ip_hash stays the network it was granted
+			// on: that is what the cap counts. Moving it on a later visit from
+			// another address would free the place it took.
+			if ipHash != "" && guestKey.TrialGrantID == nil {
 				updates["ip_hash"] = ipHash
+				guestKey.IPHash = ipHash
 			}
 			if err := tx.Model(&guestKey).Updates(updates).Error; err != nil {
 				return err
