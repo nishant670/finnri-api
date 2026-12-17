@@ -1099,7 +1099,12 @@ paths:
             format: date
       responses:
         "200":
-          description: CSV export containing owned entries that match filters
+          description: >-
+            CSV export containing owned entries that match filters. Transfers between
+            the user's own accounts are included as two legs (type transfer_out and
+            transfer_in, id "transfer-<id>") when the only filters are dates and
+            account_id; a type, category, mode, search, amount, event, goal or tag
+            filter leaves them out. The PDF statement never includes transfers.
           content:
             text/csv:
               schema:
