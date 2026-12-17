@@ -133,8 +133,10 @@ func TestEnsureGuestTrialGrantHashesDeviceAndCreatesOnce(t *testing.T) {
 	if err := db.Where("guest_device_id_hash = ?", grant.GuestDeviceIDHash).First(&guestKey).Error; err != nil {
 		t.Fatal(err)
 	}
-	if guestKey.IPHash != HashUsageKey("203.0.113.11") {
-		t.Fatalf("expected guest ip hash to update, got %q", guestKey.IPHash)
+	// The network a trial was granted on stays on the key: it is what the
+	// per-network cap counts (SECA-2).
+	if guestKey.IPHash != HashUsageKey("203.0.113.10") {
+		t.Fatalf("expected guest ip hash to stay the granting network, got %q", guestKey.IPHash)
 	}
 	if guestKey.TrialGrantID == nil || *guestKey.TrialGrantID != grant.ID {
 		t.Fatalf("expected guest key to reference trial grant, got %#v", guestKey.TrialGrantID)

@@ -8,7 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -516,12 +520,170 @@ func (s *CreditService) ensureLoggedInFreeTrialGrantTx(tx *gorm.DB, userID uint)
 	return grant, true, nil
 }
 
+// GuestTrialsPerNetworkPerDay caps how many new guest installs on one network
+// get the guest trial in a rolling day (SECA-2). The trial is per device id,
+// and a device id is whatever the app sends, so without a cap anyone could
+// mint new ids and collect 300 credits for each. A guest over the cap is
+// still let in, with no trial: every free feature works, AI reads point them
+// at signing in (which has its own trial, tied to a Google account), and the
+// trial is granted on a later visit once their network is under the cap
+// again. Zero turns the cap off.
+//
+// Negative means "not set here": the first use reads
+// GUEST_TRIALS_PER_NETWORK_PER_DAY (0-1000, default 5). That is after main has
+// loaded .env, which a package-level read would run before. Tests set it.
+var GuestTrialsPerNetworkPerDay = -1
+
+var guestTrialCapFromEnv sync.Once
+
+func guestTrialsPerNetworkPerDay() int {
+	guestTrialCapFromEnv.Do(func() {
+		if GuestTrialsPerNetworkPerDay >= 0 {
+			return
+		}
+		const fallback = 5
+		GuestTrialsPerNetworkPerDay = fallback
+		raw := strings.TrimSpace(os.Getenv("GUEST_TRIALS_PER_NETWORK_PER_DAY"))
+		if raw == "" {
+			return
+		}
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 0 || value > 1000 {
+			log.Printf("GUEST_TRIALS_PER_NETWORK_PER_DAY=%q is not a number from 0 to 1000; using %d", raw, fallback)
+			return
+		}
+		GuestTrialsPerNetworkPerDay = value
+	})
+	return GuestTrialsPerNetworkPerDay
+}
+
+const guestTrialNetworkWindow = 24 * time.Hour
+
+// GuestNetworkKey is the network a request came from, for counting guest
+// trials: an IPv4 address as it is, an IPv6 address cut to its /64, the block
+// a single home or phone is handed (one device can walk a whole /64).
+func GuestNetworkKey(ip string) string {
+	ip = strings.TrimSpace(ip)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return ip
+	}
+	return prefix.String()
+}
+
+// guestTrialBlockMultiple is how many times the per-network cap one wider
+// block may take: an IPv6 /48. A home fibre line is often handed a /56 and a
+// cheap server a /48, and a /64 cap alone would let either walk its /64s.
+const guestTrialBlockMultiple = 4
+
+// GuestNetworkBlockKey is the wider block a network sits in, for the second
+// cap: an IPv6 address cut to its /48. An IPv4 address is its own block.
+func GuestNetworkBlockKey(ip string) string {
+	ip = strings.TrimSpace(ip)
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, err := addr.Prefix(48)
+	if err != nil {
+		return ip
+	}
+	return prefix.String()
+}
+
+// guestTrialNetworkFull says whether the network, or the block it sits in,
+// has had its share of guest trials in the last day. It counts usage keys by
+// when they were granted a trial, not grants: a guest can delete their
+// account, which deletes their grants, and that must not hand the place back
+// (deleteUserData keeps the hash-only key). On Postgres it holds a lock on
+// the block until the transaction ends, so two installs arriving together
+// can't both take the last place.
+func guestTrialNetworkFull(tx *gorm.DB, networkHash, blockHash string, guestKeyID uint, now time.Time) (bool, error) {
+	limit := guestTrialsPerNetworkPerDay()
+	if limit <= 0 || networkHash == "" {
+		return false, nil
+	}
+	if blockHash == "" {
+		blockHash = networkHash
+	}
+	if tx.Dialector.Name() == "postgres" {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?, hashtext(?))", creditLockNamespace, "guest_network:"+blockHash).Error; err != nil {
+			return false, err
+		}
+	}
+	since := now.Add(-guestTrialNetworkWindow)
+	var onNetwork int64
+	if err := tx.Model(&models.GuestUsageKey{}).
+		Where("ip_hash = ? AND id <> ? AND trial_granted_at >= ?", networkHash, guestKeyID, since).
+		Count(&onNetwork).Error; err != nil {
+		return false, err
+	}
+	if onNetwork >= int64(limit) {
+		return true, nil
+	}
+	if blockHash == networkHash {
+		return false, nil
+	}
+	var inBlock int64
+	if err := tx.Model(&models.GuestUsageKey{}).
+		Where("block_hash = ? AND id <> ? AND trial_granted_at >= ?", blockHash, guestKeyID, since).
+		Count(&inBlock).Error; err != nil {
+		return false, err
+	}
+	return inBlock >= int64(limit*guestTrialBlockMultiple), nil
+}
+
 func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.CreditGrant, bool, error) {
-	deviceHash := HashUsageKey(deviceID)
+	return s.EnsureGuestTrialGrantForHash(HashUsageKey(deviceID), ip)
+}
+
+// guestTrialRetryEvery is how often a guest's status read may try the trial
+// again while their network is full.
+const guestTrialRetryEvery = 10 * time.Minute
+
+// RetryGuestTrialGrant is the later try for a guest who got no trial because
+// their network was full when they arrived. Only such a guest is tried: a
+// device that ever had a trial (even one since used up, expired, purged or
+// moved to an account) never gets a second, and one with no usage key yet is
+// left to its next guest sign-in. At most once every ten minutes, so a status
+// read is a single row read for everybody else.
+func (s *CreditService) RetryGuestTrialGrant(deviceHash, ip string) (bool, error) {
+	if deviceHash == "" {
+		return false, nil
+	}
+	var guestKey models.GuestUsageKey
+	result := s.db.Where("guest_device_id_hash = ?", deviceHash).Limit(1).Find(&guestKey)
+	if result.Error != nil || result.RowsAffected == 0 {
+		return false, result.Error
+	}
+	if guestKey.TrialGrantedAt != nil || guestKey.TrialGrantID != nil || s.now().Sub(guestKey.LastSeenAt) < guestTrialRetryEvery {
+		return false, nil
+	}
+	_, created, err := s.EnsureGuestTrialGrantForHash(deviceHash, ip)
+	return created, err
+}
+
+// EnsureGuestTrialGrantForHash is EnsureGuestTrialGrant for a device already
+// hashed, as a guest's credit subject carries it.
+func (s *CreditService) EnsureGuestTrialGrantForHash(deviceHash, ip string) (models.CreditGrant, bool, error) {
 	if deviceHash == "" {
 		return models.CreditGrant{}, false, nil
 	}
-	ipHash := HashUsageKey(ip)
+	// The network, not the exact address: see GuestNetworkKey.
+	ipHash := HashUsageKey(GuestNetworkKey(ip))
+	blockHash := HashUsageKey(GuestNetworkBlockKey(ip))
 
 	var grant models.CreditGrant
 	created := false
@@ -530,8 +692,12 @@ func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.Credi
 		var guestKey models.GuestUsageKey
 		if err := tx.Where("guest_device_id_hash = ?", deviceHash).First(&guestKey).Error; err == nil {
 			updates := map[string]any{"last_seen_at": now}
-			if ipHash != "" {
-				updates["ip_hash"] = ipHash
+			// Once a trial is granted, the key stays on the network it was
+			// granted on: that is what the cap counts. Moving it on a later
+			// visit from another address would free the place it took.
+			if ipHash != "" && guestKey.TrialGrantedAt == nil && guestKey.TrialGrantID == nil {
+				updates["ip_hash"], updates["block_hash"] = ipHash, blockHash
+				guestKey.IPHash, guestKey.BlockHash = ipHash, blockHash
 			}
 			if err := tx.Model(&guestKey).Updates(updates).Error; err != nil {
 				return err
@@ -540,6 +706,7 @@ func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.Credi
 			guestKey = models.GuestUsageKey{
 				GuestDeviceIDHash: deviceHash,
 				IPHash:            ipHash,
+				BlockHash:         blockHash,
 				FirstSeenAt:       now,
 				LastSeenAt:        now,
 			}
@@ -552,14 +719,38 @@ func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.Credi
 
 		if err := tx.Where("guest_device_id_hash = ? AND source = ?", deviceHash, GrantSourceFreeTrial).
 			First(&grant).Error; err == nil {
+			updates := map[string]any{}
 			if guestKey.TrialGrantID == nil {
-				if err := tx.Model(&guestKey).Update("trial_grant_id", grant.ID).Error; err != nil {
+				updates["trial_grant_id"] = grant.ID
+			}
+			if guestKey.TrialGrantedAt == nil {
+				updates["trial_granted_at"] = grant.ValidFrom
+			}
+			if len(updates) > 0 {
+				if err := tx.Model(&guestKey).Updates(updates).Error; err != nil {
 					return err
 				}
 			}
 			return nil
 		} else if err != gorm.ErrRecordNotFound {
 			return err
+		}
+
+		// One trial per device: a key that had one (since used up, purged
+		// with the guest's old usage, or moved to an account on sign-in)
+		// doesn't get another.
+		if guestKey.TrialGrantedAt != nil {
+			grant = models.CreditGrant{}
+			return nil
+		}
+
+		full, err := guestTrialNetworkFull(tx, guestKey.IPHash, guestKey.BlockHash, guestKey.ID, now)
+		if err != nil {
+			return err
+		}
+		if full {
+			grant = models.CreditGrant{}
+			return nil
 		}
 
 		expiresAt := now.Add(TrialDuration)
@@ -574,7 +765,7 @@ func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.Credi
 		if err := tx.Create(&grant).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&guestKey).Update("trial_grant_id", grant.ID).Error; err != nil {
+		if err := tx.Model(&guestKey).Updates(map[string]any{"trial_grant_id": grant.ID, "trial_granted_at": now}).Error; err != nil {
 			return err
 		}
 		created = true
@@ -924,7 +1115,23 @@ func (s *CreditService) PurgeAnonymousGuestUsage(retention time.Duration) (Anony
 	if retention <= 0 {
 		return AnonymousGuestRetentionResult{}, fmt.Errorf("retention must be positive")
 	}
+	if _, err := ForgetGuestTrialNetworks(s.db, s.now()); err != nil {
+		return AnonymousGuestRetentionResult{}, err
+	}
 	return s.PurgeAnonymousGuestUsageBefore(s.now().Add(-retention))
+}
+
+// ForgetGuestTrialNetworks blanks the network hashes of usage keys whose
+// trial is older than the cap's window. The cap only counts the last day, and
+// a granted key's network never changes again, so they serve nothing after
+// it. An IPv4 address hashed without a salt is easy to reverse, so they
+// aren't kept longer than they are needed, for anyone, including a guest
+// who deleted their account. The trial itself (trial_granted_at) stays.
+func ForgetGuestTrialNetworks(db *gorm.DB, now time.Time) (int64, error) {
+	result := db.Model(&models.GuestUsageKey{}).
+		Where("trial_granted_at < ? AND (ip_hash <> '' OR block_hash <> '')", now.Add(-guestTrialNetworkWindow)).
+		Updates(map[string]any{"ip_hash": "", "block_hash": ""})
+	return result.RowsAffected, result.Error
 }
 
 func (s *CreditService) PurgeAnonymousGuestUsageBefore(cutoff time.Time) (AnonymousGuestRetentionResult, error) {
