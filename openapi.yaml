@@ -48,7 +48,10 @@ paths:
         Outside the split entitlement: being invited never needs a plan. Joining again is
         harmless. display_name is how a guest introduces themselves; it is used only while
         the caller's username is still a generated one (Guest_59d8f84f, User_59d8f84f), and
-        gets a counter when the group already has somebody of that name.
+        gets a counter when the group already has somebody of that name. The caller's
+        own username is always returned as typed, even when another account holds the
+        same name: the server keeps a unique key with a counter internally and never
+        shows it.
       parameters:
         - {in: path, name: token, required: true, schema: {type: string}}
       requestBody:

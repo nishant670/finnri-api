@@ -1366,6 +1366,8 @@ func coreSchemaStatements() []string {
 		// See migrations/0089_add_split_money_back.sql (B5).
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
 		`ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
+		// See migrations/0102_add_user_display_name.sql (BUG-2).
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name VARCHAR(64) NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS split_share_links (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
