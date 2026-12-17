@@ -7455,6 +7455,13 @@ components:
         owner_name:
           type: string
           description: Display name of the member who owns the group.
+        holds_emi:
+          type: boolean
+          description: >-
+            True when the group is the home of a friend's EMI, so an ordinary
+            bill or a transaction split into it is refused with 409
+            split_group_holds_emi. Sent on the groups list and on an update;
+            absent means false.
         member_invites:
           type: array
           description: >-
