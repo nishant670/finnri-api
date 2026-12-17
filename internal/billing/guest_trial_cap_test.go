@@ -170,3 +170,110 @@ func TestGuestTrialCapReadsTheEnvironmentOnFirstUse(t *testing.T) {
 		}
 	}
 }
+
+// Review 2 of #184: one trial per device. A trial since gone (expired and
+// purged, or moved to an account at sign-in) is not handed out again.
+func TestGuestTrialIsOncePerDevice(t *testing.T) {
+	withGuestTrialCap(t, 5)
+	db := setupCreditTestDB(t)
+	service := NewCreditService(db)
+
+	grant, created, err := service.EnsureGuestTrialGrant("once-device", "203.0.113.90")
+	if err != nil || !created {
+		t.Fatalf("first trial: created=%v err=%v", created, err)
+	}
+	// The grant goes, as the 90-day purge or a sign-in's move would take it.
+	if err := db.Model(&models.GuestUsageKey{}).Where("trial_grant_id = ?", grant.ID).Update("trial_grant_id", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete(&models.CreditGrant{}, grant.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if again, created, err := service.EnsureGuestTrialGrant("once-device", "203.0.113.90"); err != nil || created || again.ID != 0 {
+		t.Fatalf("a device got a second trial: created=%v grant=%+v err=%v", created, again, err)
+	}
+	if created, err := service.RetryGuestTrialGrant(HashUsageKey("once-device"), "198.51.100.1"); err != nil || created {
+		t.Fatalf("the status retry gave a second trial: created=%v err=%v", created, err)
+	}
+}
+
+// A grant deleted with its account doesn't hand its network's place back.
+func TestGuestTrialPlaceStaysTakenWhenTheGrantIsDeleted(t *testing.T) {
+	withGuestTrialCap(t, 2)
+	db := setupCreditTestDB(t)
+	service := NewCreditService(db)
+
+	for i := range 2 {
+		grant, created, err := service.EnsureGuestTrialGrant(fmt.Sprintf("gone-%d", i), "203.0.113.91")
+		if err != nil || !created {
+			t.Fatalf("device %d: created=%v err=%v", i, created, err)
+		}
+		if err := db.Model(&models.GuestUsageKey{}).Where("trial_grant_id = ?", grant.ID).Update("trial_grant_id", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Delete(&models.CreditGrant{}, grant.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, created, err := service.EnsureGuestTrialGrant("gone-2", "203.0.113.91"); err != nil || created {
+		t.Fatalf("deleted grants freed the network: created=%v err=%v", created, err)
+	}
+}
+
+// Review 2 of #184: a home line is often a /56, a server a /48; walking the
+// /64s inside one stops at four times the cap.
+func TestGuestTrialCapHoldsAcrossAnIPv6Block(t *testing.T) {
+	withGuestTrialCap(t, 2)
+	db := setupCreditTestDB(t)
+	service := NewCreditService(db)
+
+	granted := 0
+	for i := range 20 {
+		ip := fmt.Sprintf("2401:4900:1c2a:%x::1", i)
+		if _, created, err := service.EnsureGuestTrialGrant(fmt.Sprintf("walk-%d", i), ip); err != nil {
+			t.Fatal(err)
+		} else if created {
+			granted++
+		}
+	}
+	if granted != 2*guestTrialBlockMultiple {
+		t.Fatalf("one /48 got %d trials, want %d", granted, 2*guestTrialBlockMultiple)
+	}
+	if _, created, err := service.EnsureGuestTrialGrant("next-block", "2401:4900:1c2b::1"); err != nil || !created {
+		t.Fatalf("the next /48 is another block: created=%v err=%v", created, err)
+	}
+	if got := GuestNetworkBlockKey("2401:4900:1c2a:7b3e::1"); got != "2401:4900:1c2a::/48" {
+		t.Fatalf("block key = %q", got)
+	}
+	if got := GuestNetworkBlockKey("203.0.113.5"); got != "203.0.113.5" {
+		t.Fatalf("an IPv4 block is the address: %q", got)
+	}
+}
+
+// The status read retries a capped guest at most every ten minutes, and never
+// one with no usage key.
+func TestGuestTrialRetryIsThrottled(t *testing.T) {
+	withGuestTrialCap(t, 1)
+	db := setupCreditTestDB(t)
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	service := NewCreditServiceWithClock(db, func() time.Time { return now })
+
+	if _, created, err := service.EnsureGuestTrialGrant("first-in", "203.0.113.92"); err != nil || !created {
+		t.Fatal("first trial", err)
+	}
+	if _, created, _ := service.EnsureGuestTrialGrant("waiting", "203.0.113.92"); created {
+		t.Fatal("second device on a full network got a trial")
+	}
+	waiting := HashUsageKey("waiting")
+	now = now.Add(5 * time.Minute)
+	if created, err := service.RetryGuestTrialGrant(waiting, "198.51.100.2"); err != nil || created {
+		t.Fatalf("retried within ten minutes: created=%v err=%v", created, err)
+	}
+	now = now.Add(6 * time.Minute)
+	if created, err := service.RetryGuestTrialGrant(waiting, "198.51.100.2"); err != nil || !created {
+		t.Fatalf("retry after ten minutes on a network with room: created=%v err=%v", created, err)
+	}
+	if created, err := service.RetryGuestTrialGrant(HashUsageKey("never-signed-in"), "198.51.100.3"); err != nil || created {
+		t.Fatalf("retry made a trial for a device with no key: created=%v err=%v", created, err)
+	}
+}

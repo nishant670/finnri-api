@@ -179,8 +179,8 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 	// status on every Home visit, so this is where they get it once there is
 	// room, rather than only on a fresh "Continue as guest".
 	if subject.UserID == nil && summary.TrialExpiresAt == nil {
-		_, created, err := billing.NewCreditService(database.DB).
-			EnsureGuestTrialGrantForHash(subject.GuestDeviceIDHash, s.guestTrialClientIP(c))
+		created, err := billing.NewCreditService(database.DB).
+			RetryGuestTrialGrant(subject.GuestDeviceIDHash, s.guestTrialClientIP(c))
 		if err != nil {
 			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_ensure_guest_credits"}, "failed_ensure_guest_credits", err)
 			return

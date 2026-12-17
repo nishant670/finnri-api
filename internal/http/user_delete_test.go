@@ -245,7 +245,17 @@ func TestDeleteUserDataDeletesBillingAndAIRecords(t *testing.T) {
 	assertUserBillingCount(t, &models.CreditGrant{}, user.ID, guestHash, 0)
 	assertUserIDCount(t, &models.LifetimeQuoteRequest{}, user.ID, 0)
 	assertUserIDCount(t, &models.UserSubscription{}, user.ID, 0)
-	assertGuestHashCount(t, &models.GuestUsageKey{}, guestHash, 0)
+	// The usage key stays, hash-only and unlinked from the deleted grant: it
+	// holds the device's one guest trial and its network's place (SECA-2).
+	// The anonymous-guest retention job removes it after 90 days.
+	assertGuestHashCount(t, &models.GuestUsageKey{}, guestHash, 1)
+	var keptKey models.GuestUsageKey
+	if err := database.DB.Where("guest_device_id_hash = ?", guestHash).First(&keptKey).Error; err != nil {
+		t.Fatal(err)
+	}
+	if keptKey.TrialGrantID != nil {
+		t.Fatalf("kept usage key still points at a deleted grant: %d", *keptKey.TrialGrantID)
+	}
 	assertIDCount(t, &models.User{}, user.ID, 0)
 
 	assertIDCount(t, &models.User{}, otherUser.ID, 1)

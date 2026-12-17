@@ -7,10 +7,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"finnri/internal/billing"
 	"finnri/internal/config"
+	"finnri/internal/database"
+	"finnri/internal/models"
 )
 
 // guestRequest sends a guest call with the proxy's headers when proxyIP is
@@ -132,12 +136,52 @@ func TestCappedGuestGetsTheTrialOnALaterStatusRead(t *testing.T) {
 	if got := guestCredits(t, router, capped, testWebProxySecret, "203.0.113.50"); got != 0 {
 		t.Fatalf("capped guest has %d credits on the full network, want 0", got)
 	}
-	// Later, from a network with room (home Wi-Fi instead of the office).
+	// Later, from a network with room (home Wi-Fi instead of the office). The
+	// retry runs at most every ten minutes.
+	if err := database.DB.Model(&models.GuestUsageKey{}).
+		Where("guest_device_id_hash = ?", billing.HashUsageKey("late-arriving-device")).
+		Update("last_seen_at", time.Now().UTC().Add(-11*time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
 	if got := guestCredits(t, router, capped, testWebProxySecret, "198.51.100.8"); got != 300 {
 		t.Fatalf("capped guest has %d credits once on a network with room, want 300", got)
 	}
 	// And it is granted once.
 	if got := guestCredits(t, router, capped, testWebProxySecret, "192.0.2.200"); got != 300 {
 		t.Fatalf("a second read changed the trial: %d credits", got)
+	}
+}
+
+// Review 2 of #184: deleting a guest account deleted the usage key and the
+// grant the cap counted, so sign in, delete, repeat farmed trials. The key
+// stays (hash-only) and still holds the network's place.
+func TestDeletingAGuestDoesNotFreeItsTrialPlace(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+
+	for i := range 5 {
+		device := fmt.Sprintf("deleted-guest-device-%d", i)
+		guestSignIn(t, router, device, "", "")
+		var user models.User
+		if err := database.DB.Where("device_id = ?", device).First(&user).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := deleteUserData(database.DB, user); err != nil {
+			t.Fatalf("delete guest %d: %v", i, err)
+		}
+	}
+	var keys int64
+	database.DB.Model(&models.GuestUsageKey{}).Where("trial_granted_at IS NOT NULL").Count(&keys)
+	if keys != 5 {
+		t.Fatalf("usage keys kept after delete = %d, want 5", keys)
+	}
+	fresh := guestSignIn(t, router, "after-the-deletes-device", "", "")
+	if got := guestCredits(t, router, fresh, "", ""); got != 0 {
+		t.Fatalf("a new guest after five deletes got %d credits, want 0", got)
+	}
+	// The same device signing up again gets no second trial either.
+	again := guestSignIn(t, router, "deleted-guest-device-0", "", "")
+	if got := guestCredits(t, router, again, "", ""); got != 0 {
+		t.Fatalf("a deleted guest's device signing up again got %d credits, want 0", got)
 	}
 }

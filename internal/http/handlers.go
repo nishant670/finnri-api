@@ -2364,10 +2364,16 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 		if user.DeviceID != nil {
 			guestDeviceHash = billing.HashUsageKey(*user.DeviceID)
 		}
+		// The guest's usage key stays, unlinked from the grant about to be
+		// deleted: it holds only a device hash, network hashes and when the
+		// trial was given, and it is how a device gets one guest trial and a
+		// network its daily share (SECA-2). Deleting it would let a guest
+		// delete and start again for a fresh trial. The anonymous-guest
+		// retention job removes it after 90 days without a visit.
 		if guestDeviceHash != "" {
-			if err := tx.Where("guest_device_id_hash = ?", guestDeviceHash).
-				Delete(&models.GuestUsageKey{}).Error; err != nil {
-				return fmt.Errorf("delete guest usage keys: %w", err)
+			if err := tx.Model(&models.GuestUsageKey{}).Where("guest_device_id_hash = ?", guestDeviceHash).
+				Updates(map[string]any{"trial_grant_id": nil, "abuse_score": 0}).Error; err != nil {
+				return fmt.Errorf("unlink guest usage key: %w", err)
 			}
 		}
 
