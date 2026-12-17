@@ -226,3 +226,31 @@ func TestProductEventsAcceptTrayCardAndRecurringIncomeSteps(t *testing.T) {
 		t.Fatalf("a card name was stored as a label: %v", result)
 	}
 }
+
+// B1 and B7: the kept line and the bank SMS inbox.
+func TestProductEventsAcceptKeptAndSMSInboxSteps(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t)
+	_, token := createBillingTestUserSession(t)
+
+	events := []productEventInput{
+		{Name: "kept_line_shown", Label: "no_income"},
+		{Name: "kept_add_income_tapped"},
+		{Name: "sms_inbox_opened", Label: "first_week"},
+		{Name: "sms_texts_added", Label: "share"},
+		{Name: "sms_draft_kept", Label: "all"},
+		{Name: "sms_draft_ignored"},
+	}
+	result := postProductEvents(t, router, token, events, http.StatusOK)
+	if result["accepted"] != float64(len(events)) || result["dropped"] != float64(0) {
+		t.Fatalf("accepted/dropped = %v/%v, want %d/0", result["accepted"], result["dropped"], len(events))
+	}
+	// A bank text, or an amount, is never a label.
+	result = postProductEvents(t, router, token, []productEventInput{
+		{Name: "sms_texts_added", Label: "Rs 450 debited from HDFC"},
+		{Name: "kept_line_shown", Label: "12,400"},
+	}, http.StatusOK)
+	if result["accepted"] != float64(0) {
+		t.Fatalf("a text or amount was stored as a label: %v", result)
+	}
+}
