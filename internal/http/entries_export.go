@@ -66,6 +66,19 @@ func (s *Server) exportEntriesCSV(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_count_entries"}, "failed_count_entries", err)
 		return
 	}
+	// Transfers between the person's own accounts are not entries, but the
+	// CSV has to add up to the account balances, which they move. Only the
+	// CSV carries them; the PDF statement stays a list of spending and income.
+	var legs []transferExportLeg
+	if format == "csv" {
+		var err error
+		legs, err = transferExportLegs(userID, c.Request.URL.Query())
+		if err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_export_entries"}, "failed_export_entries", err)
+			return
+		}
+		total += int64(len(legs))
+	}
 	if total > maxEntryExportRows {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"error":  "export_too_large",
@@ -104,7 +117,7 @@ func (s *Server) exportEntriesCSV(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_export_entries"}, "failed_export_entries", err)
 		return
 	}
-	body, err := entriesCSV(entries, eventNames)
+	body, err := entriesCSV(entries, eventNames, legs...)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_export_entries"}, "failed_export_entries", err)
 		return
@@ -173,13 +186,28 @@ func eventNamesForEntries(userID uint, entries []models.Entry) (map[uint]string,
 	return names, nil
 }
 
-func entriesCSV(entries []models.Entry, eventNames map[uint]string) (string, error) {
+func entriesCSV(entries []models.Entry, eventNames map[uint]string, legs ...transferExportLeg) (string, error) {
 	var buffer bytes.Buffer
 	writer := csv.NewWriter(&buffer)
 	if err := writer.Write(entryExportCSVHeader); err != nil {
 		return "", err
 	}
+	// Both lists are newest first; the legs go in beside the entries of their
+	// day, the way the transactions list shows them.
+	nextLeg := 0
+	writeLegsUpTo := func(date string, createdAt time.Time) error {
+		for nextLeg < len(legs) && legSortsBefore(legs[nextLeg], date, createdAt) {
+			if err := writer.Write(legs[nextLeg].row()); err != nil {
+				return err
+			}
+			nextLeg++
+		}
+		return nil
+	}
 	for _, entry := range entries {
+		if err := writeLegsUpTo(entry.Date, entry.CreatedAt); err != nil {
+			return "", err
+		}
 		accountID := ""
 		accountName := ""
 		if entry.AccountID != nil {
@@ -212,6 +240,11 @@ func entriesCSV(entries []models.Entry, eventNames map[uint]string) (string, err
 			entry.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
 			eventName,
 		}); err != nil {
+			return "", err
+		}
+	}
+	for ; nextLeg < len(legs); nextLeg++ {
+		if err := writer.Write(legs[nextLeg].row()); err != nil {
 			return "", err
 		}
 	}
