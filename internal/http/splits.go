@@ -1378,6 +1378,10 @@ func (s *Server) listSplitGroups(c *gin.Context) {
 		return
 	}
 	applySplitGroupListViewerPermissions(groups, userID)
+	if err := markSplitGroupsHoldingEMI(database.DB, groups); err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
+		return
+	}
 	if err := decorateSplitGroupsForViewer(database.DB, groups, userID); err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
 		return
@@ -1506,6 +1510,9 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 	_ = database.DB.Preload("Members.Friend").First(&group, group.ID).Error
 	applySplitGroupViewerPermissions(&group, userID)
 	_ = decorateSplitGroupForViewer(database.DB, &group, userID)
+	if single := []models.SplitGroup{group}; markSplitGroupsHoldingEMI(database.DB, single) == nil {
+		group.HoldsEMI = single[0].HoldsEMI
+	}
 	group.MemberInvites = memberInvites
 	c.JSON(http.StatusOK, group)
 }

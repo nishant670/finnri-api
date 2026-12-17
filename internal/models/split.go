@@ -137,9 +137,14 @@ type SplitGroup struct {
 	Members      []SplitGroupMember      `json:"members,omitempty" gorm:"foreignKey:GroupID"`
 	// What happened to the people just added, so the app never implies somebody
 	// was told when nobody could be. Response-only, and only on a save.
-	MemberInvites  []SplitGroupMemberInvite `gorm:"-" json:"member_invites,omitempty"`
-	OwnerName      string                   `gorm:"-" json:"owner_name,omitempty"`
-	ViewerFriendID *uint                    `gorm:"-" json:"viewer_friend_id,omitempty"`
+	MemberInvites []SplitGroupMemberInvite `gorm:"-" json:"member_invites,omitempty"`
+	OwnerName     string                   `gorm:"-" json:"owner_name,omitempty"`
+	// HoldsEMI says the group is the home of a friend's EMI, so an ordinary
+	// bill can't go in it (the API answers 409 split_group_holds_emi). Add
+	// screens use it to leave the group out of their pickers or explain why.
+	// Response-only; filled on the groups list and on a save.
+	HoldsEMI       bool  `gorm:"-" json:"holds_emi,omitempty"`
+	ViewerFriendID *uint `gorm:"-" json:"viewer_friend_id,omitempty"`
 	// How each of this group's slots reads in the viewer's own friend list.
 	// Response-only, and only for a member: the owner needs no translation,
 	// because the roster is already written in their namespace.

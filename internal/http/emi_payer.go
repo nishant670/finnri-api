@@ -924,6 +924,47 @@ func splitGroupHoldsEMI(db *gorm.DB, groupID uint) (bool, error) {
 	return false, nil
 }
 
+// markSplitGroupsHoldingEMI sets HoldsEMI on each group, by the same rule as
+// splitGroupHoldsEMI, in two queries for the whole list.
+func markSplitGroupsHoldingEMI(db *gorm.DB, groups []models.SplitGroup) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	ids := make([]uint, 0, len(groups))
+	for _, group := range groups {
+		ids = append(ids, group.ID)
+	}
+	var payers []models.EMIPlanPayer
+	if err := db.Where("group_id IN ?", ids).Find(&payers).Error; err != nil {
+		return err
+	}
+	holds := map[uint]bool{}
+	groupOfPayer := map[uint]uint{}
+	var askDues []uint
+	for _, payer := range payers {
+		if emiPayerBuildsDues(payer.Status) {
+			holds[payer.GroupID] = true
+			continue
+		}
+		groupOfPayer[payer.ID] = payer.GroupID
+		askDues = append(askDues, payer.ID)
+	}
+	if len(askDues) > 0 {
+		var withDues []uint
+		if err := db.Model(&models.EMIPayerDue{}).Where("payer_id IN ?", askDues).
+			Distinct().Pluck("payer_id", &withDues).Error; err != nil {
+			return err
+		}
+		for _, payerID := range withDues {
+			holds[groupOfPayer[payerID]] = true
+		}
+	}
+	for index := range groups {
+		groups[index].HoldsEMI = holds[groups[index].ID]
+	}
+	return nil
+}
+
 func respondSplitGroupHoldsEMI(c *gin.Context) {
 	c.JSON(http.StatusConflict, gin.H{
 		"error":   errSplitGroupHoldsEMI.Error(),
