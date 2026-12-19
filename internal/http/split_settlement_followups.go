@@ -185,6 +185,9 @@ func (s *Server) deleteSplitSettlement(c *gin.Context) {
 	}
 	checkSplitGroupBalanceAlerts(database.DB, derefUint(settlement.GroupID))
 	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
+	// A payment recorded, answered or removed: the friendly reminders on both
+	// sides catch up now rather than at the next tick (SPL-AUTOREMIND).
+	refreshSplitRemindersForFriendRow(database.DB, settlement.FriendID)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -284,5 +287,8 @@ func (s *Server) disputeSplitSettlement(c *gin.Context) {
 	}
 	checkSplitGroupBalanceAlerts(database.DB, derefUint(settlement.GroupID))
 	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
+	// A payment recorded, answered or removed: the friendly reminders on both
+	// sides catch up now rather than at the next tick (SPL-AUTOREMIND).
+	refreshSplitRemindersForFriendRow(database.DB, settlement.FriendID)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

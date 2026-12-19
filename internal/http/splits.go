@@ -2453,6 +2453,9 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	// Settling up in an EMI's group pays its months, whichever screen it came
 	// from: a month that is now covered stops reminding.
 	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
+	// A payment recorded, answered or removed: the friendly reminders on both
+	// sides catch up now rather than at the next tick (SPL-AUTOREMIND).
+	refreshSplitRemindersForFriendRow(database.DB, settlement.FriendID)
 	c.JSON(http.StatusCreated, settlement)
 }
 
