@@ -131,6 +131,8 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 		Order("expires_at desc").
 		First(&existing).Error
 	if err == nil {
+		// The app asks for the link when the user taps Remind.
+		markSplitManualRemind(database.DB, userID, resolved, now)
 		c.JSON(http.StatusOK, splitShareLinkResponse{Token: existing.Token, ExpiresAt: existing.ExpiresAt})
 		return
 	}
@@ -157,6 +159,7 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"}, "split_share_link_failed", err)
 		return
 	}
+	markSplitManualRemind(database.DB, userID, resolved, now)
 	c.JSON(http.StatusCreated, splitShareLinkResponse{Token: link.Token, ExpiresAt: link.ExpiresAt})
 }
 
@@ -477,6 +480,8 @@ func (s *Server) claimSplitSharePayment(c *gin.Context) {
 		fmt.Sprintf("%s says they paid you %s by UPI. Record it once you see the money.", view.friend.Name, rupeesForCopy(amount)),
 		"/split/payment-claims",
 	)
+	// "I've paid" holds the friendly reminders until the owner answers it.
+	refreshSplitRemindersForFriendRow(database.DB, view.friend.ID)
 	c.JSON(http.StatusCreated, gin.H{"status": claim.Status, "amount": claim.Amount})
 }
 
@@ -630,6 +635,7 @@ func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 		_ = revokeSplitShareLinks(database.DB, claim.UserID, friendID, now)
 	}
 	_ = database.DB.Preload("Friend").First(&settlement, settlement.ID).Error
+	refreshSplitRemindersForFriendRow(database.DB, friendID)
 	c.JSON(http.StatusCreated, settlement)
 }
 

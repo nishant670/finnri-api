@@ -434,6 +434,9 @@ func (s *Server) decideSplitSettlement(c *gin.Context, confirmed bool, reason st
 	// one reopens them. Nothing is stored either way — the months are read
 	// from the settlements — but reminders for a month that is covered stop.
 	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
+	// A payment recorded, answered or removed: the friendly reminders on both
+	// sides catch up now rather than at the next tick (SPL-AUTOREMIND).
+	refreshSplitRemindersForFriendRow(database.DB, settlement.FriendID)
 
 	decorated := []models.SplitSettlement{settlement}
 	decorateSettlementsForCounterparty(database.DB, decorated, userID)

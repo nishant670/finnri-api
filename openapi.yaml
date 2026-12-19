@@ -2792,6 +2792,44 @@ paths:
       summary: Turn off every live link to this friend's balance
       responses:
         "204": {description: Revoked}
+  /v1/split/friends/{id}/reminders:
+    parameters:
+      - {in: path, name: id, required: true, schema: {type: integer}}
+    get:
+      summary: Friendly split reminders for this friend (SPL-AUTOREMIND)
+      description: >
+        auto_remind is the caller's own reminders about money this friend owes
+        them (on by default; day 7, 14 and 28 after ₹100+ starts waiting). For a
+        friend on Finnri (on_finnri) the reminder goes to the friend; otherwise
+        the caller gets a nudge to send one. reminders_to_me, only for a friend
+        on Finnri, is whether Finnri may remind the caller about money they owe
+        this friend. The friend is never told when it is turned off.
+      responses:
+        "200":
+          description: The settings
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SplitReminderSettings'}
+        "404": {description: Friend not found}
+    put:
+      summary: Turn friendly split reminders on or off for this friend
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                auto_remind: {type: boolean}
+                reminders_to_me: {type: boolean}
+      responses:
+        "200":
+          description: The settings after the change
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SplitReminderSettings'}
+        "404": {description: Friend not found}
+        "422": {description: Nothing to change, or reminders_to_me for a friend not on Finnri (split_friend_not_on_finnri)}
   /v1/split/payment-claims:
     get:
       summary: Waiting "I've paid" claims from share links, with their friend
@@ -7247,6 +7285,13 @@ components:
           type: string
         phone:
           type: string
+    SplitReminderSettings:
+      type: object
+      required: [auto_remind, on_finnri]
+      properties:
+        auto_remind: {type: boolean, description: "The caller's own friendly reminders for this friend"}
+        on_finnri: {type: boolean, description: "The friend has a Finnri account, so reminders go to them"}
+        reminders_to_me: {type: boolean, description: "Only for a friend on Finnri: Finnri may remind the caller about money they owe this friend"}
     SplitFriend:
       type: object
       required: [id, user_id, name, archived, created_at, updated_at]
