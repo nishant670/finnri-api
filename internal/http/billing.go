@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -173,6 +174,27 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"}, "failed_load_credit_summary", err)
 		return
+	}
+	// A guest who arrived while their network had used its day's guest trials
+	// got none (billing.GuestTrialsPerNetworkPerDay). The app reads this
+	// status on every Home visit, so this is where they get it once there is
+	// room, rather than only on a fresh "Continue as guest".
+	if subject.UserID == nil && summary.TrialExpiresAt == nil {
+		created, err := billing.NewCreditService(database.DB).
+			RetryGuestTrialGrant(subject.GuestDeviceIDHash, s.guestTrialClientIP(c))
+		if err != nil {
+			// A failed retry must not cost the guest their status: Home
+			// reads it on every visit. Log it, answer with what we have,
+			// and the next read tries again.
+			log.Printf("guest_trial_retry_failed err=%v", err)
+			created = false
+		}
+		if created {
+			if summary, err = buildCreditSummary(subject, true); err != nil {
+				fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_credit_summary"}, "failed_load_credit_summary", err)
+				return
+			}
+		}
 	}
 
 	response := billingStatusResponse{

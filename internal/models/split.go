@@ -33,9 +33,13 @@ type SplitFriend struct {
 	// Set when the person behind this friend row has their own Finnri account.
 	// A friend row belongs to whoever wrote it, so this is the only link that
 	// lets a shared group say "this member is you" to the right viewer.
-	LinkedUserID *uint     `gorm:"index" json:"linked_user_id,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	LinkedUserID *uint `gorm:"index" json:"linked_user_id,omitempty"`
+	// AutoRemindOff is the row owner turning friendly reminders off for this
+	// friend (SPL-AUTOREMIND). Kept out of JSON like UPIID: friend rows are read
+	// by everyone in a shared group, and this is the owner's choice alone.
+	AutoRemindOff bool      `gorm:"not null;default:false" json:"-"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // ShowUPIID puts the saved UPI ID on the JSON form. Call it only where the
@@ -137,9 +141,14 @@ type SplitGroup struct {
 	Members      []SplitGroupMember      `json:"members,omitempty" gorm:"foreignKey:GroupID"`
 	// What happened to the people just added, so the app never implies somebody
 	// was told when nobody could be. Response-only, and only on a save.
-	MemberInvites  []SplitGroupMemberInvite `gorm:"-" json:"member_invites,omitempty"`
-	OwnerName      string                   `gorm:"-" json:"owner_name,omitempty"`
-	ViewerFriendID *uint                    `gorm:"-" json:"viewer_friend_id,omitempty"`
+	MemberInvites []SplitGroupMemberInvite `gorm:"-" json:"member_invites,omitempty"`
+	OwnerName     string                   `gorm:"-" json:"owner_name,omitempty"`
+	// HoldsEMI says the group is the home of a friend's EMI, so an ordinary
+	// bill can't go in it (the API answers 409 split_group_holds_emi). Add
+	// screens use it to leave the group out of their pickers or explain why.
+	// Response-only; filled on the groups list and on a save.
+	HoldsEMI       bool  `gorm:"-" json:"holds_emi,omitempty"`
+	ViewerFriendID *uint `gorm:"-" json:"viewer_friend_id,omitempty"`
 	// How each of this group's slots reads in the viewer's own friend list.
 	// Response-only, and only for a member: the owner needs no translation,
 	// because the roster is already written in their namespace.

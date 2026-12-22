@@ -378,7 +378,7 @@ func (s *Server) getSplitSharePage(c *gin.Context) {
 	}
 	response := splitSharePageResponse{
 		State:      splitShareStateOpen,
-		OwnerName:  firstName(owner.Username),
+		OwnerName:  firstName(owner.ShownName()),
 		FriendName: firstName(view.friend.Name),
 		Amount:     view.owed,
 		Currency:   "INR",
@@ -477,6 +477,8 @@ func (s *Server) claimSplitSharePayment(c *gin.Context) {
 		fmt.Sprintf("%s says they paid you %s by UPI. Record it once you see the money.", view.friend.Name, rupeesForCopy(amount)),
 		"/split/payment-claims",
 	)
+	// "I've paid" holds the friendly reminders until the owner answers it.
+	refreshSplitRemindersForFriendRow(database.DB, view.friend.ID)
 	c.JSON(http.StatusCreated, gin.H{"status": claim.Status, "amount": claim.Amount})
 }
 
@@ -630,6 +632,7 @@ func (s *Server) recordSplitPaymentClaim(c *gin.Context) {
 		_ = revokeSplitShareLinks(database.DB, claim.UserID, friendID, now)
 	}
 	_ = database.DB.Preload("Friend").First(&settlement, settlement.ID).Error
+	refreshSplitRemindersForFriendRow(database.DB, friendID)
 	c.JSON(http.StatusCreated, settlement)
 }
 

@@ -2,8 +2,10 @@ package http
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"log"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -249,4 +251,28 @@ func markGuestFromTestDevice(userID uint) {
 	_ = database.DB.Model(&models.User{}).
 		Where("id = ? AND is_guest = ? AND is_test = ? AND test_marked_at IS NULL", userID, true, false).
 		Updates(map[string]any{"is_test": true, "test_reason": models.UserTestReasonTestLab, "test_marked_at": &now}).Error
+}
+
+// Headers finnri.app's server-side proxy adds: the browser's address, and the
+// shared secret that proves the proxy added it.
+const (
+	headerProxyClientIP = "X-Finnri-Client-IP"
+	headerProxySecret   = "X-Finnri-Proxy-Secret"
+)
+
+// guestTrialClientIP is the address a guest trial is counted against. Every
+// web request reaches the API from the web server's own address, so without
+// this all web guests would share one network's places. The proxy's word is
+// taken only with the shared secret, and only here: rate limits and audit
+// logs keep the connection's address.
+func (s *Server) guestTrialClientIP(c *gin.Context) string {
+	if secret := s.cfg.WebProxySecret; secret != "" {
+		sent := c.GetHeader(headerProxySecret)
+		if sent != "" && subtle.ConstantTimeCompare([]byte(sent), []byte(secret)) == 1 {
+			if addr, err := netip.ParseAddr(strings.TrimSpace(c.GetHeader(headerProxyClientIP))); err == nil {
+				return addr.String()
+			}
+		}
+	}
+	return requestClientIP(c)
 }

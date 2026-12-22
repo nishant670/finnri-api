@@ -178,6 +178,29 @@ func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
 	}
 }
 
+// SPL-AUTOREMIND's tables exist only through these statements, and their
+// CHECKs are built from the lists the reminder job writes. SQLite applies none
+// of it, so the statements themselves are pinned.
+func TestSplitReminderSchemaMatchesWhatTheServerWrites(t *testing.T) {
+	joined := strings.Join(runtimeSchemaStatements(), "\n")
+	for _, want := range []string{
+		"ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS auto_remind_off BOOLEAN NOT NULL DEFAULT FALSE",
+		"CREATE TABLE IF NOT EXISTS split_reminder_cycles",
+		"CREATE TABLE IF NOT EXISTS split_reminder_sends",
+		"CREATE TABLE IF NOT EXISTS split_reminder_optouts",
+		"ON split_reminder_cycles (user_id, friend_id)",
+		"ON split_reminder_sends (cycle_id, stage)",
+		"ON split_reminder_optouts (user_id, from_user_id)",
+		"REFERENCES split_reminder_cycles(id) ON DELETE CASCADE",
+		"CHECK (stage IN ('day_7', 'day_14', 'day_28'))",
+		"CHECK (channel IN ('friend', 'owner', 'manual', 'skipped'))",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("runtime schema must contain %q", want)
+		}
+	}
+}
+
 // AutoMigrate creates payments with GORM's NO ACTION foreign keys, which made
 // deleting anyone who had ever paid fail. The runtime statements must replace
 // them so the payment is kept and only loses the link to the deleted user.

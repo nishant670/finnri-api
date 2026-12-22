@@ -548,7 +548,7 @@ func (s *Server) authGuest(c *gin.Context) {
 		fail(c, 500, gin.H{"error": "failed_ensure_default_account"}, "failed_ensure_default_account", err)
 		return
 	}
-	if _, _, err := billing.NewCreditService(database.DB).EnsureGuestTrialGrant(deviceID, requestClientIP(c)); err != nil {
+	if _, _, err := billing.NewCreditService(database.DB).EnsureGuestTrialGrant(deviceID, s.guestTrialClientIP(c)); err != nil {
 		fail(c, 500, gin.H{"error": "failed_ensure_guest_credits"}, "failed_ensure_guest_credits", err)
 		return
 	}

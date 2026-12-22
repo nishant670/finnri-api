@@ -207,7 +207,8 @@ func TestDeleteUserDataDeletesBillingAndAIRecords(t *testing.T) {
 	abuseBlock := models.AIAbuseBlock{UserID: &user.ID, Scope: "ai_parse", ReasonCode: "test", Active: true}
 	guestAbuseBlock := models.AIAbuseBlock{GuestDeviceIDHash: guestHash, Scope: "ai_parse", ReasonCode: "test", Active: true}
 	quoteRequest := models.LifetimeQuoteRequest{UserID: user.ID, PaidMonthsCompleted: 3, UsageWindowStart: now.AddDate(0, -3, 0), UsageWindowEnd: now}
-	guestUsageKey := models.GuestUsageKey{GuestDeviceIDHash: guestHash, IPHash: billing.HashUsageKey("127.0.0.1"), FirstSeenAt: now, LastSeenAt: now, TrialGrantID: &guestGrant.ID}
+	trialGrantedAt := now.Add(-48 * time.Hour)
+	guestUsageKey := models.GuestUsageKey{GuestDeviceIDHash: guestHash, IPHash: billing.HashUsageKey("127.0.0.1"), BlockHash: billing.HashUsageKey("127.0.0.1"), FirstSeenAt: trialGrantedAt, LastSeenAt: now, TrialGrantID: &guestGrant.ID, TrialGrantedAt: &trialGrantedAt}
 	if err := database.DB.Create(&limitEvent).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +246,21 @@ func TestDeleteUserDataDeletesBillingAndAIRecords(t *testing.T) {
 	assertUserBillingCount(t, &models.CreditGrant{}, user.ID, guestHash, 0)
 	assertUserIDCount(t, &models.LifetimeQuoteRequest{}, user.ID, 0)
 	assertUserIDCount(t, &models.UserSubscription{}, user.ID, 0)
-	assertGuestHashCount(t, &models.GuestUsageKey{}, guestHash, 0)
+	// The usage key stays, hash-only and unlinked from the deleted grant: it
+	// holds the device's one guest trial and its network's place (SECA-2).
+	// The anonymous-guest retention job removes it after 90 days.
+	assertGuestHashCount(t, &models.GuestUsageKey{}, guestHash, 1)
+	var keptKey models.GuestUsageKey
+	if err := database.DB.Where("guest_device_id_hash = ?", guestHash).First(&keptKey).Error; err != nil {
+		t.Fatal(err)
+	}
+	if keptKey.TrialGrantID != nil {
+		t.Fatalf("kept usage key still points at a deleted grant: %d", *keptKey.TrialGrantID)
+	}
+	// Its trial is past the cap's one-day window, so its network goes now.
+	if keptKey.IPHash != "" || keptKey.BlockHash != "" || keptKey.TrialGrantedAt == nil {
+		t.Fatalf("kept usage key = %+v, want the trial time and no network", keptKey)
+	}
 	assertIDCount(t, &models.User{}, user.ID, 0)
 
 	assertIDCount(t, &models.User{}, otherUser.ID, 1)

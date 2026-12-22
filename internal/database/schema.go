@@ -1265,6 +1265,18 @@ func coreSchemaStatements() []string {
 			DROP CONSTRAINT IF EXISTS guest_usage_keys_seen_order_check`,
 		`ALTER TABLE guest_usage_keys
 			ADD CONSTRAINT guest_usage_keys_seen_order_check CHECK (last_seen_at >= first_seen_at)`,
+		// The guest trial cap (migration 0103): a device's trial outlives its
+		// grant, and the network's wider block is kept for a second cap. Every
+		// key from before 0103 had a trial (there was no cap); an empty
+		// block_hash marks those, and the backfill touches nothing after.
+		`ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS trial_granted_at TIMESTAMPTZ`,
+		`ALTER TABLE guest_usage_keys ADD COLUMN IF NOT EXISTS block_hash VARCHAR(64) NOT NULL DEFAULT ''`,
+		`UPDATE guest_usage_keys SET trial_granted_at = first_seen_at
+			WHERE trial_granted_at IS NULL AND block_hash = ''`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_usage_keys_ip_trial
+			ON guest_usage_keys (ip_hash, trial_granted_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_guest_usage_keys_block_trial
+			ON guest_usage_keys (block_hash, trial_granted_at)`,
 		`CREATE TABLE IF NOT EXISTS lifetime_quote_requests (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1354,6 +1366,8 @@ func coreSchemaStatements() []string {
 		// See migrations/0089_add_split_money_back.sql (B5).
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
 		`ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS upi_id VARCHAR(64) NOT NULL DEFAULT ''`,
+		// See migrations/0102_add_user_display_name.sql (BUG-2).
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name VARCHAR(64) NOT NULL DEFAULT ''`,
 		`CREATE TABLE IF NOT EXISTS split_share_links (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -2390,6 +2404,49 @@ func coreSchemaStatements() []string {
 		`ALTER TABLE emi_payer_reminders
 			ADD CONSTRAINT emi_payer_reminders_stage_check
 			CHECK (stage IN ` + sqlList(models.EMIPayerReminderStages) + `)`,
+		// See migrations/0104_add_split_auto_reminders.sql (SPL-AUTOREMIND).
+		`ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS auto_remind_off BOOLEAN NOT NULL DEFAULT FALSE`,
+		`CREATE TABLE IF NOT EXISTS split_reminder_cycles (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			friend_id BIGINT NOT NULL REFERENCES split_friends(id) ON DELETE CASCADE,
+			owed_since DATE NOT NULL,
+			manual_reminded_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_reminder_cycle_pair
+			ON split_reminder_cycles (user_id, friend_id)`,
+		`CREATE TABLE IF NOT EXISTS split_reminder_sends (
+			id BIGSERIAL PRIMARY KEY,
+			cycle_id BIGINT NOT NULL REFERENCES split_reminder_cycles(id) ON DELETE CASCADE,
+			stage VARCHAR(16) NOT NULL,
+			channel VARCHAR(16) NOT NULL,
+			notification_id BIGINT REFERENCES notifications(id) ON DELETE SET NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_reminder_send_once
+			ON split_reminder_sends (cycle_id, stage)`,
+		`CREATE INDEX IF NOT EXISTS idx_split_reminder_sends_notification
+			ON split_reminder_sends (notification_id)`,
+		`ALTER TABLE split_reminder_sends
+			DROP CONSTRAINT IF EXISTS split_reminder_sends_stage_check`,
+		`ALTER TABLE split_reminder_sends
+			ADD CONSTRAINT split_reminder_sends_stage_check
+			CHECK (stage IN ` + sqlList(models.SplitReminderStages) + `)`,
+		`ALTER TABLE split_reminder_sends
+			DROP CONSTRAINT IF EXISTS split_reminder_sends_channel_check`,
+		`ALTER TABLE split_reminder_sends
+			ADD CONSTRAINT split_reminder_sends_channel_check
+			CHECK (channel IN ` + sqlList(models.SplitReminderChannels) + `)`,
+		`CREATE TABLE IF NOT EXISTS split_reminder_optouts (
+			id BIGSERIAL PRIMARY KEY,
+			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			from_user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_split_reminder_optout_pair
+			ON split_reminder_optouts (user_id, from_user_id)`,
 		// See migrations/0073_resolve_answered_autopay_notifications.sql.
 		// Confirm and Fix it used to mark an autopay notification read but not
 		// resolved, so answered ones stayed in Needs you. Idempotent.

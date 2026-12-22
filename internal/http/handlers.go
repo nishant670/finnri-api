@@ -429,6 +429,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			split.DELETE("/friends/:id", s.archiveSplitFriend)
 			split.POST("/friends/:id/share-link", s.createSplitShareLink)
 			split.DELETE("/friends/:id/share-link", s.revokeSplitShareLink)
+			split.GET("/friends/:id/reminders", s.getSplitFriendReminders)
+			split.PUT("/friends/:id/reminders", s.updateSplitFriendReminders)
+			split.POST("/friends/:id/reminded", s.markSplitFriendReminded)
 			split.GET("/payment-claims", s.listSplitPaymentClaims)
 			split.POST("/payment-claims/:id/record", s.recordSplitPaymentClaim)
 			split.POST("/payment-claims/:id/dismiss", s.dismissSplitPaymentClaim)
@@ -2211,17 +2214,25 @@ func (s *Server) updateProfile(c *gin.Context) {
 		return
 	}
 
-	// 1. Check Username Uniqueness
-	var existingUser models.User
-	if err := database.DB.Where("username = ? AND id != ?", payload.Username, userID).First(&existingUser).Error; err == nil {
-		c.JSON(409, gin.H{"error": "Username is already taken"})
-		return
-	}
-
 	var user models.User
 	if err := database.DB.First(&user, userID).Error; err != nil {
 		c.JSON(404, gin.H{"error": "User not found"})
 		return
+	}
+
+	// The app and the web send back the name they were shown. For somebody
+	// whose unique username carries a counter (`Rahul 7`, shown as "Rahul"),
+	// that is their typed name, which another account may hold: it is not a
+	// rename, so it is neither checked nor stored (BUG-2).
+	keepName := user.DisplayName != "" && payload.Username == user.DisplayName
+
+	// 1. Check Username Uniqueness
+	if !keepName {
+		var existingUser models.User
+		if err := database.DB.Where("username = ? AND id != ?", payload.Username, userID).First(&existingUser).Error; err == nil {
+			c.JSON(409, gin.H{"error": "Username is already taken"})
+			return
+		}
 	}
 
 	emailChanged := payload.Email != "" && (user.Email == nil || *user.Email != payload.Email)
@@ -2259,7 +2270,11 @@ func (s *Server) updateProfile(c *gin.Context) {
 		// If explicit clear is needed, logic might differ. Assuming update sends current value if unchanged.
 	}
 
-	user.Username = payload.Username
+	if !keepName {
+		// A name they chose here is the username itself.
+		user.Username = payload.Username
+		user.DisplayName = ""
+	}
 
 	if err := database.DB.Save(&user).Error; err != nil {
 		fail(c, 500, gin.H{"error": "Failed to update profile."}, "Failed to update profile.", err)
@@ -2364,10 +2379,29 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 		if user.DeviceID != nil {
 			guestDeviceHash = billing.HashUsageKey(*user.DeviceID)
 		}
+		// The guest's usage key stays, unlinked from the grant about to be
+		// deleted: a device hash and when its trial was given, which is how a
+		// device gets one guest trial and a network its daily share (SECA-2).
+		// Deleting it would let a guest delete and start again for a fresh
+		// trial. Its network hashes go now unless the trial is inside the
+		// cap's one-day window, and then within a day
+		// (billing.ForgetGuestTrialNetworks). The anonymous-guest retention
+		// job removes the key 90 days after its last guest sign-in.
 		if guestDeviceHash != "" {
-			if err := tx.Where("guest_device_id_hash = ?", guestDeviceHash).
+			if err := tx.Model(&models.GuestUsageKey{}).Where("guest_device_id_hash = ?", guestDeviceHash).
+				Updates(map[string]any{"trial_grant_id": nil, "abuse_score": 0}).Error; err != nil {
+				return fmt.Errorf("unlink guest usage key: %w", err)
+			}
+			if _, err := billing.ForgetGuestTrialNetworks(
+				tx.Where("guest_device_id_hash = ?", guestDeviceHash), time.Now().UTC(),
+			); err != nil {
+				return fmt.Errorf("forget guest usage key networks: %w", err)
+			}
+			// A key that never had a trial (its network was full) holds no
+			// place and no trial, so nothing is kept.
+			if err := tx.Where("guest_device_id_hash = ? AND trial_granted_at IS NULL", guestDeviceHash).
 				Delete(&models.GuestUsageKey{}).Error; err != nil {
-				return fmt.Errorf("delete guest usage keys: %w", err)
+				return fmt.Errorf("delete guest usage key: %w", err)
 			}
 		}
 

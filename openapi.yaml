@@ -48,7 +48,10 @@ paths:
         Outside the split entitlement: being invited never needs a plan. Joining again is
         harmless. display_name is how a guest introduces themselves; it is used only while
         the caller's username is still a generated one (Guest_59d8f84f, User_59d8f84f), and
-        gets a counter when the group already has somebody of that name.
+        gets a counter when the group already has somebody of that name. The caller's
+        own username is always returned as typed, even when another account holds the
+        same name: the server keeps a unique key with a counter internally and never
+        shows it.
       parameters:
         - {in: path, name: token, required: true, schema: {type: string}}
       requestBody:
@@ -1099,7 +1102,12 @@ paths:
             format: date
       responses:
         "200":
-          description: CSV export containing owned entries that match filters
+          description: >-
+            CSV export containing owned entries that match filters. Transfers between
+            the user's own accounts are included as two legs (type transfer_out and
+            transfer_in, id "transfer-<id>") when the only filters are dates and
+            account_id; a type, category, mode, search, amount, event, goal or tag
+            filter leaves them out. The PDF statement never includes transfers.
           content:
             text/csv:
               schema:
@@ -2784,6 +2792,58 @@ paths:
       summary: Turn off every live link to this friend's balance
       responses:
         "204": {description: Revoked}
+  /v1/split/friends/{id}/reminders:
+    parameters:
+      - {in: path, name: id, required: true, schema: {type: integer}}
+    get:
+      summary: Friendly split reminders for this friend (SPL-AUTOREMIND)
+      description: >
+        auto_remind is the caller's own reminders about money this friend owes
+        them (on by default; day 7, 14 and 28 after ₹100+ starts waiting). For a
+        friend on Finnri with a row for the caller (reminds_friend) the reminder
+        goes to the friend; otherwise the caller gets a nudge to send one.
+        remind_amount is the amount reminders name. reminders_to_me, only for a friend
+        on Finnri, is whether Finnri may remind the caller about money they owe
+        this friend. The friend is never told when it is turned off.
+      responses:
+        "200":
+          description: The settings
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SplitReminderSettings'}
+        "404": {description: Friend not found}
+    put:
+      summary: Turn friendly split reminders on or off for this friend
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                auto_remind: {type: boolean}
+                reminders_to_me: {type: boolean}
+      responses:
+        "200":
+          description: The settings after the change
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SplitReminderSettings'}
+        "404": {description: Friend not found}
+        "422": {description: Nothing to change, or reminders_to_me for a friend not on Finnri (split_friend_not_on_finnri)}
+  /v1/split/friends/{id}/reminded:
+    parameters:
+      - {in: path, name: id, required: true, schema: {type: integer}}
+    post:
+      summary: Note that the caller just shared a reminder to this friend by hand (SPL-AUTOREMIND)
+      description: >
+        The app calls this after Remind's share sheet comes back shared. A
+        friendly reminder due in the next three days then counts as sent, and
+        the nudge to send one is marked done. Opens the friend's reminder cycle
+        if the job hasn't yet. Making the private link no longer counts.
+      responses:
+        "204": {description: Noted}
+        "404": {description: Friend not found}
   /v1/split/payment-claims:
     get:
       summary: Waiting "I've paid" claims from share links, with their friend
@@ -7239,6 +7299,15 @@ components:
           type: string
         phone:
           type: string
+    SplitReminderSettings:
+      type: object
+      required: [auto_remind, on_finnri]
+      properties:
+        auto_remind: {type: boolean, description: "The caller's own friendly reminders for this friend"}
+        on_finnri: {type: boolean, description: "The friend has a Finnri account"}
+        reminds_friend: {type: boolean, description: "A reminder about this friend goes to them (on Finnri, with a row for the caller); otherwise the caller gets a nudge to send one"}
+        remind_amount: {type: number, description: "What a reminder names: what the friend owes the caller, net, leaving out Friend's EMI groups; 0 when nothing is owed. Reminders go only while it is 100 or more"}
+        reminders_to_me: {type: boolean, description: "Only for a friend on Finnri: Finnri may remind the caller about money they owe this friend"}
     SplitFriend:
       type: object
       required: [id, user_id, name, archived, created_at, updated_at]
@@ -7450,6 +7519,13 @@ components:
         owner_name:
           type: string
           description: Display name of the member who owns the group.
+        holds_emi:
+          type: boolean
+          description: >-
+            True when the group is the home of a friend's EMI, so an ordinary
+            bill or a transaction split into it is refused with 409
+            split_group_holds_emi. Sent on the groups list and on an update;
+            absent means false.
         member_invites:
           type: array
           description: >-

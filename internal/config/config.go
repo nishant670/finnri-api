@@ -128,21 +128,27 @@ type Config struct {
 	MaintenanceJobsEnabled          bool
 	MaintenanceIntervalHours        int
 	AnonymousGuestRetentionDays     int
-	TrustedProxies                  []string
-	TrustedProxyHops                int
-	AdminBootstrapUserIDs           []uint
-	AdminStaticToken                string
-	AdminRateLimitRPS               float64
-	AdminRateLimitBurst             int
-	WebhookRateLimitRPS             float64
-	WebhookRateLimitBurst           int
-	AdminAuditSalt                  string
-	USDINRRate                      float64
-	RazorpayKeyID                   string
-	RazorpayKeySecret               string
-	RazorpayWebhookSecret           string
-	RazorpayBaseURL                 string
-	WebBaseURL                      string
+	// WebProxySecret lets finnri.app's server-side proxy, which every web
+	// request reaches the API through, say which browser address it is
+	// relaying (X-Finnri-Client-IP, trusted only with X-Finnri-Proxy-Secret
+	// equal to this). Used only to count guest trials per network. Empty: the
+	// headers are ignored.
+	WebProxySecret        string
+	TrustedProxies        []string
+	TrustedProxyHops      int
+	AdminBootstrapUserIDs []uint
+	AdminStaticToken      string
+	AdminRateLimitRPS     float64
+	AdminRateLimitBurst   int
+	WebhookRateLimitRPS   float64
+	WebhookRateLimitBurst int
+	AdminAuditSalt        string
+	USDINRRate            float64
+	RazorpayKeyID         string
+	RazorpayKeySecret     string
+	RazorpayWebhookSecret string
+	RazorpayBaseURL       string
+	WebBaseURL            string
 }
 
 func getenv(key, def string) string {
@@ -267,6 +273,7 @@ func Load() *Config {
 		AllowOrigins:                    getenv("ALLOW_ORIGINS", ""),
 		AuthBearer:                      getenv("AUTH_BEARER", ""),
 		AuthSessionTTLDays:              boundedInt("AUTH_SESSION_TTL_DAYS", 7, 1, 30),
+		WebProxySecret:                  strings.TrimSpace(os.Getenv("WEB_PROXY_SECRET")),
 		AuthSessionMaxDays:              boundedInt("AUTH_SESSION_MAX_DAYS", 180, 7, 365),
 		GuestSecretRequired:             atob("AUTH_GUEST_SECRET_REQUIRED", false),
 		TZDefault:                       getenv("TZ_DEFAULT", "Asia/Kolkata"),

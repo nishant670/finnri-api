@@ -386,8 +386,14 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		// replaced; one somebody chose is theirs.
 		if typed := normalizeGoogleDisplayName(input.DisplayName); typed != "" && !isGeneratedUsername(typed) && isGeneratedUsername(user.Username) {
 			joinName = typed
+			// Usernames are unique across Finnri, so the stored key may need a
+			// counter (`Rahul 7`). That counter is ours: the name they typed is
+			// kept beside it and is the only one anybody is shown (BUG-2).
 			user.Username = availableUsername(tx, typed)
-			if err := tx.Model(&user).Update("username", user.Username).Error; err != nil {
+			user.DisplayName = typed
+			if err := tx.Model(&user).Updates(map[string]any{
+				"username": user.Username, "display_name": user.DisplayName,
+			}).Error; err != nil {
 				return err
 			}
 			named = true
@@ -1378,6 +1384,10 @@ func (s *Server) listSplitGroups(c *gin.Context) {
 		return
 	}
 	applySplitGroupListViewerPermissions(groups, userID)
+	if err := markSplitGroupsHoldingEMI(database.DB, groups); err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
+		return
+	}
 	if err := decorateSplitGroupsForViewer(database.DB, groups, userID); err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_groups"}, "failed_list_split_groups", err)
 		return
@@ -1506,6 +1516,9 @@ func (s *Server) updateSplitGroup(c *gin.Context) {
 	_ = database.DB.Preload("Members.Friend").First(&group, group.ID).Error
 	applySplitGroupViewerPermissions(&group, userID)
 	_ = decorateSplitGroupForViewer(database.DB, &group, userID)
+	if single := []models.SplitGroup{group}; markSplitGroupsHoldingEMI(database.DB, single) == nil {
+		group.HoldsEMI = single[0].HoldsEMI
+	}
 	group.MemberInvites = memberInvites
 	c.JSON(http.StatusOK, group)
 }
@@ -2440,6 +2453,9 @@ func (s *Server) createSplitSettlement(c *gin.Context) {
 	// Settling up in an EMI's group pays its months, whichever screen it came
 	// from: a month that is now covered stops reminding.
 	syncEMIPayerResolutions(database.DB, derefUint(settlement.GroupID), time.Now())
+	// A payment recorded, answered or removed: the friendly reminders on both
+	// sides catch up now rather than at the next tick (SPL-AUTOREMIND).
+	refreshSplitRemindersForFriendRow(database.DB, settlement.FriendID)
 	c.JSON(http.StatusCreated, settlement)
 }
 
@@ -4960,8 +4976,8 @@ func splitInviteDeepLink(token string) string {
 }
 
 func displayNameForUser(user models.User) string {
-	if strings.TrimSpace(user.Username) != "" {
-		return strings.TrimSpace(user.Username)
+	if name := user.ShownName(); name != "" {
+		return name
 	}
 	if user.Email != nil && strings.TrimSpace(*user.Email) != "" {
 		return strings.TrimSpace(*user.Email)

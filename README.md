@@ -103,7 +103,11 @@ data: entries, accounts, budgets, subscriptions, split ledger records, quick
 prompts, notifications, auth sessions, and matching OTP/claim verification rows.
 Legacy local upload files referenced by entries are removed only when they
 resolve safely under `uploads/`. Payments are kept for the books but
-anonymised (`user_id` set to NULL).
+anonymised (`user_id` set to NULL). A guest's usage key is kept as an abuse-prevention
+record: the hash of the device id and when its free trial was given (plus the
+hashes of the network it was given on, only for the cap's one-day window), so a
+deleted guest can't start again for a second trial. The anonymous-guest
+retention job removes it 90 days after its last guest sign-in.
 
 ## Test
 ```bash

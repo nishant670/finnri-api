@@ -345,6 +345,9 @@ func smokeRouter(t *testing.T, configure ...func(*Server, *config.Config)) *gin.
 	split.DELETE("/friends/:id", server.archiveSplitFriend)
 	split.POST("/friends/:id/share-link", server.createSplitShareLink)
 	split.DELETE("/friends/:id/share-link", server.revokeSplitShareLink)
+	split.GET("/friends/:id/reminders", server.getSplitFriendReminders)
+	split.PUT("/friends/:id/reminders", server.updateSplitFriendReminders)
+	split.POST("/friends/:id/reminded", server.markSplitFriendReminded)
 	split.GET("/payment-claims", server.listSplitPaymentClaims)
 	split.POST("/payment-claims/:id/record", server.recordSplitPaymentClaim)
 	split.POST("/payment-claims/:id/dismiss", server.dismissSplitPaymentClaim)
@@ -428,6 +431,9 @@ func useSmokeDatabase(t *testing.T) {
 		&models.CreditRequest{},
 		&models.SplitShareLink{},
 		&models.SplitPaymentClaim{},
+		&models.SplitReminderCycle{},
+		&models.SplitReminderSend{},
+		&models.SplitReminderOptOut{},
 		&models.FirstWeekStep{},
 		&models.AIUsageLimitEvent{},
 		&models.AIModelPricing{},
