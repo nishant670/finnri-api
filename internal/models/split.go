@@ -33,9 +33,13 @@ type SplitFriend struct {
 	// Set when the person behind this friend row has their own Finnri account.
 	// A friend row belongs to whoever wrote it, so this is the only link that
 	// lets a shared group say "this member is you" to the right viewer.
-	LinkedUserID *uint     `gorm:"index" json:"linked_user_id,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	LinkedUserID *uint `gorm:"index" json:"linked_user_id,omitempty"`
+	// AutoRemindOff is the row owner turning friendly reminders off for this
+	// friend (SPL-AUTOREMIND). Kept out of JSON like UPIID: friend rows are read
+	// by everyone in a shared group, and this is the owner's choice alone.
+	AutoRemindOff bool      `gorm:"not null;default:false" json:"-"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // ShowUPIID puts the saved UPI ID on the JSON form. Call it only where the
