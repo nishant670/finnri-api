@@ -610,17 +610,25 @@ func GuestNetworkBlockKey(ip string) string {
 // (deleteUserData keeps the hash-only key). On Postgres it holds a lock on
 // the block until the transaction ends, so two installs arriving together
 // can't both take the last place.
-func guestTrialNetworkFull(tx *gorm.DB, networkHash, blockHash string, guestKeyID uint, now time.Time) (bool, error) {
+// Which cap refused a guest trial, for the guest_trial_capped log line.
+const (
+	guestTrialCapNetwork = "network"
+	guestTrialCapBlock   = "block"
+)
+
+// guestTrialNetworkFull says which cap, if any, is full for this guest's
+// network: "" (room), guestTrialCapNetwork or guestTrialCapBlock.
+func guestTrialNetworkFull(tx *gorm.DB, networkHash, blockHash string, guestKeyID uint, now time.Time) (string, error) {
 	limit := guestTrialsPerNetworkPerDay()
 	if limit <= 0 || networkHash == "" {
-		return false, nil
+		return "", nil
 	}
 	if blockHash == "" {
 		blockHash = networkHash
 	}
 	if tx.Dialector.Name() == "postgres" {
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(?, hashtext(?))", creditLockNamespace, "guest_network:"+blockHash).Error; err != nil {
-			return false, err
+			return "", err
 		}
 	}
 	since := now.Add(-guestTrialNetworkWindow)
@@ -628,21 +636,24 @@ func guestTrialNetworkFull(tx *gorm.DB, networkHash, blockHash string, guestKeyI
 	if err := tx.Model(&models.GuestUsageKey{}).
 		Where("ip_hash = ? AND id <> ? AND trial_granted_at >= ?", networkHash, guestKeyID, since).
 		Count(&onNetwork).Error; err != nil {
-		return false, err
+		return "", err
 	}
 	if onNetwork >= int64(limit) {
-		return true, nil
+		return guestTrialCapNetwork, nil
 	}
 	if blockHash == networkHash {
-		return false, nil
+		return "", nil
 	}
 	var inBlock int64
 	if err := tx.Model(&models.GuestUsageKey{}).
 		Where("block_hash = ? AND id <> ? AND trial_granted_at >= ?", blockHash, guestKeyID, since).
 		Count(&inBlock).Error; err != nil {
-		return false, err
+		return "", err
 	}
-	return inBlock >= int64(limit*guestTrialBlockMultiple), nil
+	if inBlock >= int64(limit*guestTrialBlockMultiple) {
+		return guestTrialCapBlock, nil
+	}
+	return "", nil
 }
 
 func (s *CreditService) EnsureGuestTrialGrant(deviceID, ip string) (models.CreditGrant, bool, error) {
@@ -744,11 +755,18 @@ func (s *CreditService) EnsureGuestTrialGrantForHash(deviceHash, ip string) (mod
 			return nil
 		}
 
-		full, err := guestTrialNetworkFull(tx, guestKey.IPHash, guestKey.BlockHash, guestKey.ID, now)
+		capped, err := guestTrialNetworkFull(tx, guestKey.IPHash, guestKey.BlockHash, guestKey.ID, now)
 		if err != nil {
 			return err
 		}
-		if full {
+		if capped != "" {
+			// Counted in the logs so a carrier-wide cap (CGNAT, a shared
+			// IPv6 /48) shows up after a marketing push. No address or
+			// device id: only which cap, and the limit in force.
+			logStructured("guest_trial_capped", map[string]any{
+				"cap":   capped,
+				"limit": guestTrialsPerNetworkPerDay(),
+			})
 			grant = models.CreditGrant{}
 			return nil
 		}

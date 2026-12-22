@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -182,8 +183,11 @@ func (s *Server) getBillingStatus(c *gin.Context) {
 		created, err := billing.NewCreditService(database.DB).
 			RetryGuestTrialGrant(subject.GuestDeviceIDHash, s.guestTrialClientIP(c))
 		if err != nil {
-			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_ensure_guest_credits"}, "failed_ensure_guest_credits", err)
-			return
+			// A failed retry must not cost the guest their status: Home
+			// reads it on every visit. Log it, answer with what we have,
+			// and the next read tries again.
+			log.Printf("guest_trial_retry_failed err=%v", err)
+			created = false
 		}
 		if created {
 			if summary, err = buildCreditSummary(subject, true); err != nil {
