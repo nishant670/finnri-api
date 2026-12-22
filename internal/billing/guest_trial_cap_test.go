@@ -1,7 +1,10 @@
 package billing
 
 import (
+	"bytes"
 	"fmt"
+	"log"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -309,5 +312,52 @@ func TestGuestTrialNetworksAreForgottenAfterTheWindow(t *testing.T) {
 	// The forgotten one still blocks a second trial for its device.
 	if _, created, err := service.EnsureGuestTrialGrant("old-trial", "203.0.113.130"); err != nil || created {
 		t.Fatalf("forgetting the network gave a second trial: created=%v err=%v", created, err)
+	}
+}
+
+// A refused trial leaves a log line naming the cap, so a carrier-wide cap
+// (CGNAT, a shared IPv6 /48) is visible after a marketing push. It carries
+// no address and no device id.
+func TestGuestTrialCapRefusalIsLogged(t *testing.T) {
+	withGuestTrialCap(t, 1)
+	db := setupCreditTestDB(t)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	service := NewCreditServiceWithClock(db, func() time.Time { return now })
+
+	var out bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	if _, created, err := service.EnsureGuestTrialGrant("first", "203.0.113.9"); err != nil || !created {
+		t.Fatalf("first guest: created=%v err=%v", created, err)
+	}
+	if strings.Contains(out.String(), "guest_trial_capped") {
+		t.Fatalf("a granted trial logged a cap: %s", out.String())
+	}
+	if _, created, err := service.EnsureGuestTrialGrant("second", "203.0.113.9"); err != nil || created {
+		t.Fatalf("second guest on a full network: created=%v err=%v", created, err)
+	}
+	line := out.String()
+	if !strings.Contains(line, `"event":"guest_trial_capped"`) || !strings.Contains(line, `"cap":"network"`) {
+		t.Fatalf("missing cap log line, got %q", line)
+	}
+	if strings.Contains(line, "203.0.113") || strings.Contains(line, HashUsageKey("second")) {
+		t.Fatalf("cap log line carries an address or device id: %q", line)
+	}
+
+	// The /48 block cap is told apart from the network cap.
+	out.Reset()
+	for i := range guestTrialBlockMultiple {
+		ip := fmt.Sprintf("2401:4900:1c2a:%x::1", 0x100+i)
+		if _, created, err := service.EnsureGuestTrialGrant(fmt.Sprintf("block-%d", i), ip); err != nil || !created {
+			t.Fatalf("block guest %d: created=%v err=%v", i, created, err)
+		}
+	}
+	if _, created, err := service.EnsureGuestTrialGrant("block-last", "2401:4900:1c2a:1ff::1"); err != nil || created {
+		t.Fatalf("guest past the block cap: created=%v err=%v", created, err)
+	}
+	if !strings.Contains(out.String(), `"cap":"block"`) {
+		t.Fatalf("block cap not named, got %q", out.String())
 	}
 }
