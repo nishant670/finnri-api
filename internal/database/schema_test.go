@@ -193,7 +193,7 @@ func TestSplitReminderSchemaMatchesWhatTheServerWrites(t *testing.T) {
 		"ON split_reminder_optouts (user_id, from_user_id)",
 		"REFERENCES split_reminder_cycles(id) ON DELETE CASCADE",
 		"CHECK (stage IN ('day_7', 'day_14', 'day_28'))",
-		"CHECK (channel IN ('friend', 'owner', 'manual'))",
+		"CHECK (channel IN ('friend', 'owner', 'manual', 'skipped'))",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("runtime schema must contain %q", want)

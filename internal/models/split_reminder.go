@@ -47,15 +47,19 @@ const (
 var SplitReminderStages = []string{SplitReminderDay7, SplitReminderDay14, SplitReminderDay28}
 
 // Who a stage went to. "manual" is a stage the user covered themselves by
-// tapping Remind shortly before it: recorded, never sent.
+// tapping Remind shortly before it: recorded, never sent. "skipped" is a stage
+// that came due while it could not go out (an "I've paid" waiting, reminders
+// turned off on either side, or the person on an app build too old to open
+// it): recorded, never sent, so it doesn't go out late in a burst.
 const (
 	SplitReminderToFriend = "friend"
 	SplitReminderToOwner  = "owner"
 	SplitReminderManual   = "manual"
+	SplitReminderSkipped  = "skipped"
 )
 
 // SplitReminderChannels builds the channel CHECK in schema.go.
-var SplitReminderChannels = []string{SplitReminderToFriend, SplitReminderToOwner, SplitReminderManual}
+var SplitReminderChannels = []string{SplitReminderToFriend, SplitReminderToOwner, SplitReminderManual, SplitReminderSkipped}
 
 // SplitReminderOptOut is a Finnri user saying "don't remind me about money I
 // owe this person". Keyed by the two accounts rather than by a friend row, so

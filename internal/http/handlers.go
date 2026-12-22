@@ -431,6 +431,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 			split.DELETE("/friends/:id/share-link", s.revokeSplitShareLink)
 			split.GET("/friends/:id/reminders", s.getSplitFriendReminders)
 			split.PUT("/friends/:id/reminders", s.updateSplitFriendReminders)
+			split.POST("/friends/:id/reminded", s.markSplitFriendReminded)
 			split.GET("/payment-claims", s.listSplitPaymentClaims)
 			split.POST("/payment-claims/:id/record", s.recordSplitPaymentClaim)
 			split.POST("/payment-claims/:id/dismiss", s.dismissSplitPaymentClaim)

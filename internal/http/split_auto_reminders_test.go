@@ -41,6 +41,57 @@ func reminderNotifications(t *testing.T, userID uint, notificationType string) [
 	return notifications
 }
 
+// useReminderClient makes userID's newest app the given platform and build.
+// Reminders go only to people on an app that can open them.
+func useReminderClient(t *testing.T, userID uint, platform, build string) {
+	t.Helper()
+	seen := time.Now().Add(24 * time.Hour)
+	var newest models.UserClient
+	database.DB.Where("user_id = ?", userID).Order("last_seen_at DESC").Limit(1).Find(&newest)
+	if newest.ID != 0 && !newest.LastSeenAt.Before(seen) {
+		seen = newest.LastSeenAt.Add(time.Minute)
+	}
+	row := models.UserClient{
+		UserID: userID, ClientKey: fmt.Sprintf("test-%s-%s-%d", platform, build, seen.UnixNano()),
+		Platform: platform, AppBuild: build, FirstSeenAt: seen, LastSeenAt: seen,
+	}
+	if err := database.DB.Create(&row).Error; err != nil {
+		t.Fatalf("client: %v", err)
+	}
+}
+
+// onReminderCalendar puts what happens at once after an action (a payment,
+// an "I've paid", a Remind) on day 3 of the tests' calendar, not on the real
+// clock, which would land anywhere among the stages.
+func onReminderCalendar(t *testing.T) {
+	t.Helper()
+	before := splitReminderNow
+	splitReminderNow = func() time.Time { return reminderDay(3) }
+	t.Cleanup(func() { splitReminderNow = before })
+}
+
+// newReminderShareFixture is the owner of a friend not on Finnri, on 1.10.
+func newReminderShareFixture(t *testing.T) shareFixture {
+	t.Helper()
+	onReminderCalendar(t)
+	f := newShareFixture(t)
+	useReminderClient(t, f.user.ID, "android", "22")
+	return f
+}
+
+func reminderSends(t *testing.T, cycleID uint) map[string]string {
+	t.Helper()
+	var sends []models.SplitReminderSend
+	if err := database.DB.Where("cycle_id = ?", cycleID).Find(&sends).Error; err != nil {
+		t.Fatalf("sends: %v", err)
+	}
+	channels := map[string]string{}
+	for _, send := range sends {
+		channels[send.Stage] = send.Channel
+	}
+	return channels
+}
+
 func reminderCycleFor(t *testing.T, ownerID, friendID uint) (models.SplitReminderCycle, bool) {
 	t.Helper()
 	var cycle models.SplitReminderCycle
@@ -51,7 +102,7 @@ func reminderCycleFor(t *testing.T, ownerID, friendID uint) (models.SplitReminde
 }
 
 func TestFriendNotOnFinnriNudgesTheOwnerThreeTimesThenStops(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 
 	if sent := syncRemindersAt(t, f.user.ID, reminderDay(0)); sent != 0 {
@@ -96,7 +147,7 @@ func TestFriendNotOnFinnriNudgesTheOwnerThreeTimesThenStops(t *testing.T) {
 }
 
 func TestRemindersWaitForDaytimeInIndia(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 
@@ -112,7 +163,7 @@ func TestRemindersWaitForDaytimeInIndia(t *testing.T) {
 }
 
 func TestSmallBalancesAreNeverReminded(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Chai", "2026-11-30", "99.99")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 	if _, ok := reminderCycleFor(t, f.user.ID, f.friend.ID); ok {
@@ -124,7 +175,7 @@ func TestSmallBalancesAreNeverReminded(t *testing.T) {
 }
 
 func TestNewExpensesDoNotRestartTheClock(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 	f.bill(t, "Movie", "2026-12-05", "300.00")
@@ -137,7 +188,7 @@ func TestNewExpensesDoNotRestartTheClock(t *testing.T) {
 }
 
 func TestLateStartSendsOnlyTheStageThatFitsToday(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 	// Nothing ran for three weeks (reminders were off, say): day 21 is the
@@ -155,7 +206,7 @@ func TestLateStartSendsOnlyTheStageThatFitsToday(t *testing.T) {
 }
 
 func TestSettlingUpEndsTheCycleAndClearsTheNudge(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 	syncRemindersAt(t, f.user.ID, reminderDay(7))
@@ -181,21 +232,26 @@ func TestSettlingUpEndsTheCycleAndClearsTheNudge(t *testing.T) {
 }
 
 func TestIvePaidHoldsRemindersUntilTheOwnerAnswers(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 	link := f.link(t)
-	// Making the link counts as a Remind by hand (today, outside this test's
-	// calendar); only the claim is under test here.
-	database.DB.Model(&models.SplitReminderCycle{}).Where("user_id = ?", f.user.ID).Update("manual_reminded_at", nil)
 	performRawRequest(t, f.router, http.MethodPost, "/v1/split/share/"+link.Token+"/paid", "", nil)
 
 	if sent := syncRemindersAt(t, f.user.ID, reminderDay(7)); sent != 0 {
 		t.Fatalf("sent %d while I've paid waits", sent)
 	}
+	// Day 7 came while it waited: skipped for good, not sent once answered.
+	cycle, _ := reminderCycleFor(t, f.user.ID, f.friend.ID)
+	if got := reminderSends(t, cycle.ID)[models.SplitReminderDay7]; got != models.SplitReminderSkipped {
+		t.Fatalf("day 7 while paused recorded as %q", got)
+	}
 	var claim models.SplitPaymentClaim
 	database.DB.Where("user_id = ?", f.user.ID).First(&claim)
 	performRawRequest(t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/payment-claims/%d/dismiss", claim.ID), f.token, nil)
+	if sent := syncRemindersAt(t, f.user.ID, reminderDay(8)); sent != 0 {
+		t.Fatalf("day 8, just after the claim was dismissed, sent %d (day 7 again)", sent)
+	}
 	// Dismissed, and ₹850 is still open: the next stage goes out.
 	if sent := syncRemindersAt(t, f.user.ID, reminderDay(14)); sent != 1 {
 		t.Fatalf("day 14 after a dismissed claim sent %d", sent)
@@ -203,17 +259,27 @@ func TestIvePaidHoldsRemindersUntilTheOwnerAnswers(t *testing.T) {
 }
 
 func TestRemindByHandCountsForTheNextThreeDays(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 
-	// Tapping Remind asks for the link, which is what marks it.
+	// Asking for the link is not a Remind: the share sheet may be closed.
 	f.link(t)
+	if cycle, _ := reminderCycleFor(t, f.user.ID, f.friend.ID); cycle.ManualRemindedAt != nil {
+		t.Fatal("making the private link was counted as a Remind")
+	}
+	// The app says so once the share sheet comes back shared.
+	if response := performRawRequest(t, f.router, http.MethodPost,
+		fmt.Sprintf("/v1/split/friends/%d/reminded", f.friend.ID), f.token, nil); response.Code != http.StatusNoContent {
+		t.Fatalf("reminded: %d %s", response.Code, response.Body.String())
+	}
 	if cycle, _ := reminderCycleFor(t, f.user.ID, f.friend.ID); cycle.ManualRemindedAt == nil {
 		t.Fatal("Remind was not noted on the cycle")
 	}
 
-	markSplitManualRemind(database.DB, f.user.ID, f.friend.ID, reminderDay(5))
+	if err := recordSplitManualRemind(database.DB, f.user.ID, f.friend, reminderDay(5)); err != nil {
+		t.Fatalf("remind: %v", err)
+	}
 	if sent := syncRemindersAt(t, f.user.ID, reminderDay(7)); sent != 0 {
 		t.Fatalf("day 7 sent %d two days after a Remind by hand", sent)
 	}
@@ -229,7 +295,7 @@ func TestRemindByHandCountsForTheNextThreeDays(t *testing.T) {
 }
 
 func TestOwnerCanTurnRemindersOffForAFriend(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
 	syncRemindersAt(t, f.user.ID, reminderDay(0))
 	syncRemindersAt(t, f.user.ID, reminderDay(7))
@@ -297,6 +363,9 @@ func newLinkedReminderFixture(t *testing.T) linkedReminderFixture {
 			}},
 		}, http.StatusCreated,
 	)
+	onReminderCalendar(t)
+	useReminderClient(t, friend.UserID, "android", "22")
+	useReminderClient(t, *friend.LinkedUserID, "android", "22")
 	return linkedReminderFixture{
 		router: router, ownerToken: ownerToken, memberToken: memberToken,
 		ownerID: friend.UserID, memberID: *friend.LinkedUserID,
@@ -409,7 +478,7 @@ func TestRemindStageCopyNeverSaysOwe(t *testing.T) {
 // A Friend's EMI group has monthly reminders of its own; its balance is not
 // counted again here.
 func TestFriendsEMIGroupIsLeftToTheEMIReminders(t *testing.T) {
-	f := newShareFixture(t)
+	f := newReminderShareFixture(t)
 	group := performJSONRequest[models.SplitGroup](
 		t, f.router, http.MethodPost, "/v1/split/groups", f.token,
 		map[string]any{"name": "Phone EMI", "friend_ids": []uint{f.friend.ID}}, http.StatusCreated,

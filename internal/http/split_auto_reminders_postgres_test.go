@@ -16,6 +16,7 @@ import (
 // once, and the end of a cycle takes its sends with it.
 func TestPostgresSplitAutoReminders(t *testing.T) {
 	usePostgresEntryKeyDB(t)
+	onReminderCalendar(t)
 	gin.SetMode(gin.TestMode)
 	router := smokeRouter(t)
 	user, token := createPaidBillingTestUserSession(t)
@@ -23,6 +24,7 @@ func TestPostgresSplitAutoReminders(t *testing.T) {
 	f.friend = performJSONRequest[models.SplitFriend](t, router, http.MethodPost, "/v1/split/friends", token,
 		map[string]any{"name": "Rahul"}, http.StatusCreated)
 	f.bill(t, "Dinner", "2026-11-30", "850.00")
+	useReminderClient(t, user.ID, "android", "22")
 
 	syncRemindersAt(t, user.ID, reminderDay(0))
 	cycle, ok := reminderCycleFor(t, user.ID, f.friend.ID)
@@ -43,6 +45,9 @@ func TestPostgresSplitAutoReminders(t *testing.T) {
 		t.Fatalf("%d nudges after 6 concurrent ticks, want 1", len(nudges))
 	}
 
+	if err := database.DB.Create(&models.SplitReminderSend{CycleID: cycle.ID, Stage: "day_28", Channel: "skipped"}).Error; err != nil {
+		t.Fatalf("the channel CHECK refused skipped: %v", err)
+	}
 	if err := database.DB.Create(&models.SplitReminderSend{CycleID: cycle.ID, Stage: "day_3", Channel: "friend"}).Error; err == nil {
 		t.Fatal("the stage CHECK let day_3 in")
 	}

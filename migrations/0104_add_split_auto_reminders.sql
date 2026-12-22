@@ -6,7 +6,8 @@
 -- split_reminder_cycles: one per (owner, friend) while ₹100+ is owed; deleted
 --   (with its sends) when the balance drops under ₹100.
 -- split_reminder_sends: one per stage of a cycle, under a unique index, so the
---   job sends each stage once however often it runs.
+--   job sends each stage once however often it runs. A stage that came due
+--   while it couldn't go out is recorded as 'skipped' (never sent later).
 -- split_reminder_optouts: a friend saying "don't remind me about money I owe
 --   this person". The owner is not told.
 -- split_friends.auto_remind_off: the owner turning reminders off for a friend.
@@ -44,7 +45,7 @@ ALTER TABLE split_reminder_sends ADD CONSTRAINT split_reminder_sends_stage_check
 	CHECK (stage IN ('day_7', 'day_14', 'day_28'));
 ALTER TABLE split_reminder_sends DROP CONSTRAINT IF EXISTS split_reminder_sends_channel_check;
 ALTER TABLE split_reminder_sends ADD CONSTRAINT split_reminder_sends_channel_check
-	CHECK (channel IN ('friend', 'owner', 'manual'));
+	CHECK (channel IN ('friend', 'owner', 'manual', 'skipped'));
 
 CREATE TABLE IF NOT EXISTS split_reminder_optouts (
 	id BIGSERIAL PRIMARY KEY,

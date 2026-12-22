@@ -131,8 +131,6 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 		Order("expires_at desc").
 		First(&existing).Error
 	if err == nil {
-		// The app asks for the link when the user taps Remind.
-		markSplitManualRemind(database.DB, userID, resolved, now)
 		c.JSON(http.StatusOK, splitShareLinkResponse{Token: existing.Token, ExpiresAt: existing.ExpiresAt})
 		return
 	}
@@ -159,7 +157,6 @@ func (s *Server) createSplitShareLink(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "split_share_link_failed"}, "split_share_link_failed", err)
 		return
 	}
-	markSplitManualRemind(database.DB, userID, resolved, now)
 	c.JSON(http.StatusCreated, splitShareLinkResponse{Token: link.Token, ExpiresAt: link.ExpiresAt})
 }
 
