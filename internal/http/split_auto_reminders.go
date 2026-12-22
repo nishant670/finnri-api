@@ -483,6 +483,14 @@ func advanceSplitReminderCycle(
 	if err != nil {
 		return 0, err
 	}
+	// A reminder to the friend goes out in the owner's name, and the owner's
+	// switch to stop it (and their Remind that holds it back) only exist from
+	// 1.10. An owner on an older build gets none sent for them.
+	if ready && reachable {
+		if ready, err = splitReminderClientReady(db, owner.ID); err != nil {
+			return 0, err
+		}
+	}
 	if !ready {
 		_, err := claimSplitReminder(db, cycle.ID, stage, models.SplitReminderSkipped, nil)
 		return 0, err

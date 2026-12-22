@@ -88,6 +88,25 @@ func TestFriendOnAnOldBuildIsSkippedNotSwappedForANudge(t *testing.T) {
 	}
 }
 
+// The friend is on 1.10 but the owner is not: the owner has no switch to stop
+// reminders going out in their name, so none go (1.10 re-review S1).
+func TestOwnerOnAnOldBuildSendsNoRemindersInTheirName(t *testing.T) {
+	f := newLinkedReminderFixture(t)
+	useReminderClient(t, f.ownerID, "android", "21")
+	syncRemindersAt(t, f.ownerID, reminderDay(0))
+	if sent := syncRemindersAt(t, f.ownerID, reminderDay(7)); sent != 0 {
+		t.Fatalf("sent %d for an owner on build 21", sent)
+	}
+	if got := len(reminderNotifications(t, f.memberID, splitReminderFriendlyType)); got != 0 {
+		t.Fatalf("the friend got %d reminders in an old-build owner's name", got)
+	}
+	// Once the owner updates, the next stage goes out as usual.
+	useReminderClient(t, f.ownerID, "android", "22")
+	if sent := syncRemindersAt(t, f.ownerID, reminderDay(14)); sent != 1 {
+		t.Fatalf("day 14 after the owner updated sent %d", sent)
+	}
+}
+
 // Off, then on again: what came due while off is not sent on resume.
 func TestStagesThatCameDueWhileOffAreNotSentOnResume(t *testing.T) {
 	f := newReminderShareFixture(t)
