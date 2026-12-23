@@ -33,6 +33,10 @@ paths:
   /v1/split/invites/{token}/preview:
     get:
       summary: Preview an active split invite without authentication
+      description: >-
+        A link works for 72 hours from when the owner last shared it. This is
+        strict to the hour; the signed-in invite routes allow 2 hours more, for
+        somebody who opened the link in time and then had to install or sign in.
       parameters:
         - in: path
           name: token
@@ -40,7 +44,8 @@ paths:
           schema: {type: string}
       responses:
         "200": {description: Minimal public invite details}
-        "404": {description: Invite is invalid, expired, or no longer active}
+        "404": {description: Invite is invalid or no longer active}
+        "410": {description: "Invite has expired (split_group_invite_expired, with a message to show)"}
   /v1/split/invites/{token}/accept:
     post:
       summary: Join the split group an invite is for
@@ -65,7 +70,7 @@ paths:
       responses:
         "200": {description: The group, the owner's friend row for the caller and the membership; user too when display_name named the caller}
         "404": {description: Invite is invalid or no longer active}
-        "410": {description: Invite has expired}
+        "410": {description: "Invite has expired and the caller is not already in the group (split_group_invite_expired, with a message to show)"}
         "422": {description: The caller owns this group}
   /v1/split/share/{token}:
     get:
@@ -7010,7 +7015,9 @@ components:
             why they do not, and when the owner is offered the WhatsApp nudge.
         invite_url:
           type: string
-          description: The group's invite link, for a friend not on Finnri yet.
+          description: >-
+            The group's invite link, for a friend not on Finnri yet. Good for 72
+            hours from this response.
         invite_deep_link:
           type: string
         total_amount:
