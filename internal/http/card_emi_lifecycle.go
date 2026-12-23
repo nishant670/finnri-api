@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"finnri/internal/database"
 	"finnri/internal/models"
@@ -267,29 +268,74 @@ func closeFullyPaidEMIPlans(userID uint) error {
 //
 // Instalments already billed are left alone. They are on a statement the user
 // still owes, and cancelling them would erase a charge the bank has made.
-func forecloseEMIPlan(plan *models.CardEMIPlan) error {
-	return database.DB.Transaction(func(tx *gorm.DB) error {
-		var scheduledIDs []uint
-		if err := tx.Model(&models.CardEMIInstallment{}).
+//
+// friendDues is what happens to the months a friend was still to pay back:
+// emiForecloseKeepSchedule or emiForecloseAskForRest, as the owner chose. Empty
+// is an app from before the choice (1.10 and older): its screen told the owner
+// those months are dropped, so they are. What the friend already owes for
+// billed months is untouched either way.
+//
+// When the rest was asked for, it returns the payer and that amount, for the
+// caller to tell the friend after the commit.
+func forecloseEMIPlan(plan *models.CardEMIPlan, friendDues string, now time.Time) (*models.EMIPlanPayer, *models.EMIPayerDue, error) {
+	var payer *models.EMIPlanPayer
+	var rest *models.EMIPayerDue
+	err := database.DB.Transaction(func(tx *gorm.DB) error {
+		// Guarded, so two taps cannot both close it.
+		closed := tx.Model(&models.CardEMIPlan{}).
+			Where("id = ? AND status = ?", plan.ID, emiPlanActive).
+			Update("status", emiPlanForeclosed)
+		if closed.Error != nil {
+			return closed.Error
+		}
+		if closed.RowsAffected == 0 {
+			return errEMIPlanNotActive
+		}
+		// Locked, so the billing sweep cannot bill one of these months between
+		// reading them and removing them.
+		var scheduled []models.CardEMIInstallment
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("plan_id = ? AND status = ?", plan.ID, emiInstallmentScheduled).
-			Pluck("id", &scheduledIDs).Error; err != nil {
+			Order("seq ASC").Find(&scheduled).Error; err != nil {
 			return err
 		}
-		// A friend paying this plan back has a due for each of these months.
-		// They were never billed, so they go with the instalments, and they go
-		// first. What the friend already owes for billed months is untouched.
+		scheduledIDs := make([]uint, 0, len(scheduled))
+		for _, installment := range scheduled {
+			scheduledIDs = append(scheduledIDs, installment.ID)
+		}
+		var err error
+		if payer, err = loadEMIPayerForPlan(tx, plan.ID); err != nil {
+			return err
+		}
+		if payer != nil && emiPayerBuildsDues(payer.Status) {
+			switch friendDues {
+			case emiForecloseKeepSchedule:
+				err = keepEMIPayerDuesWithoutInstallments(tx, scheduled)
+			case emiForecloseAskForRest:
+				rest, err = askForRestOfEMI(tx, *plan, *payer, scheduledIDs, indiaToday(now))
+			}
+			if err != nil {
+				return err
+			}
+		}
+		// Whatever still hangs on these instalments goes with them, and first.
 		if err := deleteEMIPayerDuesForInstallments(tx, scheduledIDs); err != nil {
 			return err
 		}
-		if err := tx.Model(&models.CardEMIInstallment{}).
-			Where("plan_id = ? AND status = ?", plan.ID, emiInstallmentScheduled).
-			Delete(&models.CardEMIInstallment{}).Error; err != nil {
-			return err
+		if len(scheduledIDs) == 0 {
+			return nil
 		}
-		plan.Status = emiPlanForeclosed
-		return tx.Model(plan).Update("status", emiPlanForeclosed).Error
+		return tx.Where("id IN ?", scheduledIDs).Delete(&models.CardEMIInstallment{}).Error
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	plan.Status = emiPlanForeclosed
+	return payer, rest, nil
 }
+
+// errEMIPlanNotActive refuses to close a plan that is already closed.
+var errEMIPlanNotActive = errors.New("emi_plan_not_active")
 
 // emiEntryCategory keeps a plan's category if it is one Finnri recognises, and
 // otherwise files the instalment under the confirm-first fallback rather than

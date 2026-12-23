@@ -3828,6 +3828,21 @@ paths:
           description: Card not found
         "422":
           description: Invalid plan fields
+  /v1/emi-plans/with-payer:
+    get:
+      summary: Every plan of the caller's that a friend is paying back
+      description: >
+        Across all their cards, in the same shape as a card's own list. One
+        request for the app's Splits tab, instead of one per card.
+      responses:
+        "200":
+          description: Plans with a payer; an empty list when there are none
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CardEMIPlan"
   /v1/emi-plans/{id}:
     parameters:
       - in: path
@@ -3872,9 +3887,24 @@ paths:
       description: >
         Cancels every instalment still scheduled. Instalments already billed
         are kept — they sit on a statement the user still owes, and cancelling
-        them would erase a charge the bank has made. A friend paying the plan
-        back loses the dues for the cancelled months; what they owe for billed
-        months is unchanged.
+        them would erase a charge the bank has made. When a friend is paying
+        the plan back, `friend_dues` says what happens to their months still to
+        come; what they owe for billed months is unchanged.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                friend_dues:
+                  type: string
+                  enum: [keep, ask_now]
+                  description: >
+                    `keep`: the friend pays month by month as before, with the
+                    same amounts and dates. `ask_now`: those months become one
+                    amount owed today, due in 7 days, and the friend is told.
+                    Left out (apps before 1.11), the months are dropped.
       responses:
         "200":
           description: Plan foreclosed
@@ -3886,6 +3916,8 @@ paths:
           description: Plan not found
         "409":
           description: Plan is not active
+        "422":
+          description: friend_dues is not keep or ask_now
   /v1/emi-plans/{id}/payer:
     parameters:
       - in: path
@@ -4104,6 +4136,15 @@ paths:
         Friend's EMI, the payer's side. Requests waiting on the caller's answer
         and ones they have accepted, each with its month-by-month schedule.
         Outside the split entitlement, like group invites.
+      parameters:
+        - in: query
+          name: include
+          schema:
+            type: string
+            enum: [owed]
+          description: >
+            `owed` adds EMIs the caller had accepted that have since stopped or
+            ended with money still owed on them.
       responses:
         "200":
           description: The caller's EMI requests
@@ -6892,11 +6933,15 @@ components:
           type: integer
         installment_id:
           type: integer
+          description: 0 for a month the card no longer bills (the plan was closed early).
         seq:
           type: integer
+        last_seq:
+          type: integer
+          description: Set when the amount covers several months, seq to last_seq.
         label:
           type: string
-          description: For example "EMI 2 of 6".
+          description: For example "EMI 2 of 6", or "EMI 3 to 6 of 6".
         pay_by:
           type: string
           format: date

@@ -202,12 +202,16 @@ func syncEMIPayerReminderFor(db *gorm.DB, payer *models.EMIPlanPayer, now time.T
 	if len(dues) == 0 {
 		return sent, nil
 	}
+	today := indiaToday(now)
+	// At any hour: a month becomes owed on its day, quiet hours or not.
+	if err := billKeptEMIPayerDues(db, *payer, dues, today); err != nil {
+		return sent, err
+	}
 	progress, err := loadEMIPayerProgress(db, *payer, dues)
 	if err != nil {
 		return sent, err
 	}
 
-	today := indiaToday(now)
 	var covered []uint
 	var open []models.EMIPayerDue
 	for _, due := range dues {
@@ -402,6 +406,8 @@ func pushEMINotification(notification models.Notification) {
 	startUserPush(database.DB, notification.UserID, notification.Title, notification.Body, map[string]any{
 		"action_url": notification.ActionURL,
 		"type":       notification.Type,
+		// Which row this push is, so a tap marks that one seen.
+		"notification_id": notification.ID,
 	})
 }
 
@@ -644,6 +650,32 @@ func notifyEMIPayerTermsChanged(db *gorm.DB, payer models.EMIPlanPayer, plan mod
 	}
 }
 
+// notifyEMIPayerAskedForRest tells the friend the months still to come are one
+// amount now, and by when. Why is the owner's business: the friend is never
+// told about the card. It goes out even with reminders off, like any other
+// change to what they owe.
+func notifyEMIPayerAskedForRest(db *gorm.DB, payer models.EMIPlanPayer, plan models.CardEMIPlan, rest models.EMIPayerDue, now time.Time) {
+	if payer.CounterpartyUserID == nil {
+		return
+	}
+	var owner models.User
+	if err := db.First(&owner, payer.UserID).Error; err != nil {
+		return
+	}
+	if err := createEMINotification(db, models.Notification{
+		UserID: *payer.CounterpartyUserID, Type: emiNotificationChanged,
+		Title: fmt.Sprintf("%s asked for the rest of the EMI", displayNameForUser(owner)),
+		Body: fmt.Sprintf("%s · %s for %s, by %s. It takes the place of the months still to come.",
+			strings.TrimSpace(plan.Title), rupeesForCopy(rest.Amount),
+			emiDueLabelFor(rest, plan.TenureMonths), dateForCopy(rest.PayBy, now)),
+		ActionURL: emiDueActionURL(payer.ID, rest.ID),
+		Amount:    moneyPointer(rest.Amount),
+		DueDate:   datePointer(rest.PayBy),
+	}); err != nil {
+		log.Printf("emi payer %d: could not tell the friend the rest was asked for: %v", payer.ID, err)
+	}
+}
+
 func emiPayerPlanAndFriend(db *gorm.DB, payer models.EMIPlanPayer) (models.CardEMIPlan, string, bool) {
 	var plan models.CardEMIPlan
 	if err := db.First(&plan, payer.PlanID).Error; err != nil {
@@ -666,7 +698,7 @@ type emiReminderCopy struct {
 }
 
 func (r emiReminderCopy) payer(due models.EMIPayerDue, stage, today string) (string, string) {
-	label := emiDueLabel(due.Seq, r.plan.TenureMonths)
+	label := emiDueLabelFor(due, r.plan.TenureMonths)
 	amount := rupeesForCopy(due.Amount)
 	what := strings.TrimSpace(r.plan.Title)
 	when := dateForCopy(due.PayBy, r.now)
@@ -684,7 +716,7 @@ func (r emiReminderCopy) payer(due models.EMIPayerDue, stage, today string) (str
 }
 
 func (r emiReminderCopy) nudge(due models.EMIPayerDue, reason, today string) (string, string) {
-	label := emiDueLabel(due.Seq, r.plan.TenureMonths)
+	label := emiDueLabelFor(due, r.plan.TenureMonths)
 	when := dateForCopy(due.PayBy, r.now)
 	tense := "is due"
 	if today > due.PayBy {
@@ -696,7 +728,7 @@ func (r emiReminderCopy) nudge(due models.EMIPayerDue, reason, today string) (st
 	case emiNudgeUnseen:
 		return fmt.Sprintf("%s hasn't seen the reminder", r.friend), body
 	case emiNudgeOverdue:
-		return fmt.Sprintf("EMI %d from %s is overdue", due.Seq, r.friend), body
+		return emiNudgeOverdueTitle(due, r.friend), body
 	case emiReachNotOnFinnri:
 		return fmt.Sprintf("%s is not on Finnri yet", r.friend), body
 	case emiReachNotAccepted:
@@ -706,6 +738,13 @@ func (r emiReminderCopy) nudge(due models.EMIPayerDue, reason, today string) (st
 	default:
 		return fmt.Sprintf("%s's notifications are off", r.friend), body
 	}
+}
+
+func emiNudgeOverdueTitle(due models.EMIPayerDue, friend string) string {
+	if due.LastSeq != nil {
+		return fmt.Sprintf("The rest of the EMI from %s is overdue", friend)
+	}
+	return fmt.Sprintf("EMI %d from %s is overdue", due.Seq, friend)
 }
 
 func overdueByCopy(days int) string {
@@ -885,8 +924,8 @@ func endEMIPayersForArchivedGroup(tx *gorm.DB, groupID uint) error {
 		var unpaidInstallments []uint
 		for _, due := range dues {
 			dueIDs = append(dueIDs, due.ID)
-			if due.SplitBillID != nil && progress[due.ID].Paid+progress[due.ID].Pending < due.Amount {
-				unpaidInstallments = append(unpaidInstallments, due.InstallmentID)
+			if due.InstallmentID != nil && due.SplitBillID != nil && progress[due.ID].Paid+progress[due.ID].Pending < due.Amount {
+				unpaidInstallments = append(unpaidInstallments, *due.InstallmentID)
 			}
 		}
 		if len(unpaidInstallments) > 0 {
