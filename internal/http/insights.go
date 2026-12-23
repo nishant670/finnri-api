@@ -756,10 +756,29 @@ func currentDashboardEntries(entries []models.Entry, dateRange dashboardRange) [
 	return current
 }
 
+// notTrackedEMIClause leaves out the entries an EMI Finnri already tracks
+// wrote: a card EMI plan's instalments and a loan's EMIs. They come round
+// monthly at one amount, so they look exactly like a payment nobody tracks,
+// and tracking them would count the same EMI twice.
+//
+// It goes by the link each instalment keeps to its entry, never by name or
+// tag: another payment to the same shop is still found, and an EMI the user
+// only logs by hand is still worth suggesting.
+const notTrackedEMIClause = ` AND NOT EXISTS (
+	SELECT 1 FROM card_emi_installments
+	WHERE card_emi_installments.entry_id = entries.id)
+AND NOT EXISTS (
+	SELECT 1 FROM subscription_occurrences
+	JOIN subscriptions ON subscriptions.id = subscription_occurrences.subscription_id
+	WHERE subscription_occurrences.entry_id = entries.id
+	AND subscriptions.kind = '` + recurringKindLoan + `')`
+
+// loadDashboardRecurringEntries is what recurring detection reads, for the
+// dashboard and for the one-tap track endpoint alike.
 func loadDashboardRecurringEntries(userID uint, start, end string) ([]models.Entry, error) {
 	var entries []models.Entry
 	if err := database.DB.Preload("Account").
-		Where("user_id = ? AND date >= ? AND date <= ?"+spendingRollupClause+" AND LOWER(type) = ?", userID, start, end, "expense").
+		Where("user_id = ? AND date >= ? AND date <= ?"+spendingRollupClause+notTrackedEMIClause+" AND LOWER(type) = ?", userID, start, end, "expense").
 		Order("date asc, created_at asc").
 		Find(&entries).Error; err != nil {
 		return nil, err
