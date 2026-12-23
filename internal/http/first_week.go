@@ -27,12 +27,17 @@ import (
 const (
 	// Pushes go out from 8 pm in the user's day (IST in the first version).
 	firstWeekPushHour = 20
+	// ...and stop at 10 pm. A step still due then (a late sign-up, a server
+	// that was down) is dropped, never sent near midnight; its card stays up.
+	firstWeekPushEndHour = 22
 	// The ritual's cards stay up to the end of day 8, a day after the recap.
 	firstWeekLastDay = 8
 	// A day-1 push needs the account to be at least this old: someone who
 	// signed up at 7:55 pm is not told "log 3 things" five minutes later.
 	firstWeekDay1MinAge = 2 * time.Hour
 	firstWeekLogTarget  = 3
+	// "Food is 3% of your spending" is nothing to point at.
+	firstWeekMinLeakShare = 10
 
 	firstWeekNotificationPrefix = "first_week."
 	firstWeekKindSkipped        = "skipped"
@@ -63,6 +68,21 @@ func firstWeekDay(created, now time.Time, location *time.Location) int {
 // FIRST_WEEK_SINCE, not switched off. A zero FIRST_WEEK_SINCE turns it off.
 func firstWeekEligible(cfg *config.Config, user models.User) bool {
 	return cfg != nil && !cfg.FirstWeekSince.IsZero() && !user.CreatedAt.Before(cfg.FirstWeekSince) && !user.FirstWeekOff
+}
+
+// firstWeekNotLeaks are categories never called a "leak": "Misc is 62% of your
+// spending" finds nothing, and rent, a hospital bill or money sent home is not
+// one. Custom categories people add for the same things are here too.
+var firstWeekNotLeaks = map[string]bool{
+	"misc": true, "uncategorized": true, "other": true, "others": true,
+	"bills": true, "rent": true, "emi": true, "emis": true, "loan": true, "loans": true, "insurance": true,
+	"health": true, "medical": true, "medicine": true, "medicines": true, "hospital": true,
+	"family/gifts": true, "family": true, "education": true, "school fees": true,
+	"donation": true, "donations": true, "charity": true,
+}
+
+func firstWeekCanBeLeak(category string) bool {
+	return !firstWeekNotLeaks[strings.ToLower(strings.TrimSpace(category))]
 }
 
 type firstWeekLeak struct {
@@ -167,16 +187,21 @@ func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location
 	if len(dashboard.TopCategories) > 0 {
 		facts.topCategory = dashboard.TopCategories[0].Category
 	}
-	// One category is 100% of the spending, which finds nothing.
-	if len(dashboard.TopCategories) > 1 {
-		top := dashboard.TopCategories[0]
+	// One category is 100% of the spending, which finds nothing; nor does a
+	// sliver of it.
+	for _, top := range dashboard.TopCategories {
+		share := int(math.Round(top.Percentage))
+		if len(dashboard.TopCategories) < 2 || !firstWeekCanBeLeak(top.Category) || share < firstWeekMinLeakShare || share > 99 {
+			continue
+		}
 		candidates = append(candidates, firstWeekLeak{
 			Kind:       firstWeekLeakCategory,
-			Text:       fmt.Sprintf("%s is %d%% of your spending", top.Category, int(math.Round(top.Percentage))),
+			Text:       fmt.Sprintf("%s is %d%% of your spending", top.Category, share),
 			Amount:     top.Amount,
 			Percentage: top.Percentage,
 			Category:   top.Category,
 		})
+		break
 	}
 	// The biggest repeat payment, not the first one listed.
 	var biggest *DashboardRecurringCandidate
@@ -299,6 +324,8 @@ func (s *Server) getFirstWeek(c *gin.Context) {
 		facts.leak = nil
 	}
 	switch {
+	case day >= 7 && facts.entries == 0:
+		// Nothing logged, nothing to recap: no card, as there is no push.
 	case day >= 7:
 		response.Step = models.FirstWeekDay7
 		response.Recap = &firstWeekRecap{
@@ -368,8 +395,13 @@ func firstWeekStepFor(day int) string {
 	return ""
 }
 
+func firstWeekPushTime(now time.Time, location *time.Location) bool {
+	hour := now.In(location).Hour()
+	return hour >= firstWeekPushHour && hour < firstWeekPushEndHour
+}
+
 func runFirstWeekOnce(cfg *config.Config, now time.Time, location *time.Location) (int, error) {
-	if cfg.FirstWeekSince.IsZero() || now.In(location).Hour() < firstWeekPushHour {
+	if cfg.FirstWeekSince.IsZero() || !firstWeekPushTime(now, location) {
 		return 0, nil
 	}
 	// Day 1 to day 7 is at most 7 calendar days back; a day of margin for zones.
@@ -425,6 +457,10 @@ func firstWeekMessage(step string, facts firstWeekFacts, day1Sent bool) (kind, t
 			"Based on what you logged: " + text + ".", firstWeekActionWeek
 	case models.FirstWeekDay7:
 		if facts.entries == 0 {
+			return firstWeekKindSkipped, "", "", ""
+		}
+		if facts.spent <= 0 {
+			// Only income or transfers logged: "₹0 spent" is no recap.
 			return firstWeekKindSkipped, "", "", ""
 		}
 		spent := rupeesForCopy(moneyFromFloat(facts.spent))
