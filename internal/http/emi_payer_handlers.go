@@ -387,7 +387,7 @@ func reachEMIPayer(db *gorm.DB, payer *models.EMIPlanPayer, now time.Time, ensur
 		if !ensureInvite {
 			return nil
 		}
-		invite, err := getOrCreateActiveSplitGroupInvite(db, payer.UserID, payer.GroupID)
+		invite, err := shareableSplitGroupInvite(db, payer.UserID, payer.GroupID, now)
 		if err != nil {
 			return err
 		}

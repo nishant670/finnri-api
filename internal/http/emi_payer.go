@@ -817,12 +817,18 @@ func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPla
 	view.FriendPhone = strings.TrimSpace(friend.Phone)
 
 	if payer.CounterpartyUserID == nil && emiPayerBuildsDues(payer.Status) {
-		var invite models.SplitGroupInvite
-		if err := db.Where("user_id = ? AND group_id = ? AND status = ?", payer.UserID, payer.GroupID, "active").
-			Order("created_at desc").Limit(1).Find(&invite).Error; err != nil {
+		var links int64
+		if err := db.Model(&models.SplitGroupInvite{}).
+			Where("user_id = ? AND group_id = ? AND status = ?", payer.UserID, payer.GroupID, "active").
+			Count(&links).Error; err != nil {
 			return emiPayerView{}, err
 		}
-		if invite.Token != "" {
+		if links > 0 {
+			// The plan's screen sends this link as it is, so it is renewed here.
+			invite, err := shareableSplitGroupInvite(db, payer.UserID, payer.GroupID, now)
+			if err != nil {
+				return emiPayerView{}, err
+			}
 			view.InviteURL = splitInviteURL(webBaseURL, invite.Token)
 			view.InviteDeepLink = splitInviteDeepLink(invite.Token)
 		}

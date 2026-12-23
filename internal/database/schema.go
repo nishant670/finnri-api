@@ -1837,6 +1837,12 @@ func coreSchemaStatements() []string {
 			ADD CONSTRAINT split_group_invites_status_check CHECK (status IN ('active', 'revoked'))`,
 		`CREATE INDEX IF NOT EXISTS idx_split_group_invites_group_active
 			ON split_group_invites (user_id, group_id, status, created_at DESC)`,
+		// See migrations/0105_expire_split_group_invites.sql. Only a link from
+		// before links expired has none, so this finds nothing after the first
+		// deploy, bar one written by the old server while the new one started.
+		`UPDATE split_group_invites
+			SET expires_at = NOW() + INTERVAL '72 hours'
+			WHERE expires_at IS NULL`,
 		`CREATE TABLE IF NOT EXISTS split_group_direct_invites (
 			id BIGSERIAL PRIMARY KEY,
 			user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
