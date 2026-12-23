@@ -286,3 +286,12 @@ func TestUploadLookupIndexesAreBuiltOneStatementAtATime(t *testing.T) {
 		}
 	}
 }
+
+// Migration 0105: a split invite link from before links expired gets 72 hours
+// from the deploy, and one that already has an expiry is never moved.
+func TestRuntimeSchemaExpiresOlderSplitInviteLinks(t *testing.T) {
+	joined := strings.Join(strings.Fields(strings.Join(runtimeSchemaStatements(), "\n")), " ")
+	if want := "UPDATE split_group_invites SET expires_at = NOW() + INTERVAL '72 hours' WHERE expires_at IS NULL"; !strings.Contains(joined, want) {
+		t.Fatalf("runtime schema must contain %q", want)
+	}
+}
