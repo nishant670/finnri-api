@@ -165,6 +165,10 @@ func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
 		"CHECK (stage IN ('due_soon', 'due', 'overdue_1', 'overdue_2', 'overdue_3', 'overdue_4', 'overdue_5', 'nudge_suggested'))",
 		"idx_emi_plan_payers_plan",
 		"idx_emi_payer_dues_installment",
+		// A month that outlives its instalment (0106).
+		"ALTER TABLE emi_payer_dues ALTER COLUMN installment_id DROP NOT NULL",
+		"ALTER TABLE emi_payer_dues ADD COLUMN IF NOT EXISTS bill_on DATE",
+		"ALTER TABLE emi_payer_dues ADD COLUMN IF NOT EXISTS last_seq INTEGER",
 		"ON emi_payer_reminders (due_id, stage)",
 		"REFERENCES emi_payer_dues(id) ON DELETE CASCADE",
 		"REFERENCES notifications(id) ON DELETE SET NULL",

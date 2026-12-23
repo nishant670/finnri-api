@@ -344,6 +344,7 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		// Card EMI plans
 		authorized.GET("/accounts/:id/emi-plans", s.listCardEMIPlans)
 		authorized.POST("/accounts/:id/emi-plans", s.createCardEMIPlan)
+		authorized.GET("/emi-plans/with-payer", s.listEMIPlansWithPayer)
 		authorized.GET("/emi-plans/:id", s.getCardEMIPlan)
 		authorized.POST("/emi-plans/:id/foreclose", s.forecloseCardEMIPlan)
 		authorized.DELETE("/emi-plans/:id", s.deleteCardEMIPlan)

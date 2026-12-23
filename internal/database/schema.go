@@ -2384,6 +2384,10 @@ func coreSchemaStatements() []string {
 			ON emi_payer_dues (payer_id, seq)`,
 		`CREATE INDEX IF NOT EXISTS idx_emi_payer_dues_bill
 			ON emi_payer_dues (split_bill_id)`,
+		// See migrations/0106_add_emi_payer_rest_dues.sql.
+		`ALTER TABLE emi_payer_dues ALTER COLUMN installment_id DROP NOT NULL`,
+		`ALTER TABLE emi_payer_dues ADD COLUMN IF NOT EXISTS bill_on DATE`,
+		`ALTER TABLE emi_payer_dues ADD COLUMN IF NOT EXISTS last_seq INTEGER`,
 		`ALTER TABLE emi_payer_dues
 			DROP CONSTRAINT IF EXISTS emi_payer_dues_amount_check`,
 		`ALTER TABLE emi_payer_dues

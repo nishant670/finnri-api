@@ -3,6 +3,7 @@ package http
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -125,7 +126,7 @@ func TestForeclosedEMIPlanIsNotOfferedAsRecurring(t *testing.T) {
 	if _, err := syncCardEMIInstallments(user.ID, mustDate(t, "2026-08-10")); err != nil {
 		t.Fatal(err)
 	}
-	if err := forecloseEMIPlan(&plan); err != nil {
+	if _, _, err := forecloseEMIPlan(&plan, "", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if offered := offeredRecurring(t, router, token); len(offered) != 0 {
