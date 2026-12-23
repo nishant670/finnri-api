@@ -41,16 +41,28 @@ func Init() error {
 
 	environment := strings.TrimSpace(os.Getenv("SENTRY_ENVIRONMENT"))
 	if environment == "" {
+		// Railway names every deployment's environment, so staging failures
+		// can't pass for production ones when the variable is forgotten.
+		environment = strings.TrimSpace(os.Getenv("RAILWAY_ENVIRONMENT_NAME"))
+	}
+	if environment == "" {
 		environment = "production"
 	}
+	limiter := newReportLimiter()
 
 	if err := sentry.Init(sentry.ClientOptions{
 		Dsn:              dsn,
 		Environment:      environment,
+		Release:          strings.TrimSpace(os.Getenv("RAILWAY_GIT_COMMIT_SHA")),
 		EnableTracing:    false,
 		TracesSampleRate: 0,
 		SendDefaultPII:   false,
-		BeforeSend:       sanitizeEvent,
+		BeforeSend: func(event *sentry.Event, hint *sentry.EventHint) *sentry.Event {
+			if !limiter.allow(event, time.Now()) {
+				return nil
+			}
+			return sanitizeEvent(event, hint)
+		},
 		BeforeBreadcrumb: sanitizeBreadcrumb,
 	}); err != nil {
 		return err
