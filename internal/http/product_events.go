@@ -70,6 +70,10 @@ var productEventNames = []string{
 	"sms_texts_added",
 	"sms_draft_kept",
 	"sms_draft_ignored",
+	// B7 route A, reading bank texts on the phone. sms_auto_read's label is
+	// what happened to the switch (on, off, declined, denied, blocked, lost);
+	// sms_texts_added's label is "auto" for a read that drafted something.
+	"sms_auto_read",
 	"notification_permission",
 	"screen_opened",
 }
@@ -214,6 +218,12 @@ func validProductEventLabel(name, label string) bool {
 		return false
 	case "notification_permission":
 		return label == "granted" || label == "can_ask" || label == "blocked"
+	case "sms_auto_read":
+		switch label {
+		case "on", "off", "declined", "denied", "blocked", "lost":
+			return true
+		}
+		return false
 	default:
 		return label == "" || validProductEventToken(label, maxProductEventLabelSize)
 	}
