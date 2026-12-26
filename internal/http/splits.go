@@ -643,7 +643,13 @@ func resolveSplitGroupFriendForUser(
 		}
 		return &sameName[index], nil
 	}
-	return nil, nil
+
+	// 5. The home of a friend's EMI is made for one person. Whoever comes in
+	//    through its link is the friend the owner sent it to, whatever name the
+	//    owner saved them under. Without this, a "Tester" with no phone or email
+	//    saved joined as a stranger: the request never reached them, and the
+	//    owner could not put it right.
+	return emiGroupPayerAwaitingAccount(tx, owner.ID, group.ID)
 }
 
 func splitFriendHasHistoryOutsideGroup(tx *gorm.DB, friendID, groupID uint) (bool, error) {

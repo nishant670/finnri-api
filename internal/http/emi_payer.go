@@ -1102,6 +1102,31 @@ func splitGroupHoldsEMI(db *gorm.DB, groupID uint) (bool, error) {
 	return false, nil
 }
 
+// emiGroupPayerAwaitingAccount is the friend an EMI's group was made for, while
+// they are still being asked and no account stands behind them. Nil when there
+// is no such friend, or when they also share money with the owner outside this
+// group: a link can be passed on, and it must not open that.
+func emiGroupPayerAwaitingAccount(tx *gorm.DB, ownerID, groupID uint) (*models.SplitFriend, error) {
+	var friends []models.SplitFriend
+	if err := tx.Where("user_id = ? AND archived = ? AND linked_user_id IS NULL", ownerID, false).
+		Where("id IN (?)", tx.Model(&models.EMIPlanPayer{}).Select("friend_id").
+			Where("user_id = ? AND group_id = ? AND status = ? AND counterparty_user_id IS NULL",
+				ownerID, groupID, models.EMIPayerPending)).
+		Where("id IN (?)", tx.Model(&models.SplitGroupMember{}).Select("friend_id").
+			Where("group_id = ?", groupID)).
+		Order("id ASC").Limit(1).Find(&friends).Error; err != nil {
+		return nil, err
+	}
+	if len(friends) == 0 {
+		return nil, nil
+	}
+	outside, err := splitFriendHasHistoryOutsideGroup(tx, friends[0].ID, groupID)
+	if err != nil || outside {
+		return nil, err
+	}
+	return &friends[0], nil
+}
+
 // markSplitGroupsHoldingEMI sets HoldsEMI on each group, by the same rule as
 // splitGroupHoldsEMI, in two queries for the whole list.
 func markSplitGroupsHoldingEMI(db *gorm.DB, groups []models.SplitGroup) error {
