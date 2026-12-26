@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -236,12 +237,38 @@ func (s *Server) listCardEMIPlans(c *gin.Context) {
 
 	responses := make([]cardEMIPlanResponse, 0, len(plans))
 	for _, plan := range plans {
-		response, err := s.emiPlanResponse(plan)
+		response, err := s.emiPlanResponse(plan, false)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"}, "failed_list_emi_plans", err)
 			return
 		}
 		responses = append(responses, response)
+	}
+	c.JSON(http.StatusOK, responses)
+}
+
+// listEMIPlansWithPayer is every plan of the caller's that a friend is paying
+// back, across all their cards, newest first. The Splits tab reads this one
+// list instead of asking card by card.
+func (s *Server) listEMIPlansWithPayer(c *gin.Context) {
+	userID := c.MustGet("userID").(uint)
+	var plans []models.CardEMIPlan
+	err := database.DB.
+		Preload("Installments", func(db *gorm.DB) *gorm.DB { return db.Order("seq ASC") }).
+		Where("user_id = ? AND id IN (?)", userID,
+			database.DB.Model(&models.EMIPlanPayer{}).Select("plan_id").Where("user_id = ?", userID)).
+		Order("status ASC, purchased_on DESC, id DESC").
+		Find(&plans).Error
+	responses := make([]cardEMIPlanResponse, 0, len(plans))
+	for index := 0; err == nil && index < len(plans); index++ {
+		var response cardEMIPlanResponse
+		if response, err = s.emiPlanResponse(plans[index], false); err == nil {
+			responses = append(responses, response)
+		}
+	}
+	if err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"}, "failed_list_emi_plans", err)
+		return
 	}
 	c.JSON(http.StatusOK, responses)
 }
@@ -278,9 +305,39 @@ func (s *Server) forecloseCardEMIPlan(c *gin.Context) {
 		return
 	}
 
-	if err := forecloseEMIPlan(&plan); err != nil {
+	var input struct {
+		// What a friend paying this plan back does about the months still to
+		// come: "keep" or "ask_now". Left out by apps from before the choice.
+		FriendDues string `json:"friend_dues"`
+	}
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&input); err != nil && !errors.Is(err, io.EOF) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
+			return
+		}
+	}
+	switch input.FriendDues {
+	case "", emiForecloseKeepSchedule, emiForecloseAskForRest:
+	default:
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_foreclosure", "fields": gin.H{
+			"friend_dues": "must be keep or ask_now",
+		}})
+		return
+	}
+
+	now := time.Now()
+	payer, rest, err := forecloseEMIPlan(&plan, input.FriendDues, now)
+	if errors.Is(err, errEMIPlanNotActive) {
+		c.JSON(http.StatusConflict, gin.H{"error": errEMIPlanNotActive.Error()})
+		return
+	}
+	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_foreclose_emi_plan"}, "failed_foreclose_emi_plan", err)
 		return
+	}
+	if payer != nil && rest != nil {
+		notifyEMIPayerAskedForRest(database.DB, *payer, plan, *rest, now)
+		checkSplitGroupBalanceAlerts(database.DB, payer.GroupID)
 	}
 	s.respondWithEMIPlan(c, userID, plan.ID, http.StatusOK)
 }

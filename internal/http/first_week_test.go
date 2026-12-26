@@ -389,3 +389,114 @@ func TestFirstWeekEventsAreAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestPushesStopAtTenAtNight(t *testing.T) {
+	useSmokeDatabase(t)
+	cfg := firstWeekConfig()
+	user := newFirstWeekUser(t)
+	for _, hour := range []int{0, 9, 19, 22, 23} {
+		if sent, _ := runFirstWeekOnce(cfg, at(1, hour), ist); sent != 0 {
+			t.Fatalf("pushed at %d:30", hour)
+		}
+	}
+	// 8:30 and 9:30 pm are the window; the step was not used up outside it.
+	if sent, _ := runFirstWeekOnce(cfg, at(1, 21), ist); sent != 1 {
+		t.Fatal("no push at 9:30 pm")
+	}
+	if rows := firstWeekNotifications(t, user.ID); len(rows) != 1 {
+		t.Fatalf("notifications: %+v", rows)
+	}
+}
+
+func TestRentHospitalAndMiscAreNeverALeak(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	logExpense(t, user.ID, "Bills", "2026-12-01", "18000")
+	logExpense(t, user.ID, "Health", "2026-12-02", "9000")
+	logExpense(t, user.ID, "Misc", "2026-12-02", "2000")
+	facts, err := loadFirstWeekFacts(user, at(3, 20), ist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if facts.leak != nil {
+		t.Fatalf("called a leak: %+v", facts.leak)
+	}
+	// The biggest category that can be one is named, with its true share.
+	logExpense(t, user.ID, "Food & Drinks", "2026-12-03", "1000")
+	if facts, _ = loadFirstWeekFacts(user, at(3, 20), ist); facts.leak != nil {
+		t.Fatalf("3%% of the spending called a leak: %+v", facts.leak)
+	}
+	logExpense(t, user.ID, "Food & Drinks", "2026-12-03", "9000")
+	facts, err = loadFirstWeekFacts(user, at(3, 20), ist)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if facts.leak == nil || facts.leak.Text != "Food & Drinks is 26% of your spending" {
+		t.Fatalf("leak: %+v", facts.leak)
+	}
+}
+
+func TestNoRecapPushWhenNothingWasSpent(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	logIncome(t, user.ID, "2026-12-01", "50000")
+	runFirstWeekOnce(firstWeekConfig(), at(7, 20), ist)
+	if rows := firstWeekNotifications(t, user.ID); len(rows) != 0 {
+		t.Fatalf("a recap of ₹0 spent: %+v", rows)
+	}
+}
+
+func TestNoRecapCardForAnEmptyWeek(t *testing.T) {
+	useSmokeDatabase(t)
+	router := smokeRouter(t, func(_ *Server, cfg *config.Config) {
+		cfg.FirstWeekSince = time.Now().Add(-30 * 24 * time.Hour)
+	})
+	user, token := createPaidBillingTestUserSession(t)
+	database.DB.Model(&models.User{}).Where("id = ?", user.ID).Update("created_at", time.Now().Add(-6*24*time.Hour))
+	state := performJSONRequest[firstWeekResponse](t, router, http.MethodGet, "/v1/first-week?tz=Asia/Kolkata", token, nil, http.StatusOK)
+	if state.Step != "" || state.Recap != nil {
+		t.Fatalf("a recap card for a week with nothing logged: %+v", state)
+	}
+}
+
+func TestMonthlyRentIsNeverALeak(t *testing.T) {
+	useSmokeDatabase(t)
+	// Rent under its own category, and rent filed under another one.
+	for _, category := range []string{"Rent", "Home"} {
+		user := newFirstWeekUser(t)
+		for _, date := range []string{"2026-11-02", "2026-12-02"} {
+			entry := models.Entry{UserID: user.ID, Title: "Rent", Merchant: "Rent", Type: "expense", Amount: testMoney("18000"),
+				Currency: "INR", Mode: "UPI", Category: category, Date: date}
+			if err := database.DB.Create(&entry).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		logExpense(t, user.ID, "Food", "2026-12-01", "300")
+		logExpense(t, user.ID, "Food", "2026-12-02", "200")
+		facts, err := loadFirstWeekFacts(user, at(3, 20), ist)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if facts.leak != nil && facts.leak.Kind == firstWeekLeakSubscription {
+			t.Fatalf("rent filed under %s called a leak: %+v", category, facts.leak)
+		}
+	}
+}
+
+func TestDay7CountsTheEntriesBehindTheTotal(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	logExpense(t, user.ID, "Food", "2026-12-02", "300")
+	for range 5 {
+		entry := models.Entry{UserID: user.ID, Title: "Card", Type: "expense", Amount: testMoney("8000"),
+			Currency: "INR", Source: models.EntrySourceStatement, Mode: "Credit Card", Category: "Shopping", Date: "2026-12-03"}
+		if err := database.DB.Create(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	runFirstWeekOnce(firstWeekConfig(), at(7, 20), ist)
+	rows := firstWeekNotifications(t, user.ID)
+	if len(rows) != 1 || rows[0].Body != "₹40,300 spent across 6 entries. See your week." {
+		t.Fatalf("day 7 with an import: %+v", rows)
+	}
+}

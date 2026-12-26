@@ -300,7 +300,7 @@ func (s *Server) createSplitFriend(c *gin.Context) {
 }
 
 func (s *Server) getSplitGroupInvite(c *gin.Context) {
-	invite, group, owner, ok := loadActiveSplitGroupInvite(c)
+	invite, group, owner, ok := loadActiveSplitGroupInvite(c, c.MustGet("userID").(uint))
 	if !ok {
 		return
 	}
@@ -327,7 +327,7 @@ func (s *Server) getSplitGroupInvite(c *gin.Context) {
 }
 
 func (s *Server) previewSplitGroupInvite(c *gin.Context) {
-	invite, group, owner, ok := loadActiveSplitGroupInvite(c)
+	invite, group, owner, ok := loadActiveSplitGroupInvite(c, 0)
 	if !ok {
 		return
 	}
@@ -352,7 +352,7 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_json"})
 		return
 	}
-	_, group, owner, ok := loadActiveSplitGroupInvite(c)
+	_, group, owner, ok := loadActiveSplitGroupInvite(c, userID)
 	if !ok {
 		return
 	}
@@ -509,7 +509,7 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	// sitting unread afterwards.
 	_ = database.DB.Model(&models.Notification{}).
 		Where("user_id = ? AND type = ? AND read_at IS NULL", userID, "split.group_invite.received").
-		Where("action_url = ?", fmt.Sprintf("/invite/split/%s", strings.TrimSpace(c.Param("token")))).
+		Where("action_url IN ?", splitGroupInvitePaths(database.DB, group.ID)).
 		Update("read_at", time.Now()).Error
 
 	// Joining the group of an EMI the owner put them on: now that they have an
@@ -643,7 +643,13 @@ func resolveSplitGroupFriendForUser(
 		}
 		return &sameName[index], nil
 	}
-	return nil, nil
+
+	// 5. The home of a friend's EMI is made for one person. Whoever comes in
+	//    through its link is the friend the owner sent it to, whatever name the
+	//    owner saved them under. Without this, a "Tester" with no phone or email
+	//    saved joined as a stranger: the request never reached them, and the
+	//    owner could not put it right.
+	return emiGroupPayerAwaitingAccount(tx, owner.ID, group.ID)
 }
 
 func splitFriendHasHistoryOutsideGroup(tx *gorm.DB, friendID, groupID uint) (bool, error) {
@@ -809,7 +815,11 @@ func endRemovedSplitGroupAccess(tx *gorm.DB, groupID uint, friendIDs []uint) ([]
 		Delete(&models.SplitGroupMemberLink{}).Error
 }
 
-func loadActiveSplitGroupInvite(c *gin.Context) (models.SplitGroupInvite, models.SplitGroup, models.User, bool) {
+// loadActiveSplitGroupInvite reads the invite in the path and answers the
+// request itself when the link cannot be used. userID is the signed-in caller,
+// or 0 on the public preview; it decides how strictly the expiry is read (see
+// split_invite_expiry.go).
+func loadActiveSplitGroupInvite(c *gin.Context, userID uint) (models.SplitGroupInvite, models.SplitGroup, models.User, bool) {
 	token := strings.TrimSpace(c.Param("token"))
 	if token == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_invite_token"})
@@ -821,8 +831,13 @@ func loadActiveSplitGroupInvite(c *gin.Context) (models.SplitGroupInvite, models
 		c.JSON(http.StatusNotFound, gin.H{"error": "split_group_invite_not_found"})
 		return models.SplitGroupInvite{}, models.SplitGroup{}, models.User{}, false
 	}
-	if invite.ExpiresAt != nil && invite.ExpiresAt.Before(time.Now()) {
-		c.JSON(http.StatusGone, gin.H{"error": "split_group_invite_expired"})
+	deadline := time.Now()
+	if userID != 0 {
+		deadline = deadline.Add(-splitInviteJoinGrace)
+	}
+	expired := splitGroupInviteExpired(invite, deadline)
+	if expired && userID == 0 {
+		respondSplitGroupInviteExpired(c)
 		return models.SplitGroupInvite{}, models.SplitGroup{}, models.User{}, false
 	}
 
@@ -832,6 +847,17 @@ func loadActiveSplitGroupInvite(c *gin.Context) (models.SplitGroupInvite, models
 		First(&group).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "split_group_not_found"})
 		return models.SplitGroupInvite{}, models.SplitGroup{}, models.User{}, false
+	}
+	if expired {
+		included, err := splitGroupIncludesUser(database.DB, group, userID)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_load_split_group_invite"}, "failed_load_split_group_invite", err)
+			return models.SplitGroupInvite{}, models.SplitGroup{}, models.User{}, false
+		}
+		if !included {
+			respondSplitGroupInviteExpired(c)
+			return models.SplitGroupInvite{}, models.SplitGroup{}, models.User{}, false
+		}
 	}
 
 	var owner models.User
@@ -863,7 +889,7 @@ func (s *Server) createSplitGroupInvite(c *gin.Context) {
 		return
 	}
 
-	invite, err := getOrCreateActiveSplitGroupInvite(database.DB, userID, group.ID)
+	invite, err := shareableSplitGroupInvite(database.DB, userID, group.ID, time.Now())
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_invite"}, "failed_create_split_group_invite", err)
 		return
@@ -957,7 +983,7 @@ func (s *Server) createSplitGroupDirectInvite(c *gin.Context) {
 		invitedUserID = &invitedUser.ID
 	}
 
-	invite, err := getOrCreateActiveSplitGroupInvite(database.DB, userID, group.ID)
+	invite, err := shareableSplitGroupInvite(database.DB, userID, group.ID, time.Now())
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_create_split_group_invite"}, "failed_create_split_group_invite", err)
 		return
@@ -971,7 +997,7 @@ func (s *Server) createSplitGroupDirectInvite(c *gin.Context) {
 
 	url := splitInviteURL(webBaseURL, invite.Token)
 	deepLink := splitInviteDeepLink(invite.Token)
-	message := fmt.Sprintf("%s invited you to join %s on Finnri to track shared expenses: %s", displayNameForUser(owner), group.Name, url)
+	message := splitInviteMessage(owner, group, url)
 	notificationSent := false
 	if matchedUser {
 		if err := createNotification(
@@ -979,7 +1005,7 @@ func (s *Server) createSplitGroupDirectInvite(c *gin.Context) {
 			"split.group_invite.received",
 			fmt.Sprintf("Join %s on Finnri", group.Name),
 			fmt.Sprintf("%s invited you to a split group.", displayNameForUser(owner)),
-			fmt.Sprintf("/invite/split/%s", invite.Token),
+			splitInvitePath(invite.Token),
 		); err == nil {
 			notificationSent = true
 		}
@@ -1037,7 +1063,7 @@ func (s *Server) listPendingSplitGroupInvites(c *gin.Context) {
 		if invite.Invite.ID == 0 || invite.Invite.Status != "active" || invite.Invite.Token == "" {
 			continue
 		}
-		if invite.Invite.ExpiresAt != nil && invite.Invite.ExpiresAt.Before(time.Now()) {
+		if splitGroupInviteExpired(invite.Invite, time.Now()) {
 			continue
 		}
 		// Two invites for the same group (email and phone) are one question.
@@ -1098,6 +1124,18 @@ func (s *Server) listSplitGroupDirectInvites(c *gin.Context) {
 	}
 
 	responses := make([]splitGroupDirectInviteResponse, 0, len(invites))
+	if len(invites) > 0 {
+		// The app's share button on these rows sends the link it is given here,
+		// so it has to be one that will last.
+		link, err := shareableSplitGroupInvite(database.DB, userID, group.ID, time.Now())
+		if err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_split_group_invites"}, "failed_list_split_group_invites", err)
+			return
+		}
+		for index := range invites {
+			invites[index].Invite = link
+		}
+	}
 	for _, invite := range invites {
 		responses = append(responses, splitGroupDirectInviteToResponse(invite, group, owner, s.webBaseURL()))
 	}
@@ -4771,7 +4809,7 @@ func inviteSplitGroupMembers(
 		}
 
 		if !inviteLoaded {
-			loaded, inviteErr := getOrCreateActiveSplitGroupInvite(db, owner.ID, group.ID)
+			loaded, inviteErr := shareableSplitGroupInvite(db, owner.ID, group.ID, time.Now())
 			if inviteErr != nil {
 				results = append(results, result)
 				continue
@@ -4811,7 +4849,7 @@ func inviteSplitGroupMembers(
 				"split.group_invite.received",
 				fmt.Sprintf("Join %s on Finnri", group.Name),
 				fmt.Sprintf("%s added you to a split group.", displayNameForUser(owner)),
-				fmt.Sprintf("/invite/split/%s", invite.Token),
+				splitInvitePath(invite.Token),
 			); err == nil {
 				result.Status = models.SplitMemberInviteNotified
 			}
@@ -4857,35 +4895,6 @@ func generateSplitInviteToken() (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(bytes), nil
-}
-
-func getOrCreateActiveSplitGroupInvite(db *gorm.DB, userID, groupID uint) (models.SplitGroupInvite, error) {
-	var invite models.SplitGroupInvite
-	err := db.
-		Where("user_id = ? AND group_id = ? AND status = ?", userID, groupID, "active").
-		Order("created_at desc").
-		First(&invite).Error
-	if err != nil && err != gorm.ErrRecordNotFound {
-		return models.SplitGroupInvite{}, err
-	}
-	if err == nil {
-		return invite, nil
-	}
-
-	token, tokenErr := generateSplitInviteToken()
-	if tokenErr != nil {
-		return models.SplitGroupInvite{}, tokenErr
-	}
-	invite = models.SplitGroupInvite{
-		UserID:  userID,
-		GroupID: groupID,
-		Token:   token,
-		Status:  "active",
-	}
-	if err := db.Create(&invite).Error; err != nil {
-		return models.SplitGroupInvite{}, err
-	}
-	return invite, nil
 }
 
 func getOrCreateSplitGroupDirectInvite(db *gorm.DB, userID, groupID, inviteID uint, targetEmail, targetPhone string, invitedUserID *uint) (models.SplitGroupDirectInvite, error) {
@@ -4940,7 +4949,7 @@ func splitGroupDirectInviteToResponse(invite models.SplitGroupDirectInvite, grou
 	if token != "" {
 		url = splitInviteURL(webBaseURL, token)
 		deepLink = splitInviteDeepLink(token)
-		message = fmt.Sprintf("%s invited you to join %s on Finnri to track shared expenses: %s", displayNameForUser(owner), group.Name, url)
+		message = splitInviteMessage(owner, group, url)
 	}
 	return splitGroupDirectInviteResponse{
 		ID:          invite.ID,

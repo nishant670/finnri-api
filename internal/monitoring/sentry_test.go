@@ -1,6 +1,7 @@
 package monitoring
 
 import (
+	"log/slog"
 	"testing"
 
 	"github.com/getsentry/sentry-go"
@@ -62,5 +63,17 @@ func TestSanitizeEventRemovesFinanceAndIdentityData(t *testing.T) {
 	}
 	if got.Breadcrumbs[1].Data["email"] != "[redacted]" || got.Breadcrumbs[1].Data["screen"] != "home" {
 		t.Fatal("breadcrumb redaction failed")
+	}
+}
+
+func TestFailureReportsLeaveOutTheAccount(t *testing.T) {
+	event := failureEvent("save_failed", "*errors.errorString", []slog.Attr{
+		slog.Uint64("user_id", 42), slog.String("request_id", "abc"), slog.String("route", "/v1/entries"),
+	})
+	if _, ok := event.Extra["user_id"]; ok {
+		t.Fatal("a crash report names the account")
+	}
+	if event.Extra["request_id"] != "abc" {
+		t.Fatalf("the report lost its request id: %+v", event.Extra)
 	}
 }

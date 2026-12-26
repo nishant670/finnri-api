@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"finnri/internal/database"
 	"finnri/internal/models"
@@ -350,7 +351,7 @@ func TestForeclosureReleasesRemainingPrincipal(t *testing.T) {
 	if _, err := syncCardEMIInstallments(user.ID, mustDate(t, "2026-08-10")); err != nil {
 		t.Fatal(err)
 	}
-	if err := forecloseEMIPlan(&plan); err != nil {
+	if _, _, err := forecloseEMIPlan(&plan, "", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 

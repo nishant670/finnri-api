@@ -77,13 +77,20 @@ var EMIPayerStatuses = []string{
 // before the pay-by date has something to hang on. SplitBillID is nil until the
 // card bills the instalment: only then is the amount money the friend owes.
 type EMIPayerDue struct {
-	ID            uint   `gorm:"primaryKey" json:"id"`
-	PayerID       uint   `gorm:"index;not null" json:"payer_id"`
-	InstallmentID uint   `gorm:"uniqueIndex:idx_emi_payer_dues_installment;not null" json:"installment_id"`
-	Seq           int    `gorm:"not null" json:"seq"`
-	PayBy         string `gorm:"type:date;not null" json:"pay_by"`
-	Amount        Money  `gorm:"type:numeric(19,2);not null" json:"amount"`
-	SplitBillID   *uint  `gorm:"index" json:"split_bill_id,omitempty"`
+	ID      uint `gorm:"primaryKey" json:"id"`
+	PayerID uint `gorm:"index;not null" json:"payer_id"`
+	// Nil once the card no longer bills this month: the owner closed the plan
+	// early and the friend still pays (see forecloseEMIPlan).
+	InstallmentID *uint `gorm:"uniqueIndex:idx_emi_payer_dues_installment" json:"installment_id,omitempty"`
+	Seq           int   `gorm:"not null" json:"seq"`
+	// The last month this amount covers, when it covers more than one: the
+	// rest of the EMI asked for at once.
+	LastSeq *int `json:"last_seq,omitempty"`
+	// The day a month with no instalment becomes money owed.
+	BillOn      *string `gorm:"type:date" json:"bill_on,omitempty"`
+	PayBy       string  `gorm:"type:date;not null" json:"pay_by"`
+	Amount      Money   `gorm:"type:numeric(19,2);not null" json:"amount"`
+	SplitBillID *uint   `gorm:"index" json:"split_bill_id,omitempty"`
 	// When the owner last sent their own nudge (WhatsApp or share sheet).
 	NudgedAt  *time.Time `json:"nudged_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
@@ -95,6 +102,10 @@ func (EMIPayerDue) TableName() string { return "emi_payer_dues" }
 // See CalendarDay: a DATE column comes back as an RFC3339 timestamp.
 func (due *EMIPayerDue) AfterFind(_ *gorm.DB) error {
 	due.PayBy = CalendarDay(due.PayBy)
+	if due.BillOn != nil {
+		day := CalendarDay(*due.BillOn)
+		due.BillOn = &day
+	}
 	return nil
 }
 

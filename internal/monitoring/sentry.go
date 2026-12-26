@@ -41,16 +41,28 @@ func Init() error {
 
 	environment := strings.TrimSpace(os.Getenv("SENTRY_ENVIRONMENT"))
 	if environment == "" {
+		// Railway names every deployment's environment, so staging failures
+		// can't pass for production ones when the variable is forgotten.
+		environment = strings.TrimSpace(os.Getenv("RAILWAY_ENVIRONMENT_NAME"))
+	}
+	if environment == "" {
 		environment = "production"
 	}
+	limiter := newReportLimiter()
 
 	if err := sentry.Init(sentry.ClientOptions{
 		Dsn:              dsn,
 		Environment:      environment,
+		Release:          strings.TrimSpace(os.Getenv("RAILWAY_GIT_COMMIT_SHA")),
 		EnableTracing:    false,
 		TracesSampleRate: 0,
 		SendDefaultPII:   false,
-		BeforeSend:       sanitizeEvent,
+		BeforeSend: func(event *sentry.Event, hint *sentry.EventHint) *sentry.Event {
+			if !limiter.allow(event, time.Now()) {
+				return nil
+			}
+			return sanitizeEvent(event, hint)
+		},
 		BeforeBreadcrumb: sanitizeBreadcrumb,
 	}); err != nil {
 		return err
@@ -79,6 +91,10 @@ func Flush(timeout time.Duration) bool {
 }
 
 func captureFailure(operation, kind string, fields []slog.Attr) {
+	sentry.CaptureEvent(failureEvent(operation, kind, fields))
+}
+
+func failureEvent(operation, kind string, fields []slog.Attr) *sentry.Event {
 	event := sentry.NewEvent()
 	event.Level = sentry.LevelError
 	event.Exception = []sentry.Exception{{
@@ -88,12 +104,17 @@ func captureFailure(operation, kind string, fields []slog.Attr) {
 	}}
 	event.Fingerprint = []string{operation, kind}
 	for _, field := range fields {
+		// The privacy page says a report is not tied to an account. The server
+		// log keeps the id, and request_id leads from one to the other.
+		if field.Key == "user_id" {
+			continue
+		}
 		event.Extra[field.Key] = field.Value.Any()
 		if field.Key == "route" || field.Key == "source" {
 			event.Fingerprint = append(event.Fingerprint, field.Value.String())
 		}
 	}
-	sentry.CaptureEvent(event)
+	return event
 }
 
 func sanitizeEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {

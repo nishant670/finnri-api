@@ -123,6 +123,7 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 		if err != nil {
 			return err
 		}
+		var kept []models.EMIPayerDue
 		if existing != nil && existing.FriendID != friend.ID {
 			// One payer per plan. Somebody new can take over only while the
 			// last one has nothing on record; after that the months they were
@@ -133,6 +134,10 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 			}
 			if hasHistory {
 				return errEMIPayerHasHistory
+			}
+			if err := tx.Where("payer_id = ? AND bill_on IS NOT NULL", existing.ID).
+				Order("seq ASC").Find(&kept).Error; err != nil {
+				return err
 			}
 			if err := discardEMIPayer(tx, *existing); err != nil {
 				return err
@@ -152,6 +157,14 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 			}
 			if err := tx.Create(&payer).Error; err != nil {
 				return err
+			}
+			// The months the card no longer bills move to the new friend; the
+			// sync below puts them on this friend's terms.
+			for _, due := range kept {
+				moved := models.EMIPayerDue{PayerID: payer.ID, Seq: due.Seq, BillOn: due.BillOn, PayBy: due.PayBy, Amount: due.Amount}
+				if err := tx.Create(&moved).Error; err != nil {
+					return err
+				}
 			}
 			created = true
 		} else {
@@ -298,11 +311,18 @@ func createEMIPayerGroup(tx *gorm.DB, plan models.CardEMIPlan, friendID uint) (u
 }
 
 // emiPayerHasHistory says whether anything has happened between the owner and
-// this payer that removing the row would lose: a month billed, or a payment.
+// this payer that removing the row would lose: a month billed, a month kept for
+// them after the card plan was closed, or a payment.
 func emiPayerHasHistory(tx *gorm.DB, payer models.EMIPlanPayer) (bool, error) {
+	history := tx.Model(&models.EMIPayerDue{}).Where("payer_id = ?", payer.ID)
+	if emiPayerBuildsDues(payer.Status) {
+		history = history.Where("split_bill_id IS NOT NULL OR bill_on IS NOT NULL")
+	} else {
+		// Kept months outlast a "not mine", and go to whoever is asked next.
+		history = history.Where("split_bill_id IS NOT NULL")
+	}
 	var billed int64
-	if err := tx.Model(&models.EMIPayerDue{}).
-		Where("payer_id = ? AND split_bill_id IS NOT NULL", payer.ID).
+	if err := history.
 		Count(&billed).Error; err != nil {
 		return false, err
 	}
@@ -387,7 +407,7 @@ func reachEMIPayer(db *gorm.DB, payer *models.EMIPlanPayer, now time.Time, ensur
 		if !ensureInvite {
 			return nil
 		}
-		invite, err := getOrCreateActiveSplitGroupInvite(db, payer.UserID, payer.GroupID)
+		invite, err := shareableSplitGroupInvite(db, payer.UserID, payer.GroupID, now)
 		if err != nil {
 			return err
 		}
@@ -432,7 +452,7 @@ func (s *Server) respondWithEMIPlan(c *gin.Context, userID, planID uint, status 
 		c.JSON(http.StatusNotFound, gin.H{"error": "emi plan not found"})
 		return
 	}
-	response, err := s.emiPlanResponse(plan)
+	response, err := s.emiPlanResponse(plan, true)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"}, "emi_payer_lookup_failed", err)
 		return
@@ -441,7 +461,7 @@ func (s *Server) respondWithEMIPlan(c *gin.Context, userID, planID uint, status 
 }
 
 // emiPlanResponse is a plan with its progress and, when it has one, its payer.
-func (s *Server) emiPlanResponse(plan models.CardEMIPlan) (cardEMIPlanResponse, error) {
+func (s *Server) emiPlanResponse(plan models.CardEMIPlan, renewInvite bool) (cardEMIPlanResponse, error) {
 	response := cardEMIPlanResponse{
 		CardEMIPlan: plan,
 		Progress:    summariseEMIPlan(plan.Installments),
@@ -450,7 +470,7 @@ func (s *Server) emiPlanResponse(plan models.CardEMIPlan) (cardEMIPlanResponse, 
 	if err != nil || payer == nil {
 		return response, err
 	}
-	view, err := buildEMIPayerView(database.DB, plan, *payer, s.webBaseURL(), time.Now())
+	view, err := buildEMIPayerView(database.DB, plan, *payer, s.webBaseURL(), renewInvite, time.Now())
 	if err != nil {
 		return response, err
 	}
@@ -527,7 +547,7 @@ func readEMIDuePayment(c *gin.Context, due models.EMIPayerDue, plan models.CardE
 	}
 	notes := strings.TrimSpace(input.Notes)
 	if notes == "" {
-		notes = fmt.Sprintf("%s · %s", emiDueLabel(due.Seq, plan.TenureMonths), strings.TrimSpace(plan.Title))
+		notes = fmt.Sprintf("%s · %s", emiDueLabelFor(due, plan.TenureMonths), strings.TrimSpace(plan.Title))
 	}
 	return emiDuePayment{amount: input.Amount, mode: mode, date: date, notes: notes, key: key}, true
 }
@@ -610,7 +630,11 @@ func recordEMISettlement(recorderID, friendID uint, payer models.EMIPlanPayer, d
 		if err := tx.Select("status").First(&current, payer.ID).Error; err != nil {
 			return err
 		}
-		if current.Status == models.EMIPayerAccepted {
+		// A friend who was removed after accepting can still say they paid what
+		// they already owe. That too is for the owner to confirm: their own
+		// word alone never closes a month.
+		if current.Status == models.EMIPayerAccepted ||
+			(current.Status == models.EMIPayerEnded && recorderID != payer.UserID) {
 			counterpartyID, err := splitSettlementCounterparty(tx, recorderID, friendID)
 			if err != nil {
 				return err
@@ -725,7 +749,7 @@ func (s *Server) markEMIPayerDueReceived(c *gin.Context) {
 		respondEMISettlementError(c, err)
 		return
 	}
-	response, err := s.emiPlanResponse(plan)
+	response, err := s.emiPlanResponse(plan, true)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_payer_lookup_failed"}, "emi_payer_lookup_failed", err)
 		return
@@ -791,12 +815,24 @@ func respondWithEMIRequest(c *gin.Context, payerID, viewerID uint, status int) {
 
 // listEMIRequests is the EMIs the caller pays somebody back for: the ones
 // waiting on their answer, and the ones they have accepted.
+//
+// With ?include=owed it also has the ones that stopped or ended while money
+// was still owed on them. That is asked for rather than always sent because
+// apps before 1.11 send a settle-up to any EMI on this list, and have no way
+// to pay one that ended. Only for somebody who had said yes (RespondedAt): an
+// EMI they never agreed to is not theirs to be shown as owing.
 func (s *Server) listEMIRequests(c *gin.Context) {
 	userID := c.MustGet("userID").(uint)
+	live := []string{models.EMIPayerPending, models.EMIPayerAccepted}
+	query := database.DB.Where("counterparty_user_id = ?", userID)
+	if c.Query("include") == "owed" {
+		query = query.Where("status IN ? OR (status IN ? AND responded_at IS NOT NULL AND group_id IN (?))", live,
+			[]string{models.EMIPayerStopped, models.EMIPayerEnded}, emiGroupsJoinedBy(userID))
+	} else {
+		query = query.Where("status IN ?", live)
+	}
 	var payers []models.EMIPlanPayer
-	if err := database.DB.
-		Where("counterparty_user_id = ? AND status IN ?", userID,
-			[]string{models.EMIPayerPending, models.EMIPayerAccepted}).
+	if err := query.
 		Order("created_at DESC").
 		Find(&payers).Error; err != nil {
 		fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_requests"}, "failed_list_emi_requests", err)
@@ -810,9 +846,19 @@ func (s *Server) listEMIRequests(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_requests"}, "failed_list_emi_requests", err)
 			return
 		}
+		if !emiPayerBuildsDues(payer.Status) && view.OwedAmount+view.PendingAmount <= 0 {
+			continue // Over, and settled.
+		}
 		requests = append(requests, view)
 	}
 	c.JSON(http.StatusOK, gin.H{"requests": requests})
+}
+
+// emiGroupsJoinedBy is the groups somebody has ever been a member of, which
+// accepting an EMI makes them. RespondedAt alone does not say they accepted:
+// before 1.11 it was left on a "not mine" the owner then removed.
+func emiGroupsJoinedBy(userID uint) *gorm.DB {
+	return database.DB.Model(&models.SplitGroupUserMember{}).Select("group_id").Where("user_id = ?", userID)
 }
 
 // getEMIRequest is one of them. Opening it is half of what "seen" means, so
@@ -990,7 +1036,18 @@ func (s *Server) markEMIPayerDuePaid(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "emi_payer_due_not_found"})
 		return
 	}
-	if payer.Status != models.EMIPayerAccepted {
+	// Removed by the owner after saying yes, they are still in the group and may
+	// still owe months already billed. Somebody who left the group is not.
+	removedOwing := false
+	if payer.Status == models.EMIPayerEnded && payer.RespondedAt != nil {
+		var joined int64
+		if err := emiGroupsJoinedBy(userID).Where("group_id = ?", payer.GroupID).Count(&joined).Error; err != nil {
+			fail(c, http.StatusInternalServerError, gin.H{"error": "emi_request_lookup_failed"}, "emi_request_lookup_failed", err)
+			return
+		}
+		removedOwing = joined > 0
+	}
+	if payer.Status != models.EMIPayerAccepted && !removedOwing {
 		c.JSON(http.StatusConflict, gin.H{"error": "emi_request_not_accepted", "status": payer.Status})
 		return
 	}

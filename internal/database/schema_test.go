@@ -165,6 +165,10 @@ func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
 		"CHECK (stage IN ('due_soon', 'due', 'overdue_1', 'overdue_2', 'overdue_3', 'overdue_4', 'overdue_5', 'nudge_suggested'))",
 		"idx_emi_plan_payers_plan",
 		"idx_emi_payer_dues_installment",
+		// A month that outlives its instalment (0106).
+		"ALTER TABLE emi_payer_dues ALTER COLUMN installment_id DROP NOT NULL",
+		"ALTER TABLE emi_payer_dues ADD COLUMN IF NOT EXISTS bill_on DATE",
+		"ALTER TABLE emi_payer_dues ADD COLUMN IF NOT EXISTS last_seq INTEGER",
 		"ON emi_payer_reminders (due_id, stage)",
 		"REFERENCES emi_payer_dues(id) ON DELETE CASCADE",
 		"REFERENCES notifications(id) ON DELETE SET NULL",
@@ -280,5 +284,14 @@ func TestUploadLookupIndexesAreBuiltOneStatementAtATime(t *testing.T) {
 		if strings.Contains(statement, "gin_trgm_ops") {
 			t.Errorf("a trigram index runs whether or not the extension exists:\n%s", statement)
 		}
+	}
+}
+
+// Migration 0105: a split invite link from before links expired gets 72 hours
+// from the deploy, and one that already has an expiry is never moved.
+func TestRuntimeSchemaExpiresOlderSplitInviteLinks(t *testing.T) {
+	joined := strings.Join(strings.Fields(strings.Join(runtimeSchemaStatements(), "\n")), " ")
+	if want := "UPDATE split_group_invites SET expires_at = NOW() + INTERVAL '72 hours' WHERE expires_at IS NULL"; !strings.Contains(joined, want) {
+		t.Fatalf("runtime schema must contain %q", want)
 	}
 }

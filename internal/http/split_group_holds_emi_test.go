@@ -58,8 +58,9 @@ func TestSplitGroupsListSaysWhichHoldAnEMI(t *testing.T) {
 	var dues int64
 	database.DB.Model(&models.EMIPayerDue{}).Where("payer_id = ?", created.Payer.ID).Count(&dues)
 	if dues == 0 {
+		noInstallment := uint(987654)
 		if err := database.DB.Create(&models.EMIPayerDue{
-			PayerID: created.Payer.ID, InstallmentID: 987654, Seq: 1, PayBy: "2026-08-05", Amount: 50000,
+			PayerID: created.Payer.ID, InstallmentID: &noInstallment, Seq: 1, PayBy: "2026-08-05", Amount: 50000,
 		}).Error; err != nil {
 			t.Fatal(err)
 		}

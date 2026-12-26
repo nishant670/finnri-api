@@ -124,8 +124,24 @@ func syncEMIPayerDues(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlan
 		}
 	}
 	for _, due := range existing {
-		dueByInstallment[due.InstallmentID] = due
+		if due.InstallmentID != nil {
+			dueByInstallment[*due.InstallmentID] = due
+		}
 		consider(due.Seq)
+	}
+	// Months that outlived their instalment (the card plan was closed early)
+	// follow new terms like any other month not yet owed.
+	for _, due := range existing {
+		if due.InstallmentID != nil || due.SplitBillID != nil || due.BillOn == nil {
+			continue
+		}
+		if err := tx.Model(&models.EMIPayerDue{}).Where("id = ?", due.ID).
+			Updates(map[string]any{
+				"amount": emiDueAmount(payer, due.Seq, firstSeq),
+				"pay_by": emiPayByDate(*due.BillOn, payer.PayByDay),
+			}).Error; err != nil {
+			return err
+		}
 	}
 
 	installments := append([]models.CardEMIInstallment(nil), plan.Installments...)
@@ -178,8 +194,9 @@ func syncEMIPayerDues(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlan
 			continue
 		}
 
+		installmentID := installment.ID
 		due = models.EMIPayerDue{
-			PayerID: payer.ID, InstallmentID: installment.ID, Seq: installment.Seq,
+			PayerID: payer.ID, InstallmentID: &installmentID, Seq: installment.Seq,
 			PayBy: payBy, Amount: amount,
 		}
 		if err := tx.Create(&due).Error; err != nil {
@@ -200,7 +217,7 @@ func syncEMIPayerDues(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlan
 // owner's own spending. The entry also leaves any event it was filed under,
 // because an event's total is the owner's spending on that occasion.
 func chargeBilledEMIInstallment(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, due *models.EMIPayerDue, installment models.CardEMIInstallment) error {
-	if err := attachEMIPayerBill(tx, plan, payer, due, installment); err != nil {
+	if err := attachEMIPayerBill(tx, plan, payer, due, installment.DueDate); err != nil {
 		return err
 	}
 	if installment.EntryID == nil {
@@ -235,7 +252,7 @@ func billEMIPayerDue(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanP
 			firstSeq = installment.Seq
 		}
 		due = models.EMIPayerDue{
-			PayerID: payer.ID, InstallmentID: installment.ID, Seq: installment.Seq,
+			PayerID: payer.ID, InstallmentID: &installment.ID, Seq: installment.Seq,
 			PayBy:  emiPayByDate(installment.DueDate, payer.PayByDay),
 			Amount: emiDueAmount(payer, installment.Seq, firstSeq),
 		}
@@ -246,11 +263,12 @@ func billEMIPayerDue(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanP
 	if due.SplitBillID != nil {
 		return nil
 	}
-	return attachEMIPayerBill(tx, plan, payer, &due, installment)
+	return attachEMIPayerBill(tx, plan, payer, &due, installment.DueDate)
 }
 
-// attachEMIPayerBill writes the split bill for one due and links it.
-func attachEMIPayerBill(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, due *models.EMIPayerDue, installment models.CardEMIInstallment) error {
+// attachEMIPayerBill writes the split bill for one due, dated the day it
+// became owed, and links it.
+func attachEMIPayerBill(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, due *models.EMIPayerDue, date string) error {
 	groupID := payer.GroupID
 	bill := models.SplitBill{
 		UserID:      plan.UserID,
@@ -258,8 +276,8 @@ func attachEMIPayerBill(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPl
 		Title:       plan.Title,
 		TotalAmount: due.Amount,
 		Currency:    normalizedSplitCurrency(plan.Currency),
-		Date:        dateOnly(installment.DueDate),
-		Notes:       emiDueLabel(due.Seq, plan.TenureMonths),
+		Date:        dateOnly(date),
+		Notes:       emiDueLabelFor(*due, plan.TenureMonths),
 		Category:    emiEntryCategory(plan.Category),
 		Merchant:    plan.Merchant,
 		Tag:         emiInstallmentTag,
@@ -287,6 +305,15 @@ func emiDueLabel(seq, tenure int) string {
 	return "EMI " + strconv.Itoa(seq) + " of " + strconv.Itoa(tenure)
 }
 
+// emiDueLabelFor names a due: "EMI 2 of 6", or "EMI 3 to 6 of 6" for the rest
+// of the plan asked for at once.
+func emiDueLabelFor(due models.EMIPayerDue, tenure int) string {
+	if due.LastSeq != nil && *due.LastSeq > due.Seq {
+		return fmt.Sprintf("EMI %d to %d of %d", due.Seq, *due.LastSeq, tenure)
+	}
+	return emiDueLabel(due.Seq, tenure)
+}
+
 // deleteEMIPayerDues removes dues and, first, the reminders that hang off
 // them. Child rows go first in code: the schema cascades, but nothing here
 // leans on that. Whatever those reminders were still asking — the friend's
@@ -305,16 +332,135 @@ func deleteEMIPayerDues(tx *gorm.DB, dueIDs []uint) error {
 	return tx.Where("id IN ?", dueIDs).Delete(&models.EMIPayerDue{}).Error
 }
 
-// deleteUnbilledEMIPayerDues drops the months that never became a bill, for
-// one payer or — with instalment ids — for the instalments about to go.
+// deleteUnbilledEMIPayerDues drops the months that never became a bill, for a
+// payer who declined, left or was removed.
+//
+// Months kept after the card plan was closed stay, out of sight (see
+// buildEMIDueViews) and with their reminders cleared: their instalments are
+// gone, so nothing could write them again if the friend is asked once more
+// after a mistaken "not mine".
 func deleteUnbilledEMIPayerDues(tx *gorm.DB, payerID uint) error {
-	var dueIDs []uint
-	if err := tx.Model(&models.EMIPayerDue{}).
-		Where("payer_id = ? AND split_bill_id IS NULL", payerID).
-		Pluck("id", &dueIDs).Error; err != nil {
+	var dues []models.EMIPayerDue
+	if err := tx.Where("payer_id = ? AND split_bill_id IS NULL", payerID).Find(&dues).Error; err != nil {
 		return err
 	}
-	return deleteEMIPayerDues(tx, dueIDs)
+	var gone, kept []uint
+	for _, due := range dues {
+		if due.BillOn != nil {
+			kept = append(kept, due.ID)
+		} else {
+			gone = append(gone, due.ID)
+		}
+	}
+	if len(kept) > 0 {
+		if err := tx.Where("due_id IN ?", kept).Delete(&models.EMIPayerReminder{}).Error; err != nil {
+			return err
+		}
+	}
+	return deleteEMIPayerDues(tx, gone)
+}
+
+// What becomes of a friend's months when the owner closes the card plan early
+// (decision D6: the owner is asked each time, "keep" being the default).
+const (
+	// The friend pays month by month as before.
+	emiForecloseKeepSchedule = "keep"
+	// The months still to come become one amount, owed now.
+	emiForecloseAskForRest = "ask_now"
+)
+
+// emiRestPayByDays is how long a friend asked for the rest at once has to pay.
+const emiRestPayByDays = 7
+
+// keepEMIPayerDuesWithoutInstallments lets the friend's months outlive the
+// instalments they hang on. Amounts and pay-by dates stay exactly as they
+// were; each month becomes owed on the day its instalment would have billed
+// (see billKeptEMIPayerDues).
+func keepEMIPayerDuesWithoutInstallments(tx *gorm.DB, installments []models.CardEMIInstallment) error {
+	for _, installment := range installments {
+		if err := tx.Model(&models.EMIPayerDue{}).
+			Where("installment_id = ? AND split_bill_id IS NULL", installment.ID).
+			Updates(map[string]any{"installment_id": nil, "bill_on": dateOnly(installment.DueDate)}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// askForRestOfEMI turns the friend's months not yet billed into one amount
+// they owe from today. One due rather than several, so it brings one set of
+// reminders. Nil when there was no month left to ask for.
+func askForRestOfEMI(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, installmentIDs []uint, today string) (*models.EMIPayerDue, error) {
+	if len(installmentIDs) == 0 {
+		return nil, nil
+	}
+	var dues []models.EMIPayerDue
+	if err := tx.Where("payer_id = ? AND installment_id IN ? AND split_bill_id IS NULL", payer.ID, installmentIDs).
+		Order("seq ASC").Find(&dues).Error; err != nil {
+		return nil, err
+	}
+	if len(dues) == 0 {
+		return nil, nil
+	}
+	from, err := parseAPIDate(today)
+	if err != nil {
+		return nil, err
+	}
+	rest := models.EMIPayerDue{
+		PayerID: payer.ID, Seq: dues[0].Seq, BillOn: &today,
+		PayBy: from.AddDate(0, 0, emiRestPayByDays).Format(apiDateLayout),
+	}
+	ids := make([]uint, 0, len(dues))
+	for _, due := range dues {
+		rest.Amount += due.Amount
+		ids = append(ids, due.ID)
+	}
+	if len(dues) > 1 {
+		last := dues[len(dues)-1].Seq
+		rest.LastSeq = &last
+	}
+	if err := deleteEMIPayerDues(tx, ids); err != nil {
+		return nil, err
+	}
+	if err := tx.Create(&rest).Error; err != nil {
+		return nil, err
+	}
+	return &rest, attachEMIPayerBill(tx, plan, payer, &rest, today)
+}
+
+// billKeptEMIPayerDues makes the kept months whose day has come money the
+// friend owes. There is no card entry to write: the card was paid off when the
+// plan was closed. It fills in SplitBillID on the dues it was given.
+//
+// Each month is claimed with a guarded update first, so two sweeps at once
+// cannot write two bills for it.
+func billKeptEMIPayerDues(db *gorm.DB, payer models.EMIPlanPayer, dues []models.EMIPayerDue, today string) error {
+	var plan *models.CardEMIPlan
+	for index := range dues {
+		due := &dues[index]
+		if due.SplitBillID != nil || due.BillOn == nil || *due.BillOn > today {
+			continue
+		}
+		if plan == nil {
+			plan = &models.CardEMIPlan{}
+			if err := db.First(plan, payer.PlanID).Error; err != nil {
+				return err
+			}
+		}
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			claim := tx.Model(&models.EMIPayerDue{}).
+				Where("id = ? AND split_bill_id IS NULL", due.ID).
+				Update("updated_at", time.Now())
+			if claim.Error != nil || claim.RowsAffected == 0 {
+				return claim.Error
+			}
+			return attachEMIPayerBill(tx, *plan, payer, due, *due.BillOn)
+		}); err != nil {
+			due.SplitBillID = nil
+			return err
+		}
+	}
+	return nil
 }
 
 // deleteEMIPayerDuesForInstallments clears the dues of instalments that are
@@ -344,9 +490,17 @@ func endEMIPayer(tx *gorm.DB, payer *models.EMIPlanPayer) error {
 	if err := deleteUnbilledEMIPayerDues(tx, payer.ID); err != nil {
 		return err
 	}
+	changes := map[string]any{"status": models.EMIPayerEnded}
+	if payer.Status == models.EMIPayerDeclined {
+		// RespondedAt on an ended payer means they had said yes, which is what
+		// keeps the money they still owe on their own list. A "not mine" is
+		// not that.
+		payer.RespondedAt = nil
+		changes["responded_at"] = nil
+	}
 	payer.Status = models.EMIPayerEnded
 	return tx.Model(&models.EMIPlanPayer{}).Where("id = ?", payer.ID).
-		Update("status", models.EMIPayerEnded).Error
+		Updates(changes).Error
 }
 
 // removeEMIPayerForDeletedPlan clears everything a payer holds ahead of its
@@ -600,12 +754,15 @@ type emiPendingSettlementView struct {
 
 // emiPayerDueView is one month, for either side.
 type emiPayerDueView struct {
-	ID            uint         `json:"id"`
-	InstallmentID uint         `json:"installment_id"`
-	Seq           int          `json:"seq"`
-	Label         string       `json:"label"`
-	PayBy         string       `json:"pay_by"`
-	Amount        models.Money `json:"amount"`
+	ID uint `json:"id"`
+	// Zero for a month the card no longer bills.
+	InstallmentID uint `json:"installment_id"`
+	Seq           int  `json:"seq"`
+	// Set when the amount covers several months: seq to last_seq.
+	LastSeq int          `json:"last_seq,omitempty"`
+	Label   string       `json:"label"`
+	PayBy   string       `json:"pay_by"`
+	Amount  models.Money `json:"amount"`
 	// Billed: the card has charged this month, so the amount is in the group.
 	Billed        bool         `json:"billed"`
 	SplitBillID   *uint        `json:"split_bill_id,omitempty"`
@@ -688,8 +845,13 @@ type emiRequestView struct {
 // buildEMIDueViews turns a payer's dues into what a screen shows. viewerID is
 // who is reading; reminder and nudge details are only filled for the owner.
 func buildEMIDueViews(db *gorm.DB, payer models.EMIPlanPayer, tenure int, viewerID uint, now time.Time) ([]emiPayerDueView, emiPayerTotals, error) {
+	query := db.Where("payer_id = ?", payer.ID)
+	if !emiPayerBuildsDues(payer.Status) {
+		// Months kept in case the friend is asked again are nobody's to pay now.
+		query = query.Where("split_bill_id IS NOT NULL")
+	}
 	var dues []models.EMIPayerDue
-	if err := db.Where("payer_id = ?", payer.ID).Order("seq ASC").Find(&dues).Error; err != nil {
+	if err := query.Order("seq ASC").Find(&dues).Error; err != nil {
 		return nil, emiPayerTotals{}, err
 	}
 	views := make([]emiPayerDueView, 0, len(dues))
@@ -739,11 +901,17 @@ func buildEMIDueViews(db *gorm.DB, payer models.EMIPlanPayer, tenure int, viewer
 	for _, due := range dues {
 		state := progress[due.ID]
 		view := emiPayerDueView{
-			ID: due.ID, InstallmentID: due.InstallmentID, Seq: due.Seq,
-			Label: emiDueLabel(due.Seq, tenure), PayBy: due.PayBy, Amount: due.Amount,
+			ID: due.ID, Seq: due.Seq,
+			Label: emiDueLabelFor(due, tenure), PayBy: due.PayBy, Amount: due.Amount,
 			Billed: due.SplitBillID != nil, SplitBillID: due.SplitBillID,
 			State:      emiDueState(due, state, today),
 			PaidAmount: state.Paid, PendingAmount: state.Pending, PaidOn: state.PaidOn,
+		}
+		if due.InstallmentID != nil {
+			view.InstallmentID = *due.InstallmentID
+		}
+		if due.LastSeq != nil {
+			view.LastSeq = *due.LastSeq
 		}
 		if view.State == emiDueOverdue {
 			view.DaysOverdue = daysBetween(due.PayBy, today)
@@ -796,7 +964,11 @@ func emiReminderSeen(payer models.EMIPlanPayer, reminder models.EMIPayerReminder
 }
 
 // buildEMIPayerView is the payer block on the owner's plan response.
-func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, webBaseURL string, now time.Time) (emiPayerView, error) {
+//
+// renewInvite is for the plan's own screen, which sends the invite link as it
+// is. A list only shows the EMI, so it must not renew the link: opening the
+// Splits tab would keep it alive past its three days.
+func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, webBaseURL string, renewInvite bool, now time.Time) (emiPayerView, error) {
 	dues, totals, err := buildEMIDueViews(db, payer, plan.TenureMonths, payer.UserID, now)
 	if err != nil {
 		return emiPayerView{}, err
@@ -819,10 +991,16 @@ func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPla
 	if payer.CounterpartyUserID == nil && emiPayerBuildsDues(payer.Status) {
 		var invite models.SplitGroupInvite
 		if err := db.Where("user_id = ? AND group_id = ? AND status = ?", payer.UserID, payer.GroupID, "active").
-			Order("created_at desc").Limit(1).Find(&invite).Error; err != nil {
+			Order("created_at desc, id desc").Limit(1).Find(&invite).Error; err != nil {
 			return emiPayerView{}, err
 		}
-		if invite.Token != "" {
+		if invite.ID != 0 && renewInvite {
+			var err error
+			if invite, err = shareableSplitGroupInvite(db, payer.UserID, payer.GroupID, now); err != nil {
+				return emiPayerView{}, err
+			}
+		}
+		if invite.ID != 0 && !splitGroupInviteExpired(invite, now) {
 			view.InviteURL = splitInviteURL(webBaseURL, invite.Token)
 			view.InviteDeepLink = splitInviteDeepLink(invite.Token)
 		}
@@ -922,6 +1100,31 @@ func splitGroupHoldsEMI(db *gorm.DB, groupID uint) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// emiGroupPayerAwaitingAccount is the friend an EMI's group was made for, while
+// they are still being asked and no account stands behind them. Nil when there
+// is no such friend, or when they also share money with the owner outside this
+// group: a link can be passed on, and it must not open that.
+func emiGroupPayerAwaitingAccount(tx *gorm.DB, ownerID, groupID uint) (*models.SplitFriend, error) {
+	var friends []models.SplitFriend
+	if err := tx.Where("user_id = ? AND archived = ? AND linked_user_id IS NULL", ownerID, false).
+		Where("id IN (?)", tx.Model(&models.EMIPlanPayer{}).Select("friend_id").
+			Where("user_id = ? AND group_id = ? AND status = ? AND counterparty_user_id IS NULL",
+				ownerID, groupID, models.EMIPayerPending)).
+		Where("id IN (?)", tx.Model(&models.SplitGroupMember{}).Select("friend_id").
+			Where("group_id = ?", groupID)).
+		Order("id ASC").Limit(1).Find(&friends).Error; err != nil {
+		return nil, err
+	}
+	if len(friends) == 0 {
+		return nil, nil
+	}
+	outside, err := splitFriendHasHistoryOutsideGroup(tx, friends[0].ID, groupID)
+	if err != nil || outside {
+		return nil, err
+	}
+	return &friends[0], nil
 }
 
 // markSplitGroupsHoldingEMI sets HoldsEMI on each group, by the same rule as

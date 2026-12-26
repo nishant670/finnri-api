@@ -38,9 +38,13 @@ The website sends none of these; its User-Agent says enough (phone, tablet
 or computer; browser; OS). Older app builds send only okhttp's User-Agent and
 are recorded as an Android app of unknown version.
 
-Nothing here is used to decide what anyone may do. It is descriptive, so
-values are trimmed and length-capped rather than validated, and a client
-that lies only changes what the admin console shows about it.
+It is what the client says about itself, so values are trimmed and
+length-capped rather than validated, and nothing here may grant access to
+anything. One feature does act on it: friendly split reminders go only to
+people whose recorded platform and build can open them and switch them off
+(splitReminderMinAndroidBuild in split_auto_reminders.go). A client that lies
+changes whether those reminders are sent, and what the admin console shows
+about it.
 */
 
 const (

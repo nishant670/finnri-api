@@ -52,8 +52,13 @@ func useLocalExpoPush(t *testing.T) {
 
 func newEMIPayerFixture(t *testing.T) emiPayerFixture {
 	t.Helper()
+	return newEMIPayerFixtureOn(t, func(t *testing.T) { useSmokeDatabase(t) })
+}
+
+func newEMIPayerFixtureOn(t *testing.T, useDatabase func(*testing.T)) emiPayerFixture {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
-	useSmokeDatabase(t)
+	useDatabase(t)
 	useLocalExpoPush(t)
 
 	// The smoke router lists its routes by hand; the friend's-EMI ones are
@@ -62,6 +67,7 @@ func newEMIPayerFixture(t *testing.T) emiPayerFixture {
 	fixture := emiPayerFixture{router: smokeRouter(t, func(s *Server, _ *config.Config) { server = s })}
 	api := fixture.router.Group("/v1", AuthMiddleware())
 	api.GET("/accounts/:id/emi-plans", server.listCardEMIPlans)
+	api.GET("/emi-plans/with-payer", server.listEMIPlansWithPayer)
 	api.GET("/emi-plans/:id", server.getCardEMIPlan)
 	api.POST("/emi-plans/:id/foreclose", server.forecloseCardEMIPlan)
 	api.DELETE("/emi-plans/:id", server.deleteCardEMIPlan)
@@ -1644,8 +1650,8 @@ func TestFriendEMIDeletingThePlanRemovesUnpaidMonths(t *testing.T) {
 	}
 }
 
-// Foreclosing drops the plan's scheduled instalments. The dues for those
-// months go with them; what was already billed stays owed.
+// An app from before the choice sends no body, and its screen says the months
+// to come are dropped. The dues for those months go with the instalments; what was already billed stays owed.
 func TestFriendEMIForecloseDropsUnbilledMonthsOnly(t *testing.T) {
 	f := newEMIPayerFixture(t)
 	created := f.addPayer(t, nil)
