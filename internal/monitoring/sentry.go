@@ -91,6 +91,10 @@ func Flush(timeout time.Duration) bool {
 }
 
 func captureFailure(operation, kind string, fields []slog.Attr) {
+	sentry.CaptureEvent(failureEvent(operation, kind, fields))
+}
+
+func failureEvent(operation, kind string, fields []slog.Attr) *sentry.Event {
 	event := sentry.NewEvent()
 	event.Level = sentry.LevelError
 	event.Exception = []sentry.Exception{{
@@ -100,12 +104,17 @@ func captureFailure(operation, kind string, fields []slog.Attr) {
 	}}
 	event.Fingerprint = []string{operation, kind}
 	for _, field := range fields {
+		// The privacy page says a report is not tied to an account. The server
+		// log keeps the id, and request_id leads from one to the other.
+		if field.Key == "user_id" {
+			continue
+		}
 		event.Extra[field.Key] = field.Value.Any()
 		if field.Key == "route" || field.Key == "source" {
 			event.Fingerprint = append(event.Fingerprint, field.Value.String())
 		}
 	}
-	sentry.CaptureEvent(event)
+	return event
 }
 
 func sanitizeEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
