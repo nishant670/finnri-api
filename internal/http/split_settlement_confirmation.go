@@ -197,7 +197,7 @@ func notifySettlementDecision(db *gorm.DB, settlement models.SplitSettlement, re
 			settlement.UserID,
 			"split.settlement.confirmed",
 			fmt.Sprintf("%s confirmed your settlement", name),
-			fmt.Sprintf("The %s settlement you recorded%s is confirmed. The balance is settled.", rupeesForCopy(settlement.Amount), suffix),
+			fmt.Sprintf("The %s settlement you recorded%s is confirmed.", rupeesForCopy(settlement.Amount), suffix),
 			fmt.Sprintf("/split/settlements/%d", settlement.ID),
 		)
 		return
