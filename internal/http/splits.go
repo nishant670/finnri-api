@@ -509,7 +509,7 @@ func (s *Server) acceptSplitGroupInvite(c *gin.Context) {
 	// sitting unread afterwards.
 	_ = database.DB.Model(&models.Notification{}).
 		Where("user_id = ? AND type = ? AND read_at IS NULL", userID, "split.group_invite.received").
-		Where("action_url = ?", splitInvitePath(strings.TrimSpace(c.Param("token")))).
+		Where("action_url IN ?", splitGroupInvitePaths(database.DB, group.ID)).
 		Update("read_at", time.Now()).Error
 
 	// Joining the group of an EMI the owner put them on: now that they have an

@@ -319,3 +319,42 @@ func TestPostgresOlderInviteLinksGetThreeDaysFromTheRelease(t *testing.T) {
 		t, router, http.MethodGet, strings.Replace(listed[0].DeepLink, "finnri://invite/split/", "/v1/split/invites/", 1)+"/preview",
 		"", nil, http.StatusOK)
 }
+
+func TestAListOfEMIsNeverRenewsTheInviteLink(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	stranger := performJSONRequest[models.SplitFriend](
+		t, f.router, http.MethodPost, "/v1/split/friends", f.ownerToken,
+		map[string]any{"name": "Meera", "phone": "9811122334"}, http.StatusCreated,
+	)
+	created := f.addPayer(t, map[string]any{"friend_id": stranger.ID})
+	age := func(by time.Duration) time.Time {
+		t.Helper()
+		made := time.Now().Add(-by)
+		if err := database.DB.Model(&models.SplitGroupInvite{}).Where("group_id = ?", created.Payer.GroupID).
+			Updates(map[string]any{"created_at": made, "expires_at": made.Add(splitInviteLifetime)}).Error; err != nil {
+			t.Fatal(err)
+		}
+		return made.Add(splitInviteLifetime)
+	}
+	lists := []string{"/v1/emi-plans/with-payer", fmt.Sprintf("/v1/accounts/%d/emi-plans", f.plan.AccountID)}
+	for _, hours := range []time.Duration{20, 40} {
+		runsOut := age(hours * time.Hour)
+		for _, path := range lists {
+			plans := performJSONRequest[[]cardEMIPlanResponse](t, f.router, http.MethodGet, path, f.ownerToken, nil, http.StatusOK)
+			if len(plans) != 1 || plans[0].Payer.InviteURL != created.Payer.InviteURL {
+				t.Fatalf("%s: %#v", path, plans)
+			}
+		}
+		var invites []models.SplitGroupInvite
+		if err := database.DB.Where("group_id = ?", created.Payer.GroupID).Find(&invites).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(invites) != 1 || invites[0].ExpiresAt == nil || invites[0].ExpiresAt.Sub(runsOut).Abs() > time.Second {
+			t.Fatalf("a list changed the link: %#v", invites)
+		}
+	}
+	age(100 * time.Hour)
+	if plans := performJSONRequest[[]cardEMIPlanResponse](t, f.router, http.MethodGet, lists[0], f.ownerToken, nil, http.StatusOK); plans[0].Payer.InviteURL != "" {
+		t.Fatalf("a list hands out an expired link: %q", plans[0].Payer.InviteURL)
+	}
+}

@@ -332,16 +332,32 @@ func deleteEMIPayerDues(tx *gorm.DB, dueIDs []uint) error {
 	return tx.Where("id IN ?", dueIDs).Delete(&models.EMIPayerDue{}).Error
 }
 
-// deleteUnbilledEMIPayerDues drops the months that never became a bill, for
-// one payer or — with instalment ids — for the instalments about to go.
+// deleteUnbilledEMIPayerDues drops the months that never became a bill, for a
+// payer who declined, left or was removed.
+//
+// Months kept after the card plan was closed stay, out of sight (see
+// buildEMIDueViews) and with their reminders cleared: their instalments are
+// gone, so nothing could write them again if the friend is asked once more
+// after a mistaken "not mine".
 func deleteUnbilledEMIPayerDues(tx *gorm.DB, payerID uint) error {
-	var dueIDs []uint
-	if err := tx.Model(&models.EMIPayerDue{}).
-		Where("payer_id = ? AND split_bill_id IS NULL", payerID).
-		Pluck("id", &dueIDs).Error; err != nil {
+	var dues []models.EMIPayerDue
+	if err := tx.Where("payer_id = ? AND split_bill_id IS NULL", payerID).Find(&dues).Error; err != nil {
 		return err
 	}
-	return deleteEMIPayerDues(tx, dueIDs)
+	var gone, kept []uint
+	for _, due := range dues {
+		if due.BillOn != nil {
+			kept = append(kept, due.ID)
+		} else {
+			gone = append(gone, due.ID)
+		}
+	}
+	if len(kept) > 0 {
+		if err := tx.Where("due_id IN ?", kept).Delete(&models.EMIPayerReminder{}).Error; err != nil {
+			return err
+		}
+	}
+	return deleteEMIPayerDues(tx, gone)
 }
 
 // What becomes of a friend's months when the owner closes the card plan early
@@ -829,8 +845,13 @@ type emiRequestView struct {
 // buildEMIDueViews turns a payer's dues into what a screen shows. viewerID is
 // who is reading; reminder and nudge details are only filled for the owner.
 func buildEMIDueViews(db *gorm.DB, payer models.EMIPlanPayer, tenure int, viewerID uint, now time.Time) ([]emiPayerDueView, emiPayerTotals, error) {
+	query := db.Where("payer_id = ?", payer.ID)
+	if !emiPayerBuildsDues(payer.Status) {
+		// Months kept in case the friend is asked again are nobody's to pay now.
+		query = query.Where("split_bill_id IS NOT NULL")
+	}
 	var dues []models.EMIPayerDue
-	if err := db.Where("payer_id = ?", payer.ID).Order("seq ASC").Find(&dues).Error; err != nil {
+	if err := query.Order("seq ASC").Find(&dues).Error; err != nil {
 		return nil, emiPayerTotals{}, err
 	}
 	views := make([]emiPayerDueView, 0, len(dues))
@@ -943,7 +964,11 @@ func emiReminderSeen(payer models.EMIPlanPayer, reminder models.EMIPayerReminder
 }
 
 // buildEMIPayerView is the payer block on the owner's plan response.
-func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, webBaseURL string, now time.Time) (emiPayerView, error) {
+//
+// renewInvite is for the plan's own screen, which sends the invite link as it
+// is. A list only shows the EMI, so it must not renew the link: opening the
+// Splits tab would keep it alive past its three days.
+func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanPayer, webBaseURL string, renewInvite bool, now time.Time) (emiPayerView, error) {
 	dues, totals, err := buildEMIDueViews(db, payer, plan.TenureMonths, payer.UserID, now)
 	if err != nil {
 		return emiPayerView{}, err
@@ -964,18 +989,18 @@ func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPla
 	view.FriendPhone = strings.TrimSpace(friend.Phone)
 
 	if payer.CounterpartyUserID == nil && emiPayerBuildsDues(payer.Status) {
-		var links int64
-		if err := db.Model(&models.SplitGroupInvite{}).
-			Where("user_id = ? AND group_id = ? AND status = ?", payer.UserID, payer.GroupID, "active").
-			Count(&links).Error; err != nil {
+		var invite models.SplitGroupInvite
+		if err := db.Where("user_id = ? AND group_id = ? AND status = ?", payer.UserID, payer.GroupID, "active").
+			Order("created_at desc, id desc").Limit(1).Find(&invite).Error; err != nil {
 			return emiPayerView{}, err
 		}
-		if links > 0 {
-			// The plan's screen sends this link as it is, so it is renewed here.
-			invite, err := shareableSplitGroupInvite(db, payer.UserID, payer.GroupID, now)
-			if err != nil {
+		if invite.ID != 0 && renewInvite {
+			var err error
+			if invite, err = shareableSplitGroupInvite(db, payer.UserID, payer.GroupID, now); err != nil {
 				return emiPayerView{}, err
 			}
+		}
+		if invite.ID != 0 && !splitGroupInviteExpired(invite, now) {
 			view.InviteURL = splitInviteURL(webBaseURL, invite.Token)
 			view.InviteDeepLink = splitInviteDeepLink(invite.Token)
 		}

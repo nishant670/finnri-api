@@ -219,6 +219,9 @@ func syncEMIPayerReminderFor(db *gorm.DB, payer *models.EMIPlanPayer, now time.T
 			covered = append(covered, due.ID)
 			continue
 		}
+		// Every message below is about what is left of the month: a friend who
+		// paid part of it, or ahead, is never asked for the whole again.
+		due.Amount -= progress[due.ID].Paid + progress[due.ID].Pending
 		open = append(open, due)
 	}
 	// Paid, or said to be: whatever was asking about that month is done.
@@ -653,9 +656,24 @@ func notifyEMIPayerTermsChanged(db *gorm.DB, payer models.EMIPlanPayer, plan mod
 // notifyEMIPayerAskedForRest tells the friend the months still to come are one
 // amount now, and by when. Why is the owner's business: the friend is never
 // told about the card. It goes out even with reminders off, like any other
-// change to what they owe.
+// change to what they owe. What they had paid ahead is taken off; when that
+// covers it all there is nothing to ask for.
 func notifyEMIPayerAskedForRest(db *gorm.DB, payer models.EMIPlanPayer, plan models.CardEMIPlan, rest models.EMIPayerDue, now time.Time) {
 	if payer.CounterpartyUserID == nil {
+		return
+	}
+	var dues []models.EMIPayerDue
+	if err := db.Where("payer_id = ?", payer.ID).Order("seq ASC").Find(&dues).Error; err != nil {
+		log.Printf("emi payer %d: could not tell the friend the rest was asked for: %v", payer.ID, err)
+		return
+	}
+	progress, err := loadEMIPayerProgress(db, payer, dues)
+	if err != nil {
+		log.Printf("emi payer %d: could not tell the friend the rest was asked for: %v", payer.ID, err)
+		return
+	}
+	rest.Amount -= progress[rest.ID].Paid + progress[rest.ID].Pending
+	if rest.Amount <= 0 {
 		return
 	}
 	var owner models.User

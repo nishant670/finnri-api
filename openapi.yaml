@@ -4085,7 +4085,8 @@ paths:
       description: >
         Writes an ordinary split settlement in the plan's group (the caller
         paid the owner), pending until the owner confirms or denies it through
-        /v1/split/settlements/{id}. Needs an accepted request. The body is
+        /v1/split/settlements/{id}. Needs an accepted request, or one the owner
+        ended after it was accepted, for months already billed. The body is
         optional; the amount defaults to what is still open on the month. Send
         an Idempotency-Key, as for "received".
       parameters:

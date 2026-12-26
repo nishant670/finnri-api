@@ -405,3 +405,99 @@ func TestPostgresForecloseWithAFriendPaying(t *testing.T) {
 		})
 	}
 }
+
+// pay records money received from Rahul in the EMI's group, on any day.
+func (f emiPayerFixture) pay(t *testing.T, groupID uint, amount int64, status string) {
+	t.Helper()
+	if err := database.DB.Create(&models.SplitSettlement{
+		UserID: f.owner.ID, FriendID: f.friend.ID, GroupID: &groupID, Amount: rupees(amount),
+		Direction: settlementDirectionFriendPaidUser, Date: "2026-08-12", Status: status,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAskingForTheRestTakesOffWhatWasPaidAhead(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	f.giveRahulAPhone(t)
+	created := f.addPayer(t, map[string]any{"pay_by_day": 15})
+	f.accept(t, created.Payer.ID)
+	f.bill(t, "2026-08-10")
+	// EMI 1, and four months ahead.
+	f.pay(t, created.Payer.GroupID, 25000, models.SplitSettlementConfirmed)
+
+	f.foreclose(t, emiForecloseAskForRest, "2026-08-20")
+	plan := f.ownerPlan(t)
+	if plan.Payer.OwedAmount != rupees(35000) {
+		t.Fatalf("owed %v", plan.Payer.OwedAmount)
+	}
+	asked := emiNotifications(t, f.rahul.ID, emiNotificationChanged)
+	if len(asked) != 1 || !strings.Contains(asked[0].Body, "₹35,000 for EMI 2 to 12 of 12") || asked[0].Amount == nil || *asked[0].Amount != rupees(35000) {
+		t.Fatalf("asked for: %#v", asked)
+	}
+	f.sweep(t, "2026-08-27", 11)
+	due := emiNotifications(t, f.rahul.ID, emiReminderNotificationType(models.EMIReminderDue))
+	if len(due) == 0 || !strings.Contains(due[len(due)-1].Body, "₹35,000") {
+		t.Fatalf("reminded of: %#v", due)
+	}
+}
+
+func TestAskingForARestAlreadyPaidSaysNothing(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	created := f.addPayer(t, nil)
+	f.accept(t, created.Payer.ID)
+	f.bill(t, "2026-08-10")
+	f.pay(t, created.Payer.GroupID, 60000, models.SplitSettlementConfirmed)
+
+	f.foreclose(t, emiForecloseAskForRest, "2026-08-20")
+	if asked := emiNotifications(t, f.rahul.ID, emiNotificationChanged); len(asked) != 0 {
+		t.Fatalf("asked for money already paid: %#v", asked)
+	}
+}
+
+func TestKeptMonthsSurviveAMistakenNotMine(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	created := f.addPayer(t, map[string]any{"pay_by_day": 15})
+	f.foreclose(t, emiForecloseKeepSchedule, "2026-08-05")
+	path := fmt.Sprintf("/v1/emi-plans/%d/payer", f.plan.ID)
+	performJSONRequest[map[string]any](t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/emi-requests/%d/decline", created.Payer.ID), f.rahulToken, nil, http.StatusOK)
+
+	declined := f.ownerPlan(t).Payer
+	if len(declined.Dues) != 0 || declined.TotalAmount != 0 {
+		t.Fatalf("a declined EMI still shows months to pay: %#v", declined)
+	}
+	if holds, err := splitGroupHoldsEMI(database.DB, created.Payer.GroupID); err != nil || !holds {
+		t.Fatalf("the group takes ordinary bills while its months can come back: %v %v", holds, err)
+	}
+
+	again := performJSONRequest[cardEMIPlanResponse](t, f.router, http.MethodPut, path, f.ownerToken,
+		map[string]any{"friend_id": f.friend.ID, "pay_by_day": 15}, http.StatusOK).Payer
+	if len(again.Dues) != 12 || again.TotalAmount != rupees(60000) || again.Status != models.EMIPayerPending {
+		t.Fatalf("asked again for %d months, %v", len(again.Dues), again.TotalAmount)
+	}
+
+	// Not his after all: the months go to whoever is asked next.
+	performJSONRequest[map[string]any](t, f.router, http.MethodPost, fmt.Sprintf("/v1/split/emi-requests/%d/decline", created.Payer.ID), f.rahulToken, nil, http.StatusOK)
+	meera := performJSONRequest[models.SplitFriend](t, f.router, http.MethodPost, "/v1/split/friends", f.ownerToken,
+		map[string]any{"name": "Meera", "phone": "9811122334"}, http.StatusCreated)
+	moved := performJSONRequest[cardEMIPlanResponse](t, f.router, http.MethodPut, path, f.ownerToken,
+		map[string]any{"friend_id": meera.ID, "monthly_amount": 4000}, http.StatusCreated).Payer
+	if moved.FriendID != meera.ID || len(moved.Dues) != 12 || moved.TotalAmount != rupees(48000) {
+		t.Fatalf("Meera was asked for %d months, %v", len(moved.Dues), moved.TotalAmount)
+	}
+}
+
+// Before 1.11 a "not mine" kept its responded_at when the owner then removed
+// the payer. Those rows are still in the database.
+func TestAnOldDeclineIsNotListedAsOwed(t *testing.T) {
+	f := newEMIPayerFixture(t)
+	created := f.addPayer(t, nil)
+	f.bill(t, "2026-08-10")
+	if err := database.DB.Model(&models.EMIPlanPayer{}).Where("id = ?", created.Payer.ID).
+		Updates(map[string]any{"status": models.EMIPayerEnded, "responded_at": emiTestTime("2026-08-11", 10)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := f.rahulsList(t, "?include=owed"); len(got) != 0 {
+		t.Fatalf("shown an EMI he said was not his: %#v", got)
+	}
+}

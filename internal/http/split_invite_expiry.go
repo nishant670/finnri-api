@@ -19,7 +19,7 @@ chat, an ex-flatmate — could join later and read every bill.
 
   - Whenever the owner is handed a link to send, it is good for a full
     splitInviteLifetime from that moment: the share buttons, a pending invite in
-    group settings, and the link on a friend's EMI. The last two are read from a
+    group settings, and the link on a friend's EMI screen. The last two are read from a
     GET and go straight to the share sheet, in builds already on phones too, so
     the renewal is here and not in the app.
   - The same link is renewed for its first day only. After that the owner gets a
@@ -138,6 +138,19 @@ func splitGroupIncludesUser(db *gorm.DB, group models.SplitGroup, userID uint) (
 
 func splitInvitePath(token string) string {
 	return fmt.Sprintf("/invite/split/%s", token)
+}
+
+// splitGroupInvitePaths is every link a group has had. The owner may have been
+// given a newer one since this person was sent theirs, and their notification
+// follows the newest.
+func splitGroupInvitePaths(db *gorm.DB, groupID uint) []string {
+	var tokens []string
+	_ = db.Model(&models.SplitGroupInvite{}).Where("group_id = ?", groupID).Pluck("token", &tokens).Error
+	paths := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		paths = append(paths, splitInvitePath(token))
+	}
+	return paths
 }
 
 func splitInviteMessage(owner models.User, group models.SplitGroup, url string) string {
