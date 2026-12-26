@@ -458,3 +458,45 @@ func TestNoRecapCardForAnEmptyWeek(t *testing.T) {
 		t.Fatalf("a recap card for a week with nothing logged: %+v", state)
 	}
 }
+
+func TestMonthlyRentIsNeverALeak(t *testing.T) {
+	useSmokeDatabase(t)
+	// Rent under its own category, and rent filed under another one.
+	for _, category := range []string{"Rent", "Home"} {
+		user := newFirstWeekUser(t)
+		for _, date := range []string{"2026-11-02", "2026-12-02"} {
+			entry := models.Entry{UserID: user.ID, Title: "Rent", Merchant: "Rent", Type: "expense", Amount: testMoney("18000"),
+				Currency: "INR", Mode: "UPI", Category: category, Date: date}
+			if err := database.DB.Create(&entry).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		logExpense(t, user.ID, "Food", "2026-12-01", "300")
+		logExpense(t, user.ID, "Food", "2026-12-02", "200")
+		facts, err := loadFirstWeekFacts(user, at(3, 20), ist)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if facts.leak != nil && facts.leak.Kind == firstWeekLeakSubscription {
+			t.Fatalf("rent filed under %s called a leak: %+v", category, facts.leak)
+		}
+	}
+}
+
+func TestDay7CountsTheEntriesBehindTheTotal(t *testing.T) {
+	useSmokeDatabase(t)
+	user := newFirstWeekUser(t)
+	logExpense(t, user.ID, "Food", "2026-12-02", "300")
+	for range 5 {
+		entry := models.Entry{UserID: user.ID, Title: "Card", Type: "expense", Amount: testMoney("8000"),
+			Currency: "INR", Source: models.EntrySourceStatement, Mode: "Credit Card", Category: "Shopping", Date: "2026-12-03"}
+		if err := database.DB.Create(&entry).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	runFirstWeekOnce(firstWeekConfig(), at(7, 20), ist)
+	rows := firstWeekNotifications(t, user.ID)
+	if len(rows) != 1 || rows[0].Body != "₹40,300 spent across 6 entries. See your week." {
+		t.Fatalf("day 7 with an import: %+v", rows)
+	}
+}

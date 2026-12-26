@@ -122,7 +122,10 @@ type firstWeekResponse struct {
 // firstWeekFacts is everything the steps read, from the same code the Home
 // strip and Insights use.
 type firstWeekFacts struct {
-	entries     int
+	entries int
+	// expenses counts the rows behind spent, imported ones included; entries
+	// is only what they logged themselves.
+	expenses    int
 	spent       float64
 	earned      float64
 	income      float64
@@ -180,6 +183,7 @@ func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location
 		return facts, err
 	}
 	facts.spent = dashboard.Summary.TotalSpent
+	facts.expenses = dashboard.Summary.ExpenseCount
 	facts.earned = dashboard.Summary.TotalEarned
 	facts.income = dashboard.Summary.TotalIncome
 
@@ -203,10 +207,14 @@ func loadFirstWeekFacts(user models.User, now time.Time, location *time.Location
 		})
 		break
 	}
-	// The biggest repeat payment, not the first one listed.
+	// The biggest repeat payment that can be a leak, not the first one listed.
+	// Rent repeats too, and is often the largest.
 	var biggest *DashboardRecurringCandidate
 	for i := range dashboard.RecurringCandidates {
 		candidate := &dashboard.RecurringCandidates[i]
+		if !firstWeekCanBeLeak(candidate.Category) || !firstWeekCanBeLeak(candidate.Merchant) || !firstWeekCanBeLeak(candidate.Label) {
+			continue
+		}
 		if biggest == nil || candidate.AverageAmount > biggest.AverageAmount {
 			biggest = candidate
 		}
@@ -469,11 +477,11 @@ func firstWeekMessage(step string, facts firstWeekFacts, day1Sent bool) (kind, t
 				fmt.Sprintf("%s spent, %s kept so far. See your week.", spent, rupeesForCopy(moneyFromFloat(*kept))), firstWeekActionWeek
 		}
 		noun := "entries"
-		if facts.entries == 1 {
+		if facts.expenses == 1 {
 			noun = "entry"
 		}
 		return firstWeekKindRecap, "Your first week with Finnri",
-			fmt.Sprintf("%s spent across %d %s. See your week.", spent, facts.entries, noun), firstWeekActionWeek
+			fmt.Sprintf("%s spent across %d %s. See your week.", spent, facts.expenses, noun), firstWeekActionWeek
 	}
 	return firstWeekKindSkipped, "", "", ""
 }
