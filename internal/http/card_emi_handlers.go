@@ -237,7 +237,7 @@ func (s *Server) listCardEMIPlans(c *gin.Context) {
 
 	responses := make([]cardEMIPlanResponse, 0, len(plans))
 	for _, plan := range plans {
-		response, err := s.emiPlanResponse(plan)
+		response, err := s.emiPlanResponse(plan, false)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, gin.H{"error": "failed_list_emi_plans"}, "failed_list_emi_plans", err)
 			return
@@ -262,7 +262,7 @@ func (s *Server) listEMIPlansWithPayer(c *gin.Context) {
 	responses := make([]cardEMIPlanResponse, 0, len(plans))
 	for index := 0; err == nil && index < len(plans); index++ {
 		var response cardEMIPlanResponse
-		if response, err = s.emiPlanResponse(plans[index]); err == nil {
+		if response, err = s.emiPlanResponse(plans[index], false); err == nil {
 			responses = append(responses, response)
 		}
 	}
