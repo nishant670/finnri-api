@@ -4260,6 +4260,219 @@ paths:
           description: No request addressed to the caller
         "409":
           description: emi_request_not_accepted
+  /v1/emi-adjustments:
+    get:
+      summary: EMIs two friends pay on each other's cards
+      description: >
+        One row per friend who pays an EMI on the caller's card while the
+        caller pays one on theirs, or whose EMIs are already set against each
+        other. Behind EMI_ADJUST_ENABLED: while it is off, only rows that are
+        already `on` are listed, so they can still be ended.
+      responses:
+        "200":
+          description: The rows; empty when there is nothing to adjust
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIAdjustments"
+    post:
+      summary: Ask a friend to adjust EMIs each month
+      description: >
+        Each month the smaller of the two amounts is set against the bigger, so
+        one difference is due and reminded about. Nothing changes until the
+        friend accepts. When the friend has already asked, this accepts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [friend_id]
+              properties:
+                friend_id:
+                  type: integer
+      responses:
+        "200":
+          description: The caller's rows, as GET returns them
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIAdjustments"
+        "409":
+          description: emi_adjustment_off, emi_adjustment_not_available, or emi_adjustment_asked_recently (30 days after a no)
+        "422":
+          description: friend_id is not a friend on Finnri
+  /v1/emi-adjustments/{id}/accept:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Accept a request to adjust EMIs
+      responses:
+        "200":
+          description: The caller's rows, as GET /v1/emi-adjustments returns them
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIAdjustments"
+        "404":
+          description: Not the caller's to answer
+        "409":
+          description: emi_adjustment_already_answered, or emi_adjustment_off
+  /v1/emi-adjustments/{id}/decline:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Decline a request to adjust EMIs
+      responses:
+        "200":
+          description: The caller's rows, as GET /v1/emi-adjustments returns them
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIAdjustments"
+        "404":
+          description: Not the caller's to answer
+        "409":
+          description: emi_adjustment_already_answered
+  /v1/emi-adjustments/{id}/end:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Stop adjusting EMIs; months already adjusted stay
+      responses:
+        "200":
+          description: The caller's rows, as GET /v1/emi-adjustments returns them
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMIAdjustments"
+        "404":
+          description: Not the caller's to answer
+        "409":
+          description: emi_adjustment_already_answered
+  /v1/emi-adjustment-months/{id}/undo:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Undo one month's adjustment
+      description: >
+        Takes back both halves, so each amount is due in full again. Either
+        person may; the other is told, and Finnri leaves that month alone.
+      responses:
+        "200":
+          description: Undone
+        "404":
+          description: No such adjustment for the caller
+        "409":
+          description: emi_adjustment_already_undone
+  /v1/emi-letters/read:
+    post:
+      summary: Read a bank's EMI letter, from any bank
+      description: >
+        Send `file` (a PDF, with `password` when protected) or ordered `images`
+        (up to 8 screenshots). Nothing is saved. A paid AI read
+        (emi_letter_read); a file that is not about an EMI costs nothing. The
+        months are the bank's own when they add up, else worked out from the
+        amount, rate and tenure. GST and fees are worked out here, not by the
+        model. A field not in the document is empty.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+                password:
+                  type: string
+                images:
+                  type: array
+                  maxItems: 8
+                  items:
+                    type: string
+                    format: binary
+      responses:
+        "200":
+          description: The EMI the letter describes, and what Finnri already has of it
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EMILetterReading"
+        "402":
+          description: Credits required
+        "409":
+          description: ai_request_already_used
+        "413":
+          description: File too large
+        "415":
+          description: Unsupported image type
+        "422":
+          description: not_an_emi_letter, statement_password_required, statement_password_incorrect, invalid_statement_pdf or statement_unreadable
+        "502":
+          description: emi_letter_read_failed; nothing is charged
+  /v1/emi-plans/{id}/letter:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: integer
+    post:
+      summary: Put the bank's letter on an EMI already added
+      description: >
+        Keeps the file and, with update_months, brings the months the card has
+        not billed in line with the letter. Billed months stay. A friend paying
+        the whole EMI follows the new amounts; one paying a chosen amount keeps
+        it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/EMILetterTerms"
+                - type: object
+                  properties:
+                    update_months:
+                      type: boolean
+                    principal:
+                      type: number
+                    annual_rate_pct:
+                      type: number
+                    first_installment:
+                      type: string
+                      format: date
+      responses:
+        "200":
+          description: The plan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CardEMIPlan"
+        "404":
+          description: Plan not found
+        "409":
+          description: emi_letter_mismatch; the plan is closed or has other months
+        "422":
+          description: invalid_emi_plan
   /v1/tools/emi/calculate:
     post:
       summary: Calculate EMI summary and amortization schedule
@@ -6753,6 +6966,185 @@ components:
           type: boolean
         message:
           type: string
+    EMILetterMonth:
+      type: object
+      properties:
+        date:
+          type: string
+          format: date
+        principal:
+          type: number
+        interest:
+          type: number
+        charges:
+          type: number
+          description: Response-only. GST on the interest.
+        amount:
+          type: number
+          description: Response-only. What the card bills, without the one-off fee.
+    EMILetterTerms:
+      type: object
+      properties:
+        schedule:
+          type: array
+          description: The bank's own months. Left out, they are worked out.
+          items:
+            $ref: "#/components/schemas/EMILetterMonth"
+        emi_amount:
+          type: [number, "null"]
+          description: The EMI as the bank states it, before GST.
+        gst_pct:
+          type: number
+          description: GST on each month's interest. 0 when the EMI includes it.
+        fee_with_gst:
+          type: number
+          description: The processing fee with its GST, billed with the first month.
+        letter_files:
+          type: array
+          maxItems: 8
+          description: The letter, as upload URLs. Shown only to the plan's owner.
+          items:
+            type: string
+    EMILetterReading:
+      type: object
+      properties:
+        issuer:
+          type: string
+        card_last4:
+          type: string
+        merchant:
+          type: string
+        principal:
+          type: number
+        annual_rate_pct:
+          type: [number, "null"]
+        tenure_months:
+          type: integer
+        emi_amount:
+          type: number
+        purchased_on:
+          type: string
+        first_installment:
+          type: string
+        gst_pct:
+          type: number
+        processing_fee:
+          type: number
+        fee_with_gst:
+          type: number
+        schedule:
+          type: array
+          items:
+            $ref: "#/components/schemas/EMILetterMonth"
+        schedule_source:
+          type: string
+          enum: [letter, worked_out, ""]
+        warnings:
+          type: array
+          items:
+            type: string
+        account_id:
+          type: [integer, "null"]
+          description: The caller's card with these last four digits.
+        source_entry:
+          type: [object, "null"]
+          description: A purchase already logged for this amount, which the EMI replaces.
+          properties:
+            id:
+              type: integer
+            title:
+              type: string
+            merchant:
+              type: string
+            category:
+              type: string
+            date:
+              type: string
+              format: date
+            amount:
+              type: number
+        existing_plan:
+          type: [object, "null"]
+          description: An EMI already added that this letter looks to be about.
+          properties:
+            id:
+              type: integer
+            account_id:
+              type: integer
+            title:
+              type: string
+            principal:
+              type: number
+            has_letter:
+              type: boolean
+        credits_charged:
+          type: integer
+        credits_remaining_today:
+          type: integer
+        credits_remaining_total:
+          type: integer
+    EMIAdjustmentSide:
+      type: object
+      properties:
+        request_id:
+          type: integer
+          description: The EMI request, on EMIs the caller pays.
+        plan_id:
+          type: integer
+          description: The plan, on EMIs that run on the caller's card.
+        title:
+          type: string
+        monthly_amount:
+          type: number
+        months_left:
+          type: integer
+    EMIAdjustments:
+      type: object
+      properties:
+        adjustments:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: integer
+                description: 0 until somebody has asked.
+              status:
+                type: string
+                enum: [available, asked, waiting, "on"]
+                description: asked is by the caller; waiting is for the caller's answer.
+              friend_id:
+                type: integer
+              friend_name:
+                type: string
+              ask_again_on:
+                type: string
+                description: After a no, the day the caller may ask again.
+              they_pay:
+                type: array
+                items:
+                  $ref: "#/components/schemas/EMIAdjustmentSide"
+              you_pay:
+                type: array
+                items:
+                  $ref: "#/components/schemas/EMIAdjustmentSide"
+              next:
+                type: [object, "null"]
+                description: The next month both have an EMI in.
+                properties:
+                  month:
+                    type: string
+                  they_pay:
+                    type: number
+                  you_pay:
+                    type: number
+                  adjusted:
+                    type: number
+                  net:
+                    type: number
+                  net_paid_by:
+                    type: string
+                    enum: [friend, you, ""]
     CardEMIPlanInput:
       type: object
       required: [title, principal, tenure_months, purchased_on]
@@ -6795,6 +7187,22 @@ components:
           description: An already-logged purchase to convert. The entry is removed.
         notes:
           type: string
+        schedule:
+          type: array
+          description: The bank's own months, from its letter. One per month of the tenure.
+          items:
+            $ref: "#/components/schemas/EMILetterMonth"
+        emi_amount:
+          type: [number, "null"]
+        gst_pct:
+          type: number
+        fee_with_gst:
+          type: number
+        letter_files:
+          type: array
+          maxItems: 8
+          items:
+            type: string
     CardEMIInstallment:
       type: object
       required: [id, plan_id, seq, due_date, amount, principal_part, interest_part, status]
@@ -6812,12 +7220,15 @@ components:
           format: date
         amount:
           type: number
-          description: Principal plus interest — what the statement bills.
+          description: Principal, interest and charges — what the statement bills.
         principal_part:
           type: number
           description: The only part that releases limit.
         interest_part:
           type: number
+        charges_part:
+          type: number
+          description: GST on the interest and, on the first month, the processing fee.
         status:
           type: string
           enum: [scheduled, billed, paid]
@@ -6906,6 +7317,11 @@ components:
             instalment's day. A day earlier in the month than the instalment
             means the following month, so a pay-by date is never before the
             card bills.
+        follow_card:
+          type: boolean
+          description: >
+            The friend pays exactly what the card bills each month. Left out, a
+            saved payer keeps its setting unless monthly_amount changes.
         include_billed:
           type: boolean
           description: >
@@ -6967,6 +7383,20 @@ components:
         paid_on:
           type: string
           format: date
+        adjustments:
+          type: array
+          description: Parts of this month set against the other person's EMI. No money moved.
+          items:
+            type: object
+            properties:
+              offset_id:
+                type: integer
+              amount:
+                type: number
+              title:
+                type: string
+              can_undo:
+                type: boolean
         days_overdue:
           type: integer
         pending_settlement:
@@ -7042,6 +7472,8 @@ components:
           type: number
         pay_by_day:
           type: integer
+        follow_card:
+          type: boolean
         requested_at:
           type: string
           format: date-time
@@ -7109,6 +7541,9 @@ components:
           type: number
         pay_by_day:
           type: integer
+        amount_varies:
+          type: boolean
+          description: Months differ a little, so monthly_amount is "about".
         tenure_months:
           type: integer
         reminders_muted:
@@ -7885,6 +8320,9 @@ components:
               type: string
               format: date-time
               nullable: true
+            emi_offset_id:
+              type: [integer, "null"]
+              description: Set when this is half of an EMI adjustment. No money moved.
             recorded_by_name:
               type: string
               description: Response-only. Who recorded the settlement, for a decision prompt.

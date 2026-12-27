@@ -96,13 +96,19 @@ func emiPayByDate(installmentDue string, payByDay int) string {
 	return candidate.Format(apiDateLayout)
 }
 
-// emiDueAmount is what the friend pays for one month: the monthly amount, plus
-// the one-off extra on the payer's first month.
-func emiDueAmount(payer models.EMIPlanPayer, seq, firstSeq int) models.Money {
-	if seq == firstSeq {
-		return payer.MonthlyAmount + payer.FirstMonthExtra
+// emiDueAmount is what the friend pays for one month: what the card bills that
+// month when they follow the card, else the monthly amount; plus the one-off
+// extra on the payer's first month. billed is zero for a month the card no
+// longer bills.
+func emiDueAmount(payer models.EMIPlanPayer, seq, firstSeq int, billed models.Money) models.Money {
+	amount := payer.MonthlyAmount
+	if payer.FollowCard && billed.IsPositive() {
+		amount = billed
 	}
-	return payer.MonthlyAmount
+	if seq == firstSeq {
+		amount += payer.FirstMonthExtra
+	}
+	return amount
 }
 
 // syncEMIPayerDues writes the payer's schedule from the plan's instalments.
@@ -135,11 +141,13 @@ func syncEMIPayerDues(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlan
 		if due.InstallmentID != nil || due.SplitBillID != nil || due.BillOn == nil {
 			continue
 		}
+		changes := map[string]any{"pay_by": emiPayByDate(*due.BillOn, payer.PayByDay)}
+		if !payer.FollowCard {
+			// Following the card, the month keeps what the card was to bill.
+			changes["amount"] = emiDueAmount(payer, due.Seq, firstSeq, 0)
+		}
 		if err := tx.Model(&models.EMIPayerDue{}).Where("id = ?", due.ID).
-			Updates(map[string]any{
-				"amount": emiDueAmount(payer, due.Seq, firstSeq),
-				"pay_by": emiPayByDate(*due.BillOn, payer.PayByDay),
-			}).Error; err != nil {
+			Updates(changes).Error; err != nil {
 			return err
 		}
 	}
@@ -156,7 +164,7 @@ func syncEMIPayerDues(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlan
 	}
 
 	for _, installment := range wanted {
-		amount := emiDueAmount(payer, installment.Seq, firstSeq)
+		amount := emiDueAmount(payer, installment.Seq, firstSeq, installment.Amount)
 		payBy := emiPayByDate(installment.DueDate, payer.PayByDay)
 
 		due, has := dueByInstallment[installment.ID]
@@ -254,7 +262,7 @@ func billEMIPayerDue(tx *gorm.DB, plan models.CardEMIPlan, payer models.EMIPlanP
 		due = models.EMIPayerDue{
 			PayerID: payer.ID, InstallmentID: &installment.ID, Seq: installment.Seq,
 			PayBy:  emiPayByDate(installment.DueDate, payer.PayByDay),
-			Amount: emiDueAmount(payer, installment.Seq, firstSeq),
+			Amount: emiDueAmount(payer, installment.Seq, firstSeq, installment.Amount),
 		}
 		if err := tx.Create(&due).Error; err != nil {
 			return err
@@ -829,6 +837,7 @@ type emiPayerView struct {
 	MonthlyAmount      models.Money `json:"monthly_amount"`
 	FirstMonthExtra    models.Money `json:"first_month_extra"`
 	PayByDay           int          `json:"pay_by_day"`
+	FollowCard         bool         `json:"follow_card"`
 	RequestedAt        *time.Time   `json:"requested_at,omitempty"`
 	RespondedAt        *time.Time   `json:"responded_at,omitempty"`
 	RemindersMuted     bool         `json:"reminders_muted"`
@@ -859,10 +868,12 @@ type emiRequestView struct {
 	MonthlyAmount   models.Money `json:"monthly_amount"`
 	FirstMonthExtra models.Money `json:"first_month_extra"`
 	PayByDay        int          `json:"pay_by_day"`
-	TenureMonths    int          `json:"tenure_months"`
-	RemindersMuted  bool         `json:"reminders_muted"`
-	RequestedAt     *time.Time   `json:"requested_at,omitempty"`
-	RespondedAt     *time.Time   `json:"responded_at,omitempty"`
+	// The months differ by a little, so MonthlyAmount reads "about".
+	AmountVaries   bool       `json:"amount_varies"`
+	TenureMonths   int        `json:"tenure_months"`
+	RemindersMuted bool       `json:"reminders_muted"`
+	RequestedAt    *time.Time `json:"requested_at,omitempty"`
+	RespondedAt    *time.Time `json:"responded_at,omitempty"`
 	emiPayerTotals
 	Dues []emiPayerDueView `json:"dues"`
 }
@@ -1008,7 +1019,7 @@ func buildEMIPayerView(db *gorm.DB, plan models.CardEMIPlan, payer models.EMIPla
 		ID: payer.ID, PlanID: payer.PlanID, GroupID: payer.GroupID, FriendID: payer.FriendID,
 		CounterpartyUserID: payer.CounterpartyUserID, Status: payer.Status,
 		MonthlyAmount: payer.MonthlyAmount, FirstMonthExtra: payer.FirstMonthExtra,
-		PayByDay: payer.PayByDay, RequestedAt: payer.RequestedAt, RespondedAt: payer.RespondedAt,
+		PayByDay: payer.PayByDay, FollowCard: payer.FollowCard, RequestedAt: payer.RequestedAt, RespondedAt: payer.RespondedAt,
 		RemindersMuted: payer.RemindersMuted, LastViewedAt: payer.LastViewedAt,
 		Reach: emiPayerReach(db, payer), emiPayerTotals: totals, Dues: dues,
 	}
@@ -1057,7 +1068,7 @@ func buildEMIRequestView(db *gorm.DB, payer models.EMIPlanPayer, viewerID uint, 
 		ID: payer.ID, Title: plan.Title, Merchant: plan.Merchant,
 		OwnerName: displayNameForUser(owner), GroupID: payer.GroupID, Status: payer.Status,
 		Currency: normalizedSplitCurrency(plan.Currency), MonthlyAmount: payer.MonthlyAmount,
-		FirstMonthExtra: payer.FirstMonthExtra, PayByDay: payer.PayByDay,
+		FirstMonthExtra: payer.FirstMonthExtra, PayByDay: payer.PayByDay, AmountVaries: payer.FollowCard,
 		TenureMonths: plan.TenureMonths, RemindersMuted: payer.RemindersMuted,
 		RequestedAt: payer.RequestedAt, RespondedAt: payer.RespondedAt,
 		emiPayerTotals: totals, Dues: dues,

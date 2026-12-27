@@ -489,7 +489,7 @@ func sendEMIPayerRequest(db *gorm.DB, payer models.EMIPlanPayer, now time.Time) 
 	}
 
 	title := strings.TrimSpace(plan.Title)
-	body := fmt.Sprintf("%s · %s a month. Accept if this is right.", title, rupeesForCopy(payer.MonthlyAmount))
+	body := fmt.Sprintf("%s · %s a month. Accept if this is right.", title, emiMonthlyCopy(payer))
 	notification := models.Notification{
 		UserID: *payer.CounterpartyUserID, Type: emiNotificationRequest,
 		Title:     fmt.Sprintf("%s added you to an EMI", displayNameForUser(owner)),
@@ -502,11 +502,20 @@ func sendEMIPayerRequest(db *gorm.DB, payer models.EMIPlanPayer, now time.Time) 
 			months = "month"
 		}
 		body = fmt.Sprintf("%s · %s a month for %d %s, from %s. Accept if this is right.",
-			title, rupeesForCopy(payer.MonthlyAmount), len(dues), months, dateForCopy(dues[0].PayBy, now))
+			title, emiMonthlyCopy(payer), len(dues), months, dateForCopy(dues[0].PayBy, now))
 		notification.DueDate = datePointer(dues[0].PayBy)
 	}
 	notification.Body = body
 	return createEMINotification(db, notification)
+}
+
+// emiMonthlyCopy is "₹5,000", or "about ₹10,147" when each month follows what
+// the card bills and GST makes them differ.
+func emiMonthlyCopy(payer models.EMIPlanPayer) string {
+	if payer.FollowCard {
+		return "about " + rupeesForCopy(payer.MonthlyAmount)
+	}
+	return rupeesForCopy(payer.MonthlyAmount)
 }
 
 // notifyEMIPayerAnswered tells the owner what the friend said.
@@ -523,7 +532,7 @@ func notifyEMIPayerAnswered(db *gorm.DB, payer models.EMIPlanPayer, accepted boo
 		notification.Type = emiNotificationAccepted
 		notification.Title = fmt.Sprintf("%s accepted the EMI", friend)
 		notification.Body = fmt.Sprintf("%s · %s a month. Finnri will remind %s each month.",
-			strings.TrimSpace(plan.Title), rupeesForCopy(payer.MonthlyAmount), friend)
+			strings.TrimSpace(plan.Title), emiMonthlyCopy(payer), friend)
 	} else {
 		notification.Type = emiNotificationDeclined
 		notification.Title = fmt.Sprintf("%s said this EMI is not theirs", friend)

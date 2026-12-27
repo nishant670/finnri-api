@@ -22,6 +22,7 @@ const (
 	uploadScopeSplitBill  = "split_bill"
 	uploadScopeGroupPhoto = "group_photo"
 	uploadScopeFeedback   = "feedback"
+	uploadScopeEMILetter  = "emi_letter"
 )
 
 // ownerlessUploadWindow is how long a file with no known owner and no record may

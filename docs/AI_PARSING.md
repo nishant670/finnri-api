@@ -18,6 +18,7 @@ Updated 2026-11-30.
 | Voice | `POST /v1/parse` with `audio` | `OPENAI_WHISPER_MODEL`, `gpt-4o-mini-transcribe`, then the text model | Priced by length; voice can be required to come from the app (`voice_verify.go`) |
 | Speak your day | `POST /v1/parse` with `multi=1` | text model, `prompt_batch.txt` | Up to 10 drafts in one tray |
 | Bill scan, many bills | receipt routes (`receipt_parse.go`, `receipt_batch.go`) | `OPENAI_VISION_MODEL`, `gpt-4.1-mini` | One read per image |
+| EMI letter, any bank | `emi_letter.go`, `emi_letter_handlers.go` | text model for a PDF, `OPENAI_VISION_MODEL` for screenshots | The model copies facts; GST, fees, the rate check and missing months are worked out in code |
 | Card statements | `/v1/statements/*` | text or vision model | PDF (layout reader first, `card_statement_layout.go`), screenshots, SMS/email alerts |
 | Ask Finnri | `parse_query*.go`, `parse_intent.go` | text model | Usage labelled `intent=question` |
 

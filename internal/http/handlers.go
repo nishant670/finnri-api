@@ -344,7 +344,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		// Card EMI plans
 		authorized.GET("/accounts/:id/emi-plans", s.listCardEMIPlans)
 		authorized.POST("/accounts/:id/emi-plans", s.createCardEMIPlan)
+		authorized.POST("/emi-letters/read", aiReadUploadLimits(cfg, aiReadBudget(cfg.ReqTimeoutSec)), rateLimit(cfg, "ai"), s.readEMILetter)
 		authorized.GET("/emi-plans/with-payer", s.listEMIPlansWithPayer)
+		authorized.POST("/emi-plans/:id/letter", s.addEMIPlanLetter)
 		authorized.GET("/emi-plans/:id", s.getCardEMIPlan)
 		authorized.POST("/emi-plans/:id/foreclose", s.forecloseCardEMIPlan)
 		authorized.DELETE("/emi-plans/:id", s.deleteCardEMIPlan)
@@ -556,6 +558,9 @@ func skipsStaticBearer(path string) bool {
 		// One month of a friend's EMI: "/v1/emi-payer-dues/:id/paid" and its
 		// siblings are not under "/v1/emi-plans".
 		strings.HasPrefix(path, "/v1/emi-payer-dues") ||
+		// "/v1/emi-adjustments" and "/v1/emi-adjustment-months".
+		strings.HasPrefix(path, "/v1/emi-adjustment") ||
+		strings.HasPrefix(path, "/v1/emi-letters") ||
 		strings.HasPrefix(path, "/v1/notifications") ||
 		strings.HasPrefix(path, "/v1/feedback") ||
 		// Usage events from the app's queue. "/v1/events" above is occasions.
@@ -2356,6 +2361,14 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			return err
 		}
 		for _, files := range feedbackAttachments {
+			attachments = append(attachments, files...)
+		}
+
+		var emiLetters []models.StringArray
+		if err := tx.Model(&models.CardEMIPlan{}).Where("user_id = ?", user.ID).Pluck("letter_files", &emiLetters).Error; err != nil {
+			return err
+		}
+		for _, files := range emiLetters {
 			attachments = append(attachments, files...)
 		}
 

@@ -269,6 +269,8 @@ func uploadLookupIndexStatements() []string {
 			ON split_groups USING gin (photo_url gin_trgm_ops)`,
 		`CREATE INDEX IF NOT EXISTS idx_feedbacks_attachments_trgm
 			ON feedbacks USING gin ((attachments::text) gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_card_emi_plans_letter_files_trgm
+			ON card_emi_plans USING gin ((letter_files::text) gin_trgm_ops)`,
 	}
 }
 
@@ -2471,6 +2473,13 @@ func coreSchemaStatements() []string {
 			FOREIGN KEY (emi_offset_id) REFERENCES emi_offsets(id) ON DELETE SET NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_split_settlements_emi_offset
 			ON split_settlements (emi_offset_id) WHERE emi_offset_id IS NOT NULL`,
+		// An EMI from the bank's letter: see migrations/0108_add_emi_letters.sql.
+		`ALTER TABLE card_emi_installments
+			ADD COLUMN IF NOT EXISTS charges_part NUMERIC(19,2) NOT NULL DEFAULT 0`,
+		`ALTER TABLE card_emi_plans
+			ADD COLUMN IF NOT EXISTS letter_files JSONB NOT NULL DEFAULT '[]'::jsonb`,
+		`ALTER TABLE emi_plan_payers
+			ADD COLUMN IF NOT EXISTS follow_card BOOLEAN NOT NULL DEFAULT FALSE`,
 		// See migrations/0104_add_split_auto_reminders.sql (SPL-AUTOREMIND).
 		`ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS auto_remind_off BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE TABLE IF NOT EXISTS split_reminder_cycles (

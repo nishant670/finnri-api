@@ -64,6 +64,7 @@ type captureCreditsResponse struct {
 	Receipt              int `json:"receipt"`
 	StatementPDF         int `json:"statement_pdf"`
 	StatementScreenshots int `json:"statement_screenshots"`
+	EMILetter            int `json:"emi_letter"`
 }
 
 func captureCredits() captureCreditsResponse {
@@ -79,6 +80,7 @@ func captureCredits() captureCreditsResponse {
 		Receipt:              cost(ai.ActionTransactionParseReceipt),
 		StatementPDF:         cost(ai.ActionStatementPDFRead),
 		StatementScreenshots: cost(ai.ActionFutureAIStatementImport),
+		EMILetter:            cost(ai.ActionEMILetterRead),
 	}
 }
 

@@ -348,7 +348,11 @@ func emiEntryCategory(category string) string {
 }
 
 func emiInstallmentNote(plan models.CardEMIPlan, installment models.CardEMIInstallment) string {
-	return "EMI " + strconv.Itoa(installment.Seq) + " of " + strconv.Itoa(plan.TenureMonths) +
+	note := "EMI " + strconv.Itoa(installment.Seq) + " of " + strconv.Itoa(plan.TenureMonths) +
 		" · ₹" + installment.PrincipalPart.String() + " principal, ₹" +
 		installment.InterestPart.String() + " interest"
+	if installment.ChargesPart.IsPositive() {
+		note += ", ₹" + installment.ChargesPart.String() + " GST and fees"
+	}
+	return note
 }

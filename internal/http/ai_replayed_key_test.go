@@ -54,6 +54,12 @@ func (p providerSpy) ReadStatementImages(context.Context, []ai.StatementImage, s
 func (p providerSpy) ParseStatementImages(context.Context, []ai.StatementImage, string, string) ([]byte, ai.Usage, error) {
 	return p.hit()
 }
+func (p providerSpy) ReadEMILetterText(context.Context, string, string) ([]byte, ai.Usage, error) {
+	return p.hit()
+}
+func (p providerSpy) ReadEMILetterImages(context.Context, []ai.StatementImage, string) ([]byte, ai.Usage, error) {
+	return p.hit()
+}
 func (p providerSpy) ParseStatementAlert(context.Context, string, string) ([]byte, ai.Usage, error) {
 	return p.hit()
 }
@@ -142,6 +148,9 @@ var aiRoutes = []struct {
 		request := multipartAIRequest(t, "images", "page1.png", receiptTestPNG, nil)
 		request.needsCard, request.needsStatement = true, true
 		return request
+	}},
+	{"EMI letter", (*Server).readEMILetter, func(t *testing.T) aiRouteRequest {
+		return multipartAIRequest(t, "images", "page1.png", receiptTestPNG, nil)
 	}},
 	{"statement alert", (*Server).importCardStatementAlert, func(t *testing.T) aiRouteRequest {
 		return aiRouteRequest{
