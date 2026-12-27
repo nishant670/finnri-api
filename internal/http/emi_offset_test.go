@@ -374,7 +374,11 @@ func TestBothWaysTakingAMonthBack(t *testing.T) {
 			if len(emiNotificationsOfType(t, f.owner.ID, emiNotificationOffsetUndone)) != 1 {
 				t.Fatal("the other person was not told")
 			}
-			// That month is left alone; the next adjusts as usual.
+			// That month is left alone, and the card names the next one.
+			views, err := buildEMIAdjustments(database.DB, f.owner.ID, emiTestTime("2026-08-13", 11))
+			if err != nil || len(views) != 1 || views[0].Next == nil || views[0].Next.Month != "2026-09" {
+				t.Fatalf("next month %#v, %v", views, err)
+			}
 			f.sweep(t, "2026-08-13")
 			if liveOffsets(t) != 0 {
 				t.Fatal("adjusted a month somebody had undone")

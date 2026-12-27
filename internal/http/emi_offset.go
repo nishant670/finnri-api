@@ -146,17 +146,10 @@ type emiOffsetMatch struct {
 func planEMIOffsets(low, high []emiOffsetDue, earlier []models.EMIOffset, today string) []emiOffsetMatch {
 	type pair struct{ low, high uint }
 	done := map[pair]bool{}
-	undone := map[uint]bool{}
+	undone := undoneEMIOffsetDues(earlier)
 	for _, offset := range earlier {
 		if offset.LowDueID != nil && offset.HighDueID != nil {
 			done[pair{*offset.LowDueID, *offset.HighDueID}] = true
-		}
-		if offset.UndoneAt != nil && offset.UndoneBy != nil {
-			for _, id := range []*uint{offset.LowDueID, offset.HighDueID} {
-				if id != nil {
-					undone[*id] = true
-				}
-			}
 		}
 	}
 
@@ -176,11 +169,7 @@ func planEMIOffsets(low, high []emiOffsetDue, earlier []models.EMIOffset, today 
 		if !emiOffsetReady(min(lows[0].due.PayBy, highs[0].due.PayBy), today) {
 			continue
 		}
-		skip := false
-		for _, item := range append(append([]emiOffsetDue(nil), lows...), highs...) {
-			skip = skip || undone[item.due.ID]
-		}
-		if skip {
+		if anyEMIOffsetUndone(undone, lows, highs) {
 			continue
 		}
 		for i := range lows {
@@ -196,6 +185,42 @@ func planEMIOffsets(low, high []emiOffsetDue, earlier []models.EMIOffset, today 
 		}
 	}
 	return matches
+}
+
+// undoneEMIOffsetDues is the months somebody took back by hand.
+func undoneEMIOffsetDues(earlier []models.EMIOffset) map[uint]bool {
+	undone := map[uint]bool{}
+	for _, offset := range earlier {
+		if offset.UndoneAt == nil || offset.UndoneBy == nil {
+			continue
+		}
+		for _, id := range []*uint{offset.LowDueID, offset.HighDueID} {
+			if id != nil {
+				undone[*id] = true
+			}
+		}
+	}
+	return undone
+}
+
+func loadUndoneEMIOffsetDues(db *gorm.DB, agreementID uint) (map[uint]bool, error) {
+	if agreementID == 0 {
+		return nil, nil
+	}
+	var earlier []models.EMIOffset
+	err := db.Where("agreement_id = ? AND undone_by IS NOT NULL", agreementID).Find(&earlier).Error
+	return undoneEMIOffsetDues(earlier), err
+}
+
+func anyEMIOffsetUndone(undone map[uint]bool, sides ...[]emiOffsetDue) bool {
+	for _, side := range sides {
+		for _, item := range side {
+			if undone[item.due.ID] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func emiOffsetReady(firstPayBy, today string) bool {

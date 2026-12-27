@@ -3,6 +3,7 @@ package http
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -83,11 +84,14 @@ func summariseEMIOffsetSide(dues []emiOffsetDue, readerOwnsPlans bool) []emiAdju
 	return emis
 }
 
-func nextEMIAdjustmentMonth(theyPay, youPay []emiOffsetDue) *emiAdjustmentMonth {
+// nextEMIAdjustmentMonth is the first month that would be adjusted. A month
+// somebody undid by hand is passed over, as planEMIOffsets does.
+func nextEMIAdjustmentMonth(theyPay, youPay []emiOffsetDue, undone map[uint]bool) *emiAdjustmentMonth {
 	theirs, yours := emiOffsetByMonth(theyPay), emiOffsetByMonth(youPay)
 	next := ""
 	for month := range theirs {
-		if len(yours[month]) > 0 && (next == "" || month < next) {
+		if len(yours[month]) > 0 && (next == "" || month < next) &&
+			!anyEMIOffsetUndone(undone, theirs[month], yours[month]) {
 			next = month
 		}
 	}
@@ -180,7 +184,11 @@ func buildEMIAdjustments(db *gorm.DB, readerID uint, now time.Time) ([]emiAdjust
 		view.FriendName = emiOffsetPersonName(db, readerID, otherID)
 		view.TheyPay = summariseEMIOffsetSide(theyPay, true)
 		view.YouPay = summariseEMIOffsetSide(youPay, false)
-		view.Next = nextEMIAdjustmentMonth(theyPay, youPay)
+		undone, err := loadUndoneEMIOffsetDues(db, agreement.ID)
+		if err != nil {
+			return nil, err
+		}
+		view.Next = nextEMIAdjustmentMonth(theyPay, youPay, undone)
 		views = append(views, view)
 	}
 	return views, nil
@@ -337,7 +345,11 @@ func (s *Server) askEMIAdjustment(c *gin.Context) {
 	case accepted:
 		s.emiAdjustmentAccepted(agreement, userID, now)
 	case asked:
-		notifyEMIAdjustmentAsked(agreement.ID, otherID, userID, nextEMIAdjustmentMonth(youPay, theyPay))
+		undone, err := loadUndoneEMIOffsetDues(database.DB, agreement.ID)
+		if err != nil {
+			log.Printf("emi offset agreement %d: could not read undone months: %v", agreement.ID, err)
+		}
+		notifyEMIAdjustmentAsked(agreement.ID, otherID, userID, nextEMIAdjustmentMonth(youPay, theyPay, undone))
 	}
 	s.respondWithEMIAdjustments(c, http.StatusOK)
 }
