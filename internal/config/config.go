@@ -36,10 +36,14 @@ type Config struct {
 	// created at or after it get it (W4). Zero (FIRST_WEEK_SINCE unset or
 	// unreadable) turns the ritual off.
 	FirstWeekSince time.Time
-	OpenAIKey      string
-	OpenAIBaseURL  string
-	OpenAILlmModel string
-	OpenAIWhisper  string
+	// EMIAdjustEnabled turns on setting two friends' EMIs against each other
+	// (EMIs both ways). Off, nobody can ask and no month is adjusted; what was
+	// already adjusted stays and can still be undone.
+	EMIAdjustEnabled bool
+	OpenAIKey        string
+	OpenAIBaseURL    string
+	OpenAILlmModel   string
+	OpenAIWhisper    string
 	// OpenAIVisionModel reads bill and receipt photos. It is separate from
 	// OpenAILlmModel because reading a photographed bill is the one job where
 	// the small text model falls short: gpt-4o-mini took the amount from an
@@ -278,6 +282,7 @@ func Load() *Config {
 		GuestSecretRequired:             atob("AUTH_GUEST_SECRET_REQUIRED", false),
 		TZDefault:                       getenv("TZ_DEFAULT", "Asia/Kolkata"),
 		FirstWeekSince:                  firstWeekSince(getenv("FIRST_WEEK_SINCE", "")),
+		EMIAdjustEnabled:                atob("EMI_ADJUST_ENABLED", false),
 		OpenAIKey:                       getenv("OPENAI_API_KEY", ""),
 		OpenAIBaseURL:                   getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
 		OpenAILlmModel:                  getenv("OPENAI_LLM_MODEL", "gpt-4o-mini"),

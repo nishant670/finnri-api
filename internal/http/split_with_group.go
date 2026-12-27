@@ -189,6 +189,8 @@ func groupSettledSince(tx *gorm.DB, group models.SplitGroup, billIDs []uint, sin
 	var settled int64
 	if err := tx.Model(&models.SplitSettlement{}).
 		Where("status <> ? AND created_at >= ?", models.SplitSettlementDenied, since).
+		// An EMI adjustment pays off nothing in this group.
+		Where("emi_offset_id IS NULL").
 		Where(involves).
 		Count(&settled).Error; err != nil {
 		return false, err

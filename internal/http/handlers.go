@@ -356,6 +356,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.POST("/emi-payer-dues/:id/received", s.markEMIPayerDueReceived)
 		authorized.POST("/emi-payer-dues/:id/nudged", s.markEMIPayerDueNudged)
 		authorized.POST("/emi-payer-dues/:id/paid", s.markEMIPayerDuePaid)
+		// EMIs both ways: two friends with an EMI on each other's card set one
+		// against the other each month. See emi_offset.go.
+		authorized.GET("/emi-adjustments", s.listEMIAdjustments)
+		authorized.POST("/emi-adjustments", jsonRequestLimits(cfg), s.askEMIAdjustment)
+		authorized.POST("/emi-adjustments/:id/accept", s.acceptEMIAdjustment)
+		authorized.POST("/emi-adjustments/:id/decline", s.declineEMIAdjustment)
+		authorized.POST("/emi-adjustments/:id/end", s.endEMIAdjustment)
+		authorized.POST("/emi-adjustment-months/:id/undo", s.undoEMIAdjustmentMonth)
 
 		// Insights
 		authorized.GET("/monthly-review", s.getMonthlyReview)

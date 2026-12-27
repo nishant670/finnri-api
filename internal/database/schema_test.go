@@ -172,6 +172,13 @@ func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
 		"ON emi_payer_reminders (due_id, stage)",
 		"REFERENCES emi_payer_dues(id) ON DELETE CASCADE",
 		"REFERENCES notifications(id) ON DELETE SET NULL",
+		// EMIs both ways (0107).
+		"CREATE TABLE IF NOT EXISTS emi_offset_agreements",
+		"CREATE TABLE IF NOT EXISTS emi_offsets",
+		"CHECK (status IN ('pending', 'accepted', 'declined', 'ended'))",
+		"ON emi_offsets (low_due_id, high_due_id)",
+		"ALTER TABLE split_settlements ADD COLUMN IF NOT EXISTS emi_offset_id BIGINT",
+		"REFERENCES emi_offsets(id) ON DELETE SET NULL",
 		// A retried "paid" / "received" is caught by this index.
 		"ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)",
 		"ON split_settlements (user_id, idempotency_key)",

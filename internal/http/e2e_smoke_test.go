@@ -461,6 +461,8 @@ func useSmokeDatabase(t *testing.T) {
 		&models.EMIPlanPayer{},
 		&models.EMIPayerDue{},
 		&models.EMIPayerReminder{},
+		&models.EMIOffsetAgreement{},
+		&models.EMIOffset{},
 		&models.RecurringCandidateDecision{},
 		&models.UserCategory{},
 		&models.AccountRule{},

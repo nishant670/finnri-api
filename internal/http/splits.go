@@ -174,7 +174,9 @@ type splitActivityItem struct {
 	GroupName string `json:"group_name,omitempty"`
 	// On settlement rows: when the other side confirmed or denied it.
 	RespondedAt *time.Time `json:"responded_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
+	// Set when the row is one half of an EMI adjustment: no money moved.
+	EMIOffsetID *uint     `json:"emi_offset_id,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 	// When this row last happened: added, edited, or — for a settlement —
 	// answered. The feed is ordered on it; see sortSplitActivity.
 	ActivityAt time.Time `json:"activity_at"`
@@ -2784,6 +2786,9 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		} else if direction == settlementDirectionUserPaidFriend {
 			title = fmt.Sprintf("You paid %s", fallbackSplitFriendName(counterpart))
 		}
+		if settlement.EMIOffsetID != nil {
+			title = fmt.Sprintf("EMI adjusted with %s", fallbackSplitFriendName(counterpart))
+		}
 		friendID := counterpart.ID
 		friendCopy := counterpart
 		// Whoever recorded it is the counterpart. Left empty, the friend's
@@ -2810,6 +2815,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 			PaymentMode: settlement.PaymentMode,
 			GroupName:   groupNameOf(settlement.GroupID),
 			RespondedAt: settlement.RespondedAt,
+			EMIOffsetID: settlement.EMIOffsetID,
 			CreatedAt:   settlement.CreatedAt,
 			ActivityAt:  latestTime(settlement.CreatedAt, settlement.RespondedAt),
 		})
@@ -2846,6 +2852,9 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 		} else if settlement.Direction == settlementDirectionUserPaidFriend {
 			title = fmt.Sprintf("You paid %s", fallbackSplitFriendName(settlement.Friend))
 		}
+		if settlement.EMIOffsetID != nil {
+			title = fmt.Sprintf("EMI adjusted with %s", fallbackSplitFriendName(settlement.Friend))
+		}
 		item := splitActivityItem{
 			ID:          fmt.Sprintf("settlement-%d", settlement.ID),
 			Type:        "settlement",
@@ -2861,6 +2870,7 @@ func (s *Server) listSplitActivity(c *gin.Context) {
 			PaymentMode: settlement.PaymentMode,
 			GroupName:   groupNameOf(settlement.GroupID),
 			RespondedAt: settlement.RespondedAt,
+			EMIOffsetID: settlement.EMIOffsetID,
 			CreatedAt:   settlement.CreatedAt,
 			ActivityAt:  latestTime(settlement.CreatedAt, settlement.RespondedAt),
 		}

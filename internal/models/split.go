@@ -469,6 +469,11 @@ type SplitSettlement struct {
 	// out on GroupID above.
 	CounterpartyUserID *uint      `json:"counterparty_user_id,omitempty"`
 	RespondedAt        *time.Time `json:"responded_at,omitempty"`
+	// EMIOffsetID marks one half of an EMI adjustment (EMIOffset): no money
+	// moved, and its other half is in the other EMI's group. Never remove one
+	// without the other: see undoEMIOffset. The foreign key and index are
+	// schema.go's.
+	EMIOffsetID *uint `gorm:"column:emi_offset_id" json:"emi_offset_id,omitempty"`
 	// Whose payment this is, named the way the reader names them. Response-only
 	// and filled for settlements the reader did not write — without it a
 	// decision prompt could only say that "a settlement" needs answering.

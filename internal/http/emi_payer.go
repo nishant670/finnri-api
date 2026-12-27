@@ -323,6 +323,12 @@ func deleteEMIPayerDues(tx *gorm.DB, dueIDs []uint) error {
 	if len(dueIDs) == 0 {
 		return nil
 	}
+	if err := undoEMIOffsetsForDues(tx, dueIDs); err != nil {
+		return err
+	}
+	if err := detachEMIOffsetsFromDues(tx, dueIDs); err != nil {
+		return err
+	}
 	if err := resolveEMIDueNotifications(tx, dueIDs, nil); err != nil {
 		return err
 	}
@@ -353,6 +359,9 @@ func deleteUnbilledEMIPayerDues(tx *gorm.DB, payerID uint) error {
 		}
 	}
 	if len(kept) > 0 {
+		if err := undoEMIOffsetsForDues(tx, kept); err != nil {
+			return err
+		}
 		if err := tx.Where("due_id IN ?", kept).Delete(&models.EMIPayerReminder{}).Error; err != nil {
 			return err
 		}
@@ -515,14 +524,21 @@ func removeEMIPayerForDeletedPlan(tx *gorm.DB, payer models.EMIPlanPayer) error 
 	if err := tx.Where("payer_id = ?", payer.ID).Order("seq ASC").Find(&dues).Error; err != nil {
 		return err
 	}
+	dueIDs := make([]uint, 0, len(dues))
+	for _, due := range dues {
+		dueIDs = append(dueIDs, due.ID)
+	}
+	// Before counting what was paid: an adjustment on a month that will never
+	// be billed is not a payment of the months that were.
+	if err := undoEMIOffsetsForDues(tx, dueIDs); err != nil {
+		return err
+	}
 	progress, err := loadEMIPayerProgress(tx, payer, dues)
 	if err != nil {
 		return err
 	}
 
-	dueIDs := make([]uint, 0, len(dues))
 	for _, due := range dues {
-		dueIDs = append(dueIDs, due.ID)
 		if due.SplitBillID == nil {
 			continue
 		}
@@ -566,6 +582,8 @@ type emiDueProgress struct {
 	PaidOn string
 	// The first waiting payment that reaches this month.
 	PendingSettlement *models.SplitSettlement
+	// The part of Paid that was set against the other person's EMI.
+	Adjustments []emiDueAdjustment
 }
 
 // loadEMIPayerProgress applies the group's settlements to the dues, oldest
@@ -655,6 +673,10 @@ func loadEMIPayerProgress(db *gorm.DB, payer models.EMIPlanPayer, dues []models.
 				}
 			} else {
 				state.Paid += taken
+				if item.settlement.EMIOffsetID != nil {
+					state.Adjustments = append(state.Adjustments,
+						emiDueAdjustment{OffsetID: *item.settlement.EMIOffsetID, Amount: taken})
+				}
 				if need == 0 {
 					state.PaidOn = item.settlement.Date
 				}
@@ -773,6 +795,9 @@ type emiPayerDueView struct {
 	DaysOverdue   int          `json:"days_overdue,omitempty"`
 
 	PendingSettlement *emiPendingSettlementView `json:"pending_settlement,omitempty"`
+	// What was set against the reader's or the friend's own EMI. Already
+	// inside paid_amount.
+	Adjustments []emiDueAdjustmentView `json:"adjustments,omitempty"`
 
 	// The owner's side only: what was sent to the friend, and the nudges.
 	LastReminder     *emiReminderView `json:"last_reminder,omitempty"`
@@ -864,6 +889,11 @@ func buildEMIDueViews(db *gorm.DB, payer models.EMIPlanPayer, tenure int, viewer
 		return nil, emiPayerTotals{}, err
 	}
 
+	adjustments, err := emiDueAdjustmentViews(db, payer, progress)
+	if err != nil {
+		return nil, emiPayerTotals{}, err
+	}
+
 	forOwner := viewerID == payer.UserID
 	remindersByDue := map[uint][]models.EMIPayerReminder{}
 	notificationRead := map[uint]bool{}
@@ -906,6 +936,7 @@ func buildEMIDueViews(db *gorm.DB, payer models.EMIPlanPayer, tenure int, viewer
 			Billed: due.SplitBillID != nil, SplitBillID: due.SplitBillID,
 			State:      emiDueState(due, state, today),
 			PaidAmount: state.Paid, PendingAmount: state.Pending, PaidOn: state.PaidOn,
+			Adjustments: adjustments[due.ID],
 		}
 		if due.InstallmentID != nil {
 			view.InstallmentID = *due.InstallmentID

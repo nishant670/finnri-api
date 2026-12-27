@@ -21,7 +21,7 @@ func StartBackgroundJobs(ctx context.Context, cfg *config.Config) <-chan struct{
 	startMaintenanceJobs(&jobs, cfg)
 	startSubscriptionAutomation(&jobs)
 	startRefundAutomation(&jobs)
-	startEMIPayerAutomation(&jobs)
+	startEMIPayerAutomation(&jobs, cfg)
 	startSplitAutoReminders(&jobs)
 	startCardStatementAutomation(&jobs)
 	startMonthlyReviewJob(&jobs, cfg)
