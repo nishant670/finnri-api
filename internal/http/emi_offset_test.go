@@ -225,6 +225,46 @@ func TestBothWaysWatchDueFirst(t *testing.T) {
 	}
 }
 
+// Adjusted before either card bills: neither group may read as a debt the
+// other way, and each month nets only once its own bill is in.
+func TestBothWaysBalancesWaitForTheBill(t *testing.T) {
+	f := newEMIBothWays(t)
+	f.agree(t)
+	groups := func(want map[uint]models.Money) {
+		t.Helper()
+		for user, sign := range map[uint]models.Money{f.owner.ID: 1, f.rahul.ID: -1} {
+			balances, err := buildSplitGroupBalances(database.DB, user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for groupID, amount := range want {
+				got := models.Money(0)
+				for _, value := range balances[groupID] {
+					got += value
+				}
+				if got != amount*sign {
+					t.Fatalf("user %d, group %d: %s, want %s", user, groupID, got, amount*sign)
+				}
+			}
+		}
+	}
+
+	f.sweep(t, "2026-08-07")
+	if liveOffsets(t) != 1 {
+		t.Fatal("not adjusted")
+	}
+	groups(map[uint]models.Money{f.phone.GroupID: 0, f.watch.GroupID: 0})
+	f.checkBalances(t, 0)
+
+	// The phone bills on the 10th, the watch on the 12th.
+	f.billBoth(t, "2026-08-10")
+	groups(map[uint]models.Money{f.phone.GroupID: rupees(3500), f.watch.GroupID: 0})
+	f.checkBalances(t, rupees(3500))
+	f.billBoth(t, "2026-08-12")
+	groups(map[uint]models.Money{f.phone.GroupID: rupees(3500), f.watch.GroupID: 0})
+	f.checkBalances(t, rupees(3500))
+}
+
 func TestBothWaysAmounts(t *testing.T) {
 	t.Run("equal", func(t *testing.T) {
 		f := newEMIBothWaysOn(t, func(t *testing.T) { useSmokeDatabase(t) }, "2026-08-10", "2026-08-12", 5000)

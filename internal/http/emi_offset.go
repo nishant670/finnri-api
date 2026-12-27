@@ -341,6 +341,20 @@ func writeEMIOffset(tx *gorm.DB, agreement models.EMIOffsetAgreement, match emiO
 	return true, nil
 }
 
+// emiOffsetCountsInLedger keeps an adjusted month out of the balances until the
+// card has billed it. The adjustment is written days ahead, before the first
+// reminder, while the month's own bill is not in the group yet: counted alone
+// it reads as a debt the other way ("you owe Rahul" on the phone Rahul pays
+// for). Each half waits for its own month. A month that is gone was billed,
+// or its adjustment would have been undone with it.
+const emiOffsetCountsInLedger = `NOT EXISTS (
+	SELECT 1 FROM emi_offsets
+	JOIN emi_payer_dues ON emi_payer_dues.id IN (emi_offsets.low_due_id, emi_offsets.high_due_id)
+	JOIN emi_plan_payers ON emi_plan_payers.id = emi_payer_dues.payer_id
+	WHERE emi_offsets.id = split_settlements.emi_offset_id
+		AND emi_plan_payers.group_id = split_settlements.group_id
+		AND emi_payer_dues.split_bill_id IS NULL)`
+
 // refreshAfterEMIOffset brings what hangs off a group's settlements up to date
 // after an adjustment is written or taken back.
 func refreshAfterEMIOffset(db *gorm.DB, groupID, friendID uint, now time.Time) {

@@ -3718,6 +3718,7 @@ func foldForeignGroupLedger(db *gorm.DB, userID uint) (
 		Where("group_id IN ?", groupIDs).
 		Where("user_id <> ?", userID).
 		Where("status <> ?", models.SplitSettlementDenied).
+		Where(emiOffsetCountsInLedger).
 		// A raw table read: GORM's soft delete does not reach it.
 		Where("deleted_at IS NULL").
 		Scan(&settlementRows).Error; err != nil {
@@ -3787,6 +3788,7 @@ func buildSplitGroupBalances(db *gorm.DB, userID uint) (map[uint]map[uint]models
 		Joins("JOIN split_groups ON split_groups.id = split_settlements.group_id").
 		Where("split_settlements.user_id = ?", userID).
 		Where("split_settlements.status <> ?", models.SplitSettlementDenied).
+		Where(emiOffsetCountsInLedger).
 		Where("split_settlements.deleted_at IS NULL").
 		Where("split_groups.archived = ?", false).
 		Scan(&ownSettlements).Error; err != nil {
@@ -3879,6 +3881,7 @@ func buildSplitBalances(db *gorm.DB, userID uint) ([]splitBalance, error) {
 		Joins("LEFT JOIN split_groups ON split_groups.id = split_settlements.group_id").
 		Where("split_settlements.user_id = ?", userID).
 		Where("split_settlements.status <> ?", models.SplitSettlementDenied).
+		Where(emiOffsetCountsInLedger).
 		Where("split_settlements.group_id IS NULL OR (split_groups.id IS NOT NULL AND split_groups.archived = ?)", false).
 		Find(&settlements).Error; err != nil {
 		return nil, err
