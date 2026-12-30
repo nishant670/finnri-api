@@ -240,6 +240,9 @@ func TestProductEventsAcceptKeptAndSMSInboxSteps(t *testing.T) {
 		{Name: "sms_texts_added", Label: "share"},
 		{Name: "sms_draft_kept", Label: "all"},
 		{Name: "sms_draft_ignored"},
+		{Name: "sms_texts_added", Label: "auto"},
+		{Name: "sms_auto_read", Label: "on"},
+		{Name: "sms_auto_read", Label: "lost"},
 	}
 	result := postProductEvents(t, router, token, events, http.StatusOK)
 	if result["accepted"] != float64(len(events)) || result["dropped"] != float64(0) {
@@ -249,6 +252,9 @@ func TestProductEventsAcceptKeptAndSMSInboxSteps(t *testing.T) {
 	result = postProductEvents(t, router, token, []productEventInput{
 		{Name: "sms_texts_added", Label: "Rs 450 debited from HDFC"},
 		{Name: "kept_line_shown", Label: "12,400"},
+		// Only the switch's own words.
+		{Name: "sms_auto_read", Label: "hdfcbk"},
+		{Name: "sms_auto_read"},
 	}, http.StatusOK)
 	if result["accepted"] != float64(0) {
 		t.Fatalf("a text or amount was stored as a label: %v", result)
