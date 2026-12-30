@@ -56,6 +56,7 @@ func TestRuntimeSchemaIncludesDataIntegrityConstraints(t *testing.T) {
 		"idx_split_bills_attachment_trgm",
 		"idx_split_groups_photo_url_trgm",
 		"idx_feedbacks_attachments_trgm",
+		"idx_card_emi_plans_letter_files_trgm",
 		"CREATE TABLE IF NOT EXISTS card_products",
 		"card_products_tone_check",
 		"card_products_orientation_check",
@@ -172,6 +173,17 @@ func TestEMIPayerSchemaMatchesWhatTheServerWrites(t *testing.T) {
 		"ON emi_payer_reminders (due_id, stage)",
 		"REFERENCES emi_payer_dues(id) ON DELETE CASCADE",
 		"REFERENCES notifications(id) ON DELETE SET NULL",
+		// An EMI from the bank's letter (0108).
+		"ADD COLUMN IF NOT EXISTS charges_part NUMERIC(19,2) NOT NULL DEFAULT 0",
+		"ADD COLUMN IF NOT EXISTS letter_files JSONB NOT NULL DEFAULT '[]'::jsonb",
+		"ADD COLUMN IF NOT EXISTS follow_card BOOLEAN NOT NULL DEFAULT FALSE",
+		// EMIs both ways (0107).
+		"CREATE TABLE IF NOT EXISTS emi_offset_agreements",
+		"CREATE TABLE IF NOT EXISTS emi_offsets",
+		"CHECK (status IN ('pending', 'accepted', 'declined', 'ended'))",
+		"ON emi_offsets (low_due_id, high_due_id)",
+		"ALTER TABLE split_settlements ADD COLUMN IF NOT EXISTS emi_offset_id BIGINT",
+		"REFERENCES emi_offsets(id) ON DELETE SET NULL",
 		// A retried "paid" / "received" is caught by this index.
 		"ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)",
 		"ON split_settlements (user_id, idempotency_key)",
@@ -269,7 +281,7 @@ func TestAccountLinkSchemaMatchesWhatTheServerWrites(t *testing.T) {
 // ride along with the extension, whose failure is swallowed.
 func TestUploadLookupIndexesAreBuiltOneStatementAtATime(t *testing.T) {
 	statements := uploadLookupIndexStatements()
-	if len(statements) != 4 {
+	if len(statements) != 5 {
 		t.Fatalf("%d index statements, want one per table", len(statements))
 	}
 	for _, statement := range statements {

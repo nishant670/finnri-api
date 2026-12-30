@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -339,7 +340,8 @@ func safeUploadName(raw string) (string, bool) {
 // this, every image request loaded all of a user's attachments, and every
 // group photo in the database, to find one.
 func userCanReadUpload(userID uint, name string) bool {
-	return userOwnsEntryUpload(userID, name) || userCanReadSplitBillReceipt(userID, name) || userCanReadSplitGroupPhoto(userID, name)
+	return userOwnsEntryUpload(userID, name) || userCanReadSplitBillReceipt(userID, name) || userCanReadSplitGroupPhoto(userID, name) ||
+		userOwnsEMILetter(userID, name)
 }
 
 func userOwnsEntryUpload(userID uint, name string) bool {
@@ -356,6 +358,20 @@ func userOwnsEntryUpload(userID uint, name string) bool {
 		}
 	}
 	return false
+}
+
+// userOwnsEMILetter: a bank's letter carries the owner's address and loan
+// number, so only the plan's owner reads it, never the friend paying it back.
+func userOwnsEMILetter(userID uint, name string) bool {
+	var letters []models.StringArray
+	if err := database.DB.Model(&models.CardEMIPlan{}).
+		Where("user_id = ? AND CAST(letter_files AS TEXT) LIKE ?", userID, "%"+name+"%").
+		Pluck("letter_files", &letters).Error; err != nil {
+		return false
+	}
+	return slices.ContainsFunc(letters, func(files models.StringArray) bool {
+		return slices.ContainsFunc(files, func(value string) bool { return namesUpload(value, name) })
+	})
 }
 
 // userCanReadSplitGroupPhoto matches the photo to a group and then asks the

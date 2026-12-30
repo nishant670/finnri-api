@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
+	"finnri/internal/config"
 	"finnri/internal/database"
 	"finnri/internal/models"
 	"finnri/internal/monitoring"
@@ -141,17 +142,34 @@ func emiGroupActionURL(groupID uint) string {
 // of StartRefundAutomation. Everything it sends is claimed through a unique
 // index or a guarded update first, so a minute ticker can revisit the same
 // rows forever.
-func startEMIPayerAutomation(jobs *backgroundJobs) {
+func startEMIPayerAutomation(jobs *backgroundJobs, cfg *config.Config) {
 	jobs.start("emi_payer_reminders", time.Minute, func() {
-		if _, err := syncEMIPayerReminders(time.Now()); err != nil {
+		if _, err := syncEMIPayers(time.Now(), cfg.EMIAdjustEnabled); err != nil {
 			monitoring.ReportFailure("emi_payer_reminders", err)
 		}
 	})
 }
 
-// syncEMIPayerReminders walks every payer whose months are still building up
+// syncEMIPayers is one run of the sweep. EMIs both ways are adjusted for every
+// pair first, before anybody is reminded: one friend's reminder must not go
+// out with the full amount because the other friend's EMI comes later in the
+// list. A pair that could not be adjusted is not reminded this time.
+func syncEMIPayers(now time.Time, adjust bool) (int, error) {
+	var held map[uint]bool
+	if adjust {
+		var err error
+		if held, err = applyEMIOffsets(now); err != nil {
+			return 0, err
+		}
+	}
+	return syncEMIPayerRemindersExcept(now, held)
+}
+
+func syncEMIPayerReminders(now time.Time) (int, error) { return syncEMIPayers(now, false) }
+
+// syncEMIPayerRemindersExcept walks every payer whose months are still building up
 // and sends whatever has come due. It returns how many notifications it made.
-func syncEMIPayerReminders(now time.Time) (int, error) {
+func syncEMIPayerRemindersExcept(now time.Time, held map[uint]bool) (int, error) {
 	var payers []models.EMIPlanPayer
 	if err := database.DB.
 		Where("status IN ?", []string{models.EMIPayerPending, models.EMIPayerAccepted}).
@@ -161,6 +179,9 @@ func syncEMIPayerReminders(now time.Time) (int, error) {
 	}
 	sent := 0
 	for index := range payers {
+		if held[payers[index].ID] {
+			continue
+		}
 		count, err := syncEMIPayerReminderFor(database.DB, &payers[index], now)
 		sent += count
 		if err != nil {
@@ -284,6 +305,10 @@ func syncEMIPayerReminderFor(db *gorm.DB, payer *models.EMIPlanPayer, now time.T
 		for _, id := range read {
 			notificationRead[id] = true
 		}
+	}
+
+	if copyFor.adjusted, err = emiDueAdjustmentViews(db, *payer, progress); err != nil {
+		return sent, err
 	}
 
 	reach := emiPayerReach(db, *payer)
@@ -464,7 +489,7 @@ func sendEMIPayerRequest(db *gorm.DB, payer models.EMIPlanPayer, now time.Time) 
 	}
 
 	title := strings.TrimSpace(plan.Title)
-	body := fmt.Sprintf("%s · %s a month. Accept if this is right.", title, rupeesForCopy(payer.MonthlyAmount))
+	body := fmt.Sprintf("%s · %s a month. Accept if this is right.", title, emiMonthlyCopy(payer))
 	notification := models.Notification{
 		UserID: *payer.CounterpartyUserID, Type: emiNotificationRequest,
 		Title:     fmt.Sprintf("%s added you to an EMI", displayNameForUser(owner)),
@@ -477,11 +502,20 @@ func sendEMIPayerRequest(db *gorm.DB, payer models.EMIPlanPayer, now time.Time) 
 			months = "month"
 		}
 		body = fmt.Sprintf("%s · %s a month for %d %s, from %s. Accept if this is right.",
-			title, rupeesForCopy(payer.MonthlyAmount), len(dues), months, dateForCopy(dues[0].PayBy, now))
+			title, emiMonthlyCopy(payer), len(dues), months, dateForCopy(dues[0].PayBy, now))
 		notification.DueDate = datePointer(dues[0].PayBy)
 	}
 	notification.Body = body
 	return createEMINotification(db, notification)
+}
+
+// emiMonthlyCopy is "₹5,000", or "about ₹10,147" when each month follows what
+// the card bills and GST makes them differ.
+func emiMonthlyCopy(payer models.EMIPlanPayer) string {
+	if payer.FollowCard {
+		return "about " + rupeesForCopy(payer.MonthlyAmount)
+	}
+	return rupeesForCopy(payer.MonthlyAmount)
 }
 
 // notifyEMIPayerAnswered tells the owner what the friend said.
@@ -498,7 +532,7 @@ func notifyEMIPayerAnswered(db *gorm.DB, payer models.EMIPlanPayer, accepted boo
 		notification.Type = emiNotificationAccepted
 		notification.Title = fmt.Sprintf("%s accepted the EMI", friend)
 		notification.Body = fmt.Sprintf("%s · %s a month. Finnri will remind %s each month.",
-			strings.TrimSpace(plan.Title), rupeesForCopy(payer.MonthlyAmount), friend)
+			strings.TrimSpace(plan.Title), emiMonthlyCopy(payer), friend)
 	} else {
 		notification.Type = emiNotificationDeclined
 		notification.Title = fmt.Sprintf("%s said this EMI is not theirs", friend)
@@ -713,6 +747,8 @@ type emiReminderCopy struct {
 	owner  string
 	friend string
 	now    time.Time
+	// What was set against the owner's own EMI with this friend, by due.
+	adjusted map[uint][]emiDueAdjustmentView
 }
 
 func (r emiReminderCopy) payer(due models.EMIPayerDue, stage, today string) (string, string) {
@@ -720,16 +756,21 @@ func (r emiReminderCopy) payer(due models.EMIPayerDue, stage, today string) (str
 	amount := rupeesForCopy(due.Amount)
 	what := strings.TrimSpace(r.plan.Title)
 	when := dateForCopy(due.PayBy, r.now)
+	// Why it is less than the month's full amount.
+	after := emiAdjustedCopy(r.adjusted[due.ID])
+	if after != "" {
+		after = ", " + after
+	}
 	switch stage {
 	case models.EMIReminderDueSoon:
 		return fmt.Sprintf("%s to %s", label, r.owner),
-			fmt.Sprintf("%s for %s is due on %s.", amount, what, when)
+			fmt.Sprintf("%s for %s is due on %s%s.", amount, what, when, after)
 	case models.EMIReminderDue:
 		return fmt.Sprintf("%s to %s is due today", label, r.owner),
-			fmt.Sprintf("%s for %s. Mark it paid once you have sent it.", amount, what)
+			fmt.Sprintf("%s for %s%s. Mark it paid once you have sent it.", amount, what, after)
 	default:
 		return fmt.Sprintf("%s to %s is overdue", label, r.owner),
-			fmt.Sprintf("%s for %s was due on %s. %s.", amount, what, when, overdueByCopy(daysBetween(due.PayBy, today)))
+			fmt.Sprintf("%s for %s was due on %s%s. %s.", amount, what, when, after, overdueByCopy(daysBetween(due.PayBy, today)))
 	}
 }
 
@@ -854,6 +895,9 @@ func stopEMIPayerForLeavingMember(db *gorm.DB, groupID, memberUserID uint) {
 		err := db.Transaction(func(tx *gorm.DB) error {
 			changed, err := closeEMIPayer(tx, payer, models.EMIPayerStopped)
 			stopped = changed
+			if err == nil && changed {
+				_, _, err = endEMIOffsetAgreement(tx, payer.UserID, memberUserID)
+			}
 			return err
 		})
 		if err != nil || !stopped {
@@ -955,6 +999,16 @@ func endEMIPayersForArchivedGroup(tx *gorm.DB, groupID uint) error {
 				return err
 			}
 		}
+		// Every adjustment made here goes, billed or not: this group's half is
+		// deleted with it, so the other half cannot stay.
+		if err := undoEMIOffsetsForGroup(tx, groupID); err != nil {
+			return err
+		}
+		if payer.CounterpartyUserID != nil {
+			if _, _, err := endEMIOffsetAgreement(tx, payer.UserID, *payer.CounterpartyUserID); err != nil {
+				return err
+			}
+		}
 		if err := deleteEMIPayerDues(tx, dueIDs); err != nil {
 			return err
 		}
@@ -978,6 +1032,11 @@ func endEMIPayersForArchivedFriend(tx *gorm.DB, ownerID, friendID uint) error {
 		if err := endEMIPayer(tx, &payers[index]); err != nil {
 			return err
 		}
+		if other := payers[index].CounterpartyUserID; other != nil {
+			if _, _, err := endEMIOffsetAgreement(tx, ownerID, *other); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -991,6 +1050,9 @@ func endEMIPayersForArchivedFriend(tx *gorm.DB, ownerID, friendID uint) error {
 // owed the money either way, but it no longer names an account — so it reads
 // as "not on Finnri" and the owner is offered the nudge.
 func deleteEMIPayerDataForUser(tx *gorm.DB, userID uint) error {
+	if err := deleteEMIOffsetDataForUser(tx, userID); err != nil {
+		return err
+	}
 	var payerIDs []uint
 	if err := tx.Model(&models.EMIPlanPayer{}).Where("user_id = ?", userID).
 		Pluck("id", &payerIDs).Error; err != nil {

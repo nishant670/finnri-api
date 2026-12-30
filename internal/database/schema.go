@@ -269,6 +269,8 @@ func uploadLookupIndexStatements() []string {
 			ON split_groups USING gin (photo_url gin_trgm_ops)`,
 		`CREATE INDEX IF NOT EXISTS idx_feedbacks_attachments_trgm
 			ON feedbacks USING gin ((attachments::text) gin_trgm_ops)`,
+		`CREATE INDEX IF NOT EXISTS idx_card_emi_plans_letter_files_trgm
+			ON card_emi_plans USING gin ((letter_files::text) gin_trgm_ops)`,
 	}
 }
 
@@ -2414,6 +2416,70 @@ func coreSchemaStatements() []string {
 		`ALTER TABLE emi_payer_reminders
 			ADD CONSTRAINT emi_payer_reminders_stage_check
 			CHECK (stage IN ` + sqlList(models.EMIPayerReminderStages) + `)`,
+		// EMIs both ways: see migrations/0107_create_emi_offsets.sql.
+		`CREATE TABLE IF NOT EXISTS emi_offset_agreements (
+			id BIGSERIAL PRIMARY KEY,
+			low_user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			high_user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			requested_by BIGINT NOT NULL,
+			status VARCHAR(16) NOT NULL DEFAULT 'pending',
+			requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			responded_at TIMESTAMPTZ,
+			ended_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_offset_agreements_pair
+			ON emi_offset_agreements (low_user_id, high_user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_offset_agreements_high_user
+			ON emi_offset_agreements (high_user_id)`,
+		`ALTER TABLE emi_offset_agreements
+			DROP CONSTRAINT IF EXISTS emi_offset_agreements_status_check`,
+		`ALTER TABLE emi_offset_agreements
+			ADD CONSTRAINT emi_offset_agreements_status_check
+			CHECK (status IN ` + sqlList(models.EMIOffsetAgreementStatuses) + `)`,
+		`ALTER TABLE emi_offset_agreements
+			DROP CONSTRAINT IF EXISTS emi_offset_agreements_pair_check`,
+		`ALTER TABLE emi_offset_agreements
+			ADD CONSTRAINT emi_offset_agreements_pair_check
+			CHECK (low_user_id < high_user_id AND requested_by IN (low_user_id, high_user_id))`,
+		`CREATE TABLE IF NOT EXISTS emi_offsets (
+			id BIGSERIAL PRIMARY KEY,
+			agreement_id BIGINT NOT NULL REFERENCES emi_offset_agreements(id) ON DELETE CASCADE,
+			low_due_id BIGINT REFERENCES emi_payer_dues(id) ON DELETE SET NULL,
+			high_due_id BIGINT REFERENCES emi_payer_dues(id) ON DELETE SET NULL,
+			low_title VARCHAR(120) NOT NULL DEFAULT '',
+			high_title VARCHAR(120) NOT NULL DEFAULT '',
+			amount NUMERIC(19,2) NOT NULL,
+			undone_at TIMESTAMPTZ,
+			undone_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_emi_offsets_dues
+			ON emi_offsets (low_due_id, high_due_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_offsets_high_due
+			ON emi_offsets (high_due_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_emi_offsets_agreement
+			ON emi_offsets (agreement_id)`,
+		`ALTER TABLE emi_offsets
+			DROP CONSTRAINT IF EXISTS emi_offsets_amount_check`,
+		`ALTER TABLE emi_offsets
+			ADD CONSTRAINT emi_offsets_amount_check CHECK (amount > 0)`,
+		`ALTER TABLE split_settlements ADD COLUMN IF NOT EXISTS emi_offset_id BIGINT`,
+		`ALTER TABLE split_settlements
+			DROP CONSTRAINT IF EXISTS split_settlements_emi_offset_fkey`,
+		`ALTER TABLE split_settlements
+			ADD CONSTRAINT split_settlements_emi_offset_fkey
+			FOREIGN KEY (emi_offset_id) REFERENCES emi_offsets(id) ON DELETE SET NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_split_settlements_emi_offset
+			ON split_settlements (emi_offset_id) WHERE emi_offset_id IS NOT NULL`,
+		// An EMI from the bank's letter: see migrations/0108_add_emi_letters.sql.
+		`ALTER TABLE card_emi_installments
+			ADD COLUMN IF NOT EXISTS charges_part NUMERIC(19,2) NOT NULL DEFAULT 0`,
+		`ALTER TABLE card_emi_plans
+			ADD COLUMN IF NOT EXISTS letter_files JSONB NOT NULL DEFAULT '[]'::jsonb`,
+		`ALTER TABLE emi_plan_payers
+			ADD COLUMN IF NOT EXISTS follow_card BOOLEAN NOT NULL DEFAULT FALSE`,
 		// See migrations/0104_add_split_auto_reminders.sql (SPL-AUTOREMIND).
 		`ALTER TABLE split_friends ADD COLUMN IF NOT EXISTS auto_remind_off BOOLEAN NOT NULL DEFAULT FALSE`,
 		`CREATE TABLE IF NOT EXISTS split_reminder_cycles (

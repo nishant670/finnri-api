@@ -344,7 +344,9 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		// Card EMI plans
 		authorized.GET("/accounts/:id/emi-plans", s.listCardEMIPlans)
 		authorized.POST("/accounts/:id/emi-plans", s.createCardEMIPlan)
+		authorized.POST("/emi-letters/read", aiReadUploadLimits(cfg, aiReadBudget(cfg.ReqTimeoutSec)), rateLimit(cfg, "ai"), s.readEMILetter)
 		authorized.GET("/emi-plans/with-payer", s.listEMIPlansWithPayer)
+		authorized.POST("/emi-plans/:id/letter", s.addEMIPlanLetter)
 		authorized.GET("/emi-plans/:id", s.getCardEMIPlan)
 		authorized.POST("/emi-plans/:id/foreclose", s.forecloseCardEMIPlan)
 		authorized.DELETE("/emi-plans/:id", s.deleteCardEMIPlan)
@@ -356,6 +358,14 @@ func NewServer(cfg *config.Config) *gin.Engine {
 		authorized.POST("/emi-payer-dues/:id/received", s.markEMIPayerDueReceived)
 		authorized.POST("/emi-payer-dues/:id/nudged", s.markEMIPayerDueNudged)
 		authorized.POST("/emi-payer-dues/:id/paid", s.markEMIPayerDuePaid)
+		// EMIs both ways: two friends with an EMI on each other's card set one
+		// against the other each month. See emi_offset.go.
+		authorized.GET("/emi-adjustments", s.listEMIAdjustments)
+		authorized.POST("/emi-adjustments", jsonRequestLimits(cfg), s.askEMIAdjustment)
+		authorized.POST("/emi-adjustments/:id/accept", s.acceptEMIAdjustment)
+		authorized.POST("/emi-adjustments/:id/decline", s.declineEMIAdjustment)
+		authorized.POST("/emi-adjustments/:id/end", s.endEMIAdjustment)
+		authorized.POST("/emi-adjustment-months/:id/undo", s.undoEMIAdjustmentMonth)
 
 		// Insights
 		authorized.GET("/monthly-review", s.getMonthlyReview)
@@ -548,6 +558,9 @@ func skipsStaticBearer(path string) bool {
 		// One month of a friend's EMI: "/v1/emi-payer-dues/:id/paid" and its
 		// siblings are not under "/v1/emi-plans".
 		strings.HasPrefix(path, "/v1/emi-payer-dues") ||
+		// "/v1/emi-adjustments" and "/v1/emi-adjustment-months".
+		strings.HasPrefix(path, "/v1/emi-adjustment") ||
+		strings.HasPrefix(path, "/v1/emi-letters") ||
 		strings.HasPrefix(path, "/v1/notifications") ||
 		strings.HasPrefix(path, "/v1/feedback") ||
 		// Usage events from the app's queue. "/v1/events" above is occasions.
@@ -2348,6 +2361,14 @@ func deleteUserData(db *gorm.DB, user models.User) ([]string, error) {
 			return err
 		}
 		for _, files := range feedbackAttachments {
+			attachments = append(attachments, files...)
+		}
+
+		var emiLetters []models.StringArray
+		if err := tx.Model(&models.CardEMIPlan{}).Where("user_id = ?", user.ID).Pluck("letter_files", &emiLetters).Error; err != nil {
+			return err
+		}
+		for _, files := range emiLetters {
 			attachments = append(attachments, files...)
 		}
 

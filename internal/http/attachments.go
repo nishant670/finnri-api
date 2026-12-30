@@ -40,7 +40,7 @@ func uploadReferenceOwners(name string) ([]uint, error) {
 }
 
 // uploadReferences returns every record that names this file: entries first,
-// then split bills, group photos and feedback. Each query narrows in SQL, on a
+// then split bills, group photos, EMI letters and feedback. Each query narrows in SQL, on a
 // trigram index in Postgres, and then compares exactly in Go.
 func uploadReferences(name string) ([]uploadReference, error) {
 	pattern := "%" + name + "%"
@@ -70,15 +70,27 @@ func uploadReferences(name string) ([]uploadReference, error) {
 		}
 	}
 
-	var reports []models.Feedback
-	if err := database.DB.Select("user_id", "attachments").
-		Where("CAST(attachments AS TEXT) LIKE ?", pattern).
-		Find(&reports).Error; err != nil {
-		return nil, err
-	}
-	for _, report := range reports {
-		if slices.ContainsFunc(report.Attachments, func(value string) bool { return namesUpload(value, name) }) {
-			references = append(references, uploadReference{report.UserID, uploadScopeFeedback})
+	for _, source := range []struct {
+		model         any
+		column, scope string
+	}{
+		{&models.CardEMIPlan{}, "letter_files", uploadScopeEMILetter},
+		{&models.Feedback{}, "attachments", uploadScopeFeedback},
+	} {
+		var rows []struct {
+			UserID uint
+			Value  models.StringArray
+		}
+		if err := database.DB.Model(source.model).
+			Select("user_id, "+source.column+" AS value").
+			Where("CAST("+source.column+" AS TEXT) LIKE ?", pattern).
+			Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if slices.ContainsFunc(row.Value, func(value string) bool { return namesUpload(value, name) }) {
+				references = append(references, uploadReference{row.UserID, source.scope})
+			}
 		}
 	}
 	return references, nil
@@ -169,6 +181,7 @@ var uploadScopeByError = map[string]string{
 	"invalid_split_bill":  uploadScopeSplitBill,
 	"invalid_split_group": uploadScopeGroupPhoto,
 	"invalid_feedback":    uploadScopeFeedback,
+	"invalid_emi_plan":    uploadScopeEMILetter,
 }
 
 // optionalValue lets a field the request omitted pass the check.

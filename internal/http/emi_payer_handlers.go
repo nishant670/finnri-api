@@ -26,6 +26,10 @@ type emiPlanPayerInput struct {
 	FirstMonthExtra *models.Money `json:"first_month_extra"`
 	// The day of the month they pay by. Defaults to the instalment's day.
 	PayByDay *int `json:"pay_by_day"`
+	// The friend pays what the card bills each month. Left out, a saved payer
+	// keeps its setting unless the monthly amount changes, which an app from
+	// before the switch sends when somebody types a different one.
+	FollowCard *bool `json:"follow_card"`
 	// Also charge the friend the instalments the card has already billed.
 	IncludeBilled bool `json:"include_billed"`
 }
@@ -101,6 +105,9 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 	if payByDay < 1 || payByDay > 31 {
 		fields["pay_by_day"] = "must be between 1 and 31"
 	}
+	if input.FollowCard != nil && *input.FollowCard {
+		monthly = plan.MonthlyAmount
+	}
 	if len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_emi_payer", "fields": fields})
 		return
@@ -153,7 +160,7 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 			payer = models.EMIPlanPayer{
 				PlanID: plan.ID, UserID: userID, FriendID: friend.ID, GroupID: groupID,
 				MonthlyAmount: monthly, FirstMonthExtra: extra, PayByDay: payByDay,
-				Status: models.EMIPayerPending,
+				Status: models.EMIPayerPending, FollowCard: input.FollowCard != nil && *input.FollowCard,
 			}
 			if err := tx.Create(&payer).Error; err != nil {
 				return err
@@ -175,8 +182,14 @@ func (s *Server) putEMIPlanPayer(c *gin.Context) {
 					return err
 				}
 			}
+			if input.FollowCard != nil {
+				payer.FollowCard = *input.FollowCard
+			} else if monthly != payer.MonthlyAmount {
+				payer.FollowCard = false
+			}
 			changes := map[string]any{
 				"monthly_amount": monthly, "first_month_extra": extra, "pay_by_day": payByDay,
+				"follow_card": payer.FollowCard,
 			}
 			payer.MonthlyAmount, payer.FirstMonthExtra, payer.PayByDay = monthly, extra, payByDay
 

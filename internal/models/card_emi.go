@@ -47,6 +47,10 @@ type CardEMIPlan struct {
 	// statement's reconciliation.
 	SourceEntryID *uint `gorm:"index" json:"source_entry_id,omitempty"`
 
+	// The bank's EMI letter, as upload URLs, kept for the owner's record. Never
+	// part of anything a friend paying this plan is shown.
+	LetterFiles StringArray `gorm:"type:jsonb;not null;default:'[]'" json:"letter_files"`
+
 	Notes     string    `gorm:"type:text" json:"notes"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -83,6 +87,9 @@ type CardEMIInstallment struct {
 	Amount        Money  `gorm:"type:numeric(19,2);not null" json:"amount"`
 	PrincipalPart Money  `gorm:"type:numeric(19,2);not null" json:"principal_part"`
 	InterestPart  Money  `gorm:"type:numeric(19,2);not null" json:"interest_part"`
+	// GST on the interest and, on the first month, the processing fee with its
+	// GST. Part of Amount; like interest, it releases no limit.
+	ChargesPart Money `gorm:"type:numeric(19,2);not null;default:0" json:"charges_part"`
 
 	// scheduled: not yet billed — its principal is blocking the limit.
 	// billed:    on a statement — its principal is inside that bill's total,

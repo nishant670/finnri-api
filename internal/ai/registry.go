@@ -18,6 +18,7 @@ const (
 	ActionFutureAIBulkCategorization  ActionCode = "future_ai_bulk_categorization"
 	ActionFutureAIStatementImport     ActionCode = "future_ai_statement_import"
 	ActionStatementPDFRead            ActionCode = "statement_pdf_read"
+	ActionEMILetterRead               ActionCode = "emi_letter_read"
 )
 
 type InputKind string
@@ -182,6 +183,21 @@ func DefaultActionRegistry() ActionRegistry {
 			GuestAllowed:       true,
 			DefaultCredits:     50,
 			MaxCredits:         150,
+			ProviderOperations: []ProviderOperation{ProviderOperationLLM},
+			InputLimits: ActionInputLimits{
+				MaxFileBytes: 12 * 1024 * 1024,
+			},
+			Implemented: true,
+		},
+		{
+			// One short document, PDF or photos: about a bill scan's work, at
+			// a bill scan's price.
+			Code:               ActionEMILetterRead,
+			Label:              "EMI letter read",
+			InputKind:          InputKindFile,
+			GuestAllowed:       true,
+			DefaultCredits:     25,
+			MaxCredits:         75,
 			ProviderOperations: []ProviderOperation{ProviderOperationLLM},
 			InputLimits: ActionInputLimits{
 				MaxFileBytes: 12 * 1024 * 1024,

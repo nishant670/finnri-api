@@ -33,6 +33,10 @@ type EMIPlanPayer struct {
 	// A one-off amount added to the first month, for a processing fee.
 	FirstMonthExtra Money `gorm:"type:numeric(19,2);not null;default:0" json:"first_month_extra"`
 	PayByDay        int   `gorm:"not null" json:"pay_by_day"`
+	// The friend pays what the card bills each month, to the paisa, instead of
+	// MonthlyAmount every month. MonthlyAmount is then the plan's own EMI, for
+	// copy that says "about ₹X a month".
+	FollowCard bool `gorm:"not null;default:false" json:"follow_card"`
 
 	Status string `gorm:"type:varchar(16);not null;default:pending;index" json:"status"`
 	// When the request reached the payer, and when the one follow-up went.

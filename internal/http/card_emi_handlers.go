@@ -33,6 +33,8 @@ type cardEMIPlanInput struct {
 	// removed, because a card bills instalments rather than the purchase —
 	// see convertSourceEntry.
 	SourceEntryID *uint `json:"source_entry_id"`
+
+	emiLetterTerms
 }
 
 func (input cardEMIPlanInput) validate() map[string]string {
@@ -59,6 +61,7 @@ func (input cardEMIPlanInput) validate() map[string]string {
 		}
 	}
 
+	input.emiLetterTerms.validate(input.TenureMonths, input.Principal, fields)
 	return fields
 }
 
@@ -82,6 +85,17 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 	}
 	if fields := input.validate(); len(fields) > 0 {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_emi_plan", "fields": fields})
+		return
+	}
+	if !ensureAttachable(c, userID, "invalid_emi_plan", "letter_files", input.LetterFiles...) {
+		return
+	}
+	if existing, err := planWithLetter(userID, accountID, input.LetterFiles); err != nil {
+		fail(c, http.StatusInternalServerError, gin.H{"error": "emi_plan_lookup_failed"}, "emi_plan_lookup_failed", err)
+		return
+	} else if existing != 0 {
+		c.Header("Idempotency-Replayed", "true")
+		s.respondWithEMIPlan(c, userID, existing, http.StatusOK)
 		return
 	}
 	if input.SourceEntryID != nil {
@@ -126,7 +140,12 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 		).Format(apiDateLayout)
 	}
 
-	// The schedule is emi.go's, not a second implementation of the same maths.
+	if len(input.Schedule) > 0 {
+		firstInstallment = input.Schedule[0].Date
+	}
+
+	// The schedule is emi.go's, not a second implementation of the same maths,
+	// unless the bank's own came with the plan.
 	calculation := buildEMICalculation(emiCalculationInput{
 		PrincipalAmount:           input.Principal,
 		AnnualInterestRatePercent: input.AnnualRatePct,
@@ -150,7 +169,16 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 		FirstInstallment: firstInstallment,
 		Status:           emiPlanActive,
 		SourceEntryID:    input.SourceEntryID,
+		LetterFiles:      input.LetterFiles,
 		Notes:            input.Notes,
+	}
+	if input.EMIAmount != nil {
+		plan.MonthlyAmount = *input.EMIAmount
+	}
+	installments := input.emiLetterTerms.installments(plan, calculation.Schedule)
+	plan.TotalInterest = 0
+	for _, installment := range installments {
+		plan.TotalInterest += installment.InterestPart
 	}
 
 	var sourceFiles []string
@@ -162,9 +190,11 @@ func (s *Server) createCardEMIPlan(c *gin.Context) {
 		if err := tx.Create(&plan).Error; err != nil {
 			return err
 		}
-		installments := buildInstallments(plan, calculation.Schedule)
 		if len(installments) == 0 {
 			return gorm.ErrInvalidData
+		}
+		for index := range installments {
+			installments[index].PlanID = plan.ID
 		}
 		if err := tx.Create(&installments).Error; err != nil {
 			return err
@@ -366,7 +396,7 @@ func (s *Server) deleteCardEMIPlan(c *gin.Context) {
 		}
 	}
 
-	files := entryFiles(database.DB, userID, entryIDs...)
+	files := append(entryFiles(database.DB, userID, entryIDs...), plan.LetterFiles...)
 
 	payer, err := loadEMIPayerForPlan(database.DB, plan.ID)
 	if err != nil {

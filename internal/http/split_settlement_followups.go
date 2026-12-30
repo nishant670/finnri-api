@@ -62,6 +62,7 @@ func callerHasMatchingSettlement(db *gorm.DB, callerID uint, settlement models.S
 		Where("split_settlements.user_id = ? AND split_friends.linked_user_id = ?", callerID, settlement.UserID).
 		Where("split_settlements.amount = ? AND split_settlements.direction = ?", settlement.Amount, ours).
 		Where("split_settlements.status <> ?", models.SplitSettlementDenied).
+		Where("split_settlements.emi_offset_id IS NULL"). // no money moved
 		Where("split_settlements.created_at >= ?", now.Add(-settlementAlreadyRecordedWindow)).
 		Count(&count).Error
 	return count > 0, err
@@ -84,6 +85,7 @@ func findDuplicateSettlement(db *gorm.DB, callerID, otherID uint, request models
 		Where("split_settlements.user_id = ? AND split_friends.linked_user_id = ?", otherID, callerID).
 		Where("split_settlements.amount = ? AND split_settlements.direction = ?", request.Amount, theirDirection).
 		Where("split_settlements.status <> ?", models.SplitSettlementDenied).
+		Where("split_settlements.emi_offset_id IS NULL"). // no money moved
 		Where("split_settlements.created_at >= ?", now.Add(-settlementDuplicateWindow)).
 		Order("split_settlements.created_at desc").
 		Limit(1).
@@ -147,6 +149,11 @@ func (s *Server) deleteSplitSettlement(c *gin.Context) {
 	}
 	if settlement.UserID != userID || settlement.DeletedAt.Valid {
 		c.JSON(http.StatusNotFound, gin.H{"error": "split_settlement_not_found"})
+		return
+	}
+	if settlement.EMIOffsetID != nil {
+		// Half of an EMI adjustment. Its other half goes with it.
+		respondEMIOffsetUndone(c, *settlement.EMIOffsetID, userID)
 		return
 	}
 	counterparty, err := liveSettlementCounterparty(database.DB, settlement)
@@ -253,6 +260,11 @@ func (s *Server) disputeSplitSettlement(c *gin.Context) {
 	case models.SplitSettlementPending:
 		// Still waiting on this very person: Deny is the answer to that.
 		c.JSON(http.StatusConflict, gin.H{"error": "split_settlement_pending", "status": models.SplitSettlementPending})
+		return
+	}
+
+	if settlement.EMIOffsetID != nil {
+		respondEMIOffsetUndone(c, *settlement.EMIOffsetID, userID)
 		return
 	}
 
